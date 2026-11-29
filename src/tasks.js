@@ -18,11 +18,6 @@ AniLink.prototype.background = function (key, fn) {
   this.redraw(true);
   return task;
 };
-const oldRun = AniLink.prototype.run;
-AniLink.prototype.run = function (fn, quiet = false) {
-  if (quiet) return this.background("下载刷新", fn);
-  return oldRun.call(this, fn, false);
-};
 AniLink.prototype.syncBangumi = function () {
   if (this.accountPromise) return this.accountPromise;
   this.accountPromise = this.pullAccount().finally(() => {

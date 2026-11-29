@@ -24,7 +24,7 @@ declare namespace AniLinkData {
     networkPlayerSession?: string; networkPlayerRoot?: string;
     calibrateDanmaku: boolean; calibrationStatus?: DependencyStatus;
     biliOfficialFirst: boolean; biliRegional: boolean; biliCutAlignment: boolean;
-    biliFilterRules: FilterRule[]; biliFilterRevision?: number; biliUploaders: string;
+    biliFilterRules: FilterRule[]; biliFilterRevision?: number; biliUploaders: string; biliUploadersVersion?: number;
     previousQbProxy?: Record<string, string | number | boolean>;
     defaultBackend?: string; aniUrl?: string; aniKey?: string; abUrl?: string; abToken?: string;
     deviceSync?: boolean; demo?: boolean; metadataHours?: number;
@@ -42,15 +42,16 @@ declare namespace AniLinkData {
   interface MediaFile {
     hash: string; index: number; name: string; path: string; progress: number;
     taskTitle?: string; completedAt?: number; episodeId?: number | null; localExists?: boolean;
-    remotePath?: string; danmakuPath?: string; [key: string]: unknown;
+    remotePath?: string; remoteStore?: string; danmakuPath?: string; danmakuOptions?: string; danmakuMatchVersion?: number; localOnly?: boolean; localIdentity?: string; size?: number; [key: string]: unknown;
   }
   interface Episode {
     id: number; sort: number; ep?: number; title: string; type: number; airdate: string;
     watched: boolean; files: MediaFile[]; danmaku?: { cid?: number; offset?: number; path?: string; [key: string]: unknown };
-    pendingRevision?: { hash: string; title: string }; [key: string]: unknown;
+    pendingRevision?: { hash: string; title: string; replacementHashes?: string[] }; [key: string]: unknown;
   }
   interface Show {
     id: number; title: string; name: string; name_cn?: string; cover: string; date: string;
+    bangumiAliases?: string[];
     total: number; status: number; rate: number; comment: string; private: boolean;
     episodes: Episode[]; subscription: Subscription; blockedTitles: string[]; fankuUrl: string;
     unmatched?: MediaFile[]; lastSync: SyncSnapshot | null; progressAt?: number; localChangedAt?: number;
@@ -67,10 +68,14 @@ declare namespace AniLinkData {
     events: { at: number; message: string }[]; hiddenShows?: number[];
     syncError?: string; [key: string]: unknown;
   }
-  interface BangumiSubject { id: number | string; name: string; name_cn?: string; date?: string; eps?: number; total_episodes?: number; images?: { medium?: string; common?: string } }
+  interface BangumiSubject {
+    id: number | string; name: string; name_cn?: string; date?: string; eps?: number; total_episodes?: number;
+    images?: { medium?: string; common?: string };
+    infobox?: Array<{ key: string; value: string | Array<string | { k?: string; v: string }> }> | null;
+  }
   interface BangumiEpisode { id: number; sort: number; ep?: number; name?: string; name_cn?: string; type?: number; airdate?: string }
-  interface Torrent { hash: string; name: string; save_path: string; completion_on?: number; progress?: number; state?: string }
-  interface TorrentFile { index: number; name: string; progress: number }
+  interface Torrent { hash: string; name: string; save_path: string; completion_on?: number; progress?: number; state?: string; category?: string; tags?: string; rssEpisodeId?: number; infohash_v1?: string; infohash_v2?: string }
+  interface TorrentFile { index: number; name: string; progress: number; size?: number }
   interface Article { title: string; [key: string]: unknown }
   interface HttpResponse { status: number; text: string; headers: Record<string, string>; arrayBuffer?: ArrayBuffer }
   type Transport = (request: import('obsidian').RequestUrlParam) => Promise<HttpResponse>;

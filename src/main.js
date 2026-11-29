@@ -21,6 +21,8 @@ let fs;
 let path;
 /** @type {typeof import('node:child_process').execFile} */
 let execFile;
+/** @type {typeof import('node:child_process').spawn} */
+let spawn;
 /** @type {typeof import('node:fs')} */
 let fsSync;
 /** @type {typeof import('node:os')} */
@@ -32,7 +34,7 @@ if (Platform.isDesktop) {
   ({ shell } = desktop);
   fs = /** @type {typeof import("node:fs/promises")} */ (require("fs/promises"));
   path = /** @type {typeof import("node:path")} */ (require("path"));
-  ({ execFile } = /** @type {typeof import("node:child_process")} */ (require("child_process")));
+  ({ execFile, spawn } = /** @type {typeof import("node:child_process")} */ (require("child_process")));
   fsSync = /** @type {typeof import("node:fs")} */ (require("fs"));
   os = /** @type {typeof import("node:os")} */ (require("os"));
   crypto = /** @type {typeof import("node:crypto")} */ (require("crypto"));
@@ -104,6 +106,11 @@ function allFiles(show) {
     ...show.episodes.flatMap((e) => e.files || []),
     ...(show.unmatched || []),
   ];
+}
+function mediaFileKey(file) {
+  if (file.remotePath) return "remote:" + (file.remoteStore || "") + ":" + C.remoteMediaPath(file.remotePath);
+  if (file.hash) return "torrent:" + file.hash.toLowerCase() + ":" + file.index;
+  return "local:" + C.mediaPathKey(file.path);
 }
 class Panel extends Modal {
   /** @param {AniLink} p @param {string} title @param {(el: HTMLElement, panel: Panel) => unknown} render */
@@ -393,27 +400,13 @@ class Dashboard extends ItemView {
       button(body, sub.feed ? "更换字幕组" : "选择字幕组", () => p.subscriptionModal(s), "mod-cta");
       if (sub.feed) {
         button(body, sub.enabled ? "暂停" : "恢复", () =>
-          p.run(async () => {
-            const next = { ...sub, enabled: !sub.enabled };
-            await p.installSubscription(s, next);
-            s.subscription = next;
-            await p.persist();
-          }),
+          p.toggleSubscription(s),
         );
         button(body, "移除", () =>
           p.confirm(
             "移除自动订阅？",
             "将移除这部番剧的 RSS 和规则，保留已下载文件、观看与评价记录。",
-            () =>
-              p.run(async () => {
-                await p.removeManagedSubscription(s);
-                s.subscription.enabled = false;
-                s.subscription.feed = "";
-                delete s.subscription.sourceGroup;
-                s.subscription.group = "";
-                delete s.subscription.profile;
-                await p.persist();
-              }),
+            () => p.removeSubscriptionWithFeedback(s),
           ),
         );
         button(body, "自定义 RSS", () => p.customRssModal(s));
@@ -503,6 +496,7 @@ class AniLink extends Plugin {
       ...saved,
       settings: { ...C.defaults().settings, ...saved?.settings, rssRefreshMinutes: saved?.settings?.rssRefreshMinutes ?? Math.max(1, (Number(saved?.settings?.pollSeconds) || 60) / 60) },
     };
+    C.migrateBiliUploaders(this.state.settings);
     this.health = {};
     this.busy = false;
     this.saveChain = Promise.resolve();
@@ -574,13 +568,19 @@ class AniLink extends Plugin {
       leaf = this.app.workspace.getLeaf("tab");
       await leaf.setViewState({ type: VIEW, active: true });
     }
-    this.app.workspace.revealLeaf(leaf);
+    await this.app.workspace.revealLeaf(leaf);
+    for (const { view } of this.app.workspace.getLeavesOfType(VIEW)) {
+      if (typeof view.render !== "function") continue;
+      view.filter = "watch";
+      view.render();
+    }
   }
   async refreshAndReopen() {
     return this.run(async () => {
       await this.refresh(true);
       const leaves = [...this.app.workspace.getLeavesOfType(VIEW)];
       for (const leaf of leaves) {
+        if (leaf.isDeferred) continue;
         const drafts = leaf.view.reviewDrafts;
         await leaf.setViewState({ type: "empty" });
         await leaf.setViewState({ type: VIEW, active: true });
@@ -608,25 +608,6 @@ class AniLink extends Plugin {
       .catch(() => {})
       .then(() => this.saveData(data));
     return this.saveChain;
-  }
-  async run(fn, quiet = false) {
-    if (this.busy) {
-      if (!quiet) new Notice("正在处理上一项操作，请稍候");
-      return;
-    }
-    this.busy = true;
-    try {
-      await fn();
-    } catch (e) {
-      if (isConnectionFailure(e.message)) return;
-      const message = String(e.message || "操作失败");
-      C.record(this.state, message);
-      await this.persist();
-      if (!quiet) new Notice(message, 8000);
-    } finally {
-      this.busy = false;
-      this.redraw();
-    }
   }
   qb() {
     const settings = this.state.settings;
@@ -656,60 +637,8 @@ class AniLink extends Plugin {
       );
     }).open();
   }
-  async checkConnections() {
-    for (const [key, fn] of [
-      [
-        "bgm",
-        () =>
-          this.state.settings.bgmToken
-            ? this.bgm().call("/v0/me")
-            : Promise.reject(Error("未配置 Token")),
-      ],
-      ["qb", () => this.qb().call("app/version")],
-      [
-        "player",
-        () =>
-          this.http.json(
-            C.baseUrl(this.state.settings.playerUrl) + "/api/v1/welcome",
-            "GET",
-            undefined,
-            this.state.settings.playerToken
-              ? { Authorization: `Bearer ${this.state.settings.playerToken}` }
-              : {},
-          ),
-      ],
-    ]) {
-      try {
-        const r = await fn();
-        this.health[key] = {
-          ok: true,
-          text:
-            key === "bgm"
-              ? r.nickname || r.username
-              : key === "qb"
-                ? String(r)
-                : `v${r.version}`,
-        };
-      } catch (e) {
-        this.health[key] = {
-          ok: false,
-          text: isConnectionFailure(e.message) ? "" : String(e.message),
-        };
-      }
-    }
-    await this.persist();
-  }
   async refresh(manual) {
     this.lastPoll = Date.now();
-    const shows = this.state.shows.filter(
-      (s) => s.subscription.feed && !s.demo,
-    );
-    // Refresh must not probe or start qBittorrent.  The local media scan in
-    // the later refresh layer is the authoritative source while Obsidian is
-    // running; task interrogation is reserved for explicit download actions
-    // and the Connection Check button.
-    if (shows.length)
-      this.health.qb = { ok: null, text: "未在刷新时检查下载器" };
     await this.sync();
     await this.persist();
     if (manual) this.notify("refresh", "AniLink 刷新完成");
@@ -794,13 +723,14 @@ class AniLink extends Plugin {
         enabled: enabled.value === "1",
       });
       button(actions, "检查匹配", () =>
-        this.run(async () => {
+        this.runSubscriptionAction(s, "检查 RSS 匹配", async () => {
           const draft = read();
           C.buildRule(s, draft);
           result.empty();
           result.createEl("p", {
             text: "正在刷新 RSS，首次获取可能需要稍等后再次预览…",
           });
+          await this.ensureDownloader({ allowStart: true });
           const rows = await this.qb().articles(s, draft);
           result.empty();
           if (!rows.length)
@@ -809,13 +739,14 @@ class AniLink extends Plugin {
             result.createEl("p", {
               text: `${C.previewMatch(a.title, draft) ? "✓" : "—"} ${a.title}`,
             });
+          return `RSS 检查完成，共读取 ${rows.length} 个条目`;
         }),
       );
       button(
         actions,
         "保存订阅",
         () =>
-          this.run(async () => {
+          this.runSubscriptionAction(s, "保存订阅", async () => {
             const draft = read();
             draft.customized = true;
             C.buildRule(s, draft);
@@ -827,6 +758,7 @@ class AniLink extends Plugin {
             );
             await this.persist();
             m.close();
+            return draft.enabled ? "RSS 订阅已启用" : "RSS 订阅已暂存";
           }),
         "mod-cta",
       );
@@ -851,7 +783,7 @@ class AniLink extends Plugin {
     if (/^mpv$/i.test(name)) return "mpv";
     return name || "播放器";
   }
-  async play(s, e, f, showOpenedNotice = true) {
+  async play(s, e, f, showOpenedNotice = true, danmakuPath) {
     if (s.demo) {
       new Notice("这是演练文件，不会启动真实播放器");
       return;
@@ -861,151 +793,136 @@ class AniLink extends Plugin {
     if (!exe || !path.isAbsolute(exe))
       throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
     await fs.access(exe);
+    let argument = f.path;
+    if (process.platform === "win32" && this.localPlayerName() === "弹弹play") {
+      const files = [f.path];
+      if (danmakuPath) files.push(danmakuPath);
+      try {
+        const subtitle = await this.preferredDandanSubtitle(f.path, exe);
+        if (subtitle) files.push(subtitle);
+      } catch (error) { C.record(this.state, "自动选择字幕失败：" + error.message); }
+      if (files.length > 1) argument = "ddplay:" + encodeURIComponent(files.join("|"));
+    }
     await new Promise((resolve, reject) => {
       const macApplication = process.platform === "darwin" && exe.endsWith(".app");
-      const child = execFile(macApplication ? "open" : exe, macApplication ? ["-a", exe, f.path] : [f.path], { windowsHide: true }, (err) => {
-        if (err) C.record(this.state, "播放器已退出");
+      const child = spawn(macApplication ? "open" : exe, macApplication ? ["-a", exe, argument] : [argument], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
       });
       child.once("error", reject);
-      child.once("spawn", resolve);
+      child.once("spawn", () => {
+        child.unref();
+        resolve();
+      });
     });
     C.record(this.state, `已交给${this.localPlayerName()}：${s.title} 第 ${e.sort} 集`);
     await this.persist();
     if (showOpenedNotice) this.notify("playback", "已打开" + this.localPlayerName());
   }
-  filesModal(s, e) {
-    new Panel(this, `第 ${e.sort} 集 · 文件管理`, (el, m) => {
-      for (const f of e.files || []) {
-        const row = el.createDiv("al-file");
-        row.createEl("strong", { text: f.name });
-        row.createEl("p", { text: f.path, cls: "al-muted" });
-        button(row, "打开文件位置", () => {
-          if (!s.demo) shell.showItemInFolder(f.path);
-        });
-        button(
-          row,
-          "删除下载任务及文件",
-          () => {
-            m.close();
-            const affected = allFiles(s).filter((x) => x.hash === f.hash);
-            this.confirm(
-              "删除整个下载任务及文件？",
-              `任务：${f.taskTitle}\n涉及 ${affected.length} 个视频：${affected.map((x) => x.name).join("、")}。合集的其他文件也会一起删除。观看记录保留；原发布标题将加入排除列表。`,
-              () =>
-                this.run(async () => {
-                  if (!s.demo) {
-                    if (!s.blockedTitles.includes(f.taskTitle))
-                      s.blockedTitles.push(f.taskTitle);
-                    await this.persist();
-                    if (s.subscription.feed) await this.qb().setRule(s);
-                    await this.qb().delete(f.hash);
-                  }
-                  for (const ep of s.episodes)
-                    ep.files = (ep.files || []).filter(
-                      (x) => x.hash !== f.hash,
-                    );
-                  s.unmatched = (s.unmatched || []).filter(
-                    (x) => x.hash !== f.hash,
-                  );
-                  C.record(
-                    this.state,
-                    `${s.title}：已删除下载文件，保留观看记录`,
-                  );
-                  await this.persist();
-                }),
-            );
-          },
-          "mod-warning",
-        );
-      }
-    }).open();
-  }
-  mappingModal(s) {
+  async mappingModal(s) {
+    const settings = this.state.settings;
+    if (settings.remoteEnabled) {
+      try { await this.scanRemoteVideos(); }
+      catch (error) { new Notice("读取远程视频失败：" + error.message); return; }
+    }
     new Panel(this, "手动绑定未识别文件", (el, m) => {
       const choices = {
         "": "暂不绑定",
         ...Object.fromEntries(
           s.episodes.map((e) => [
             e.id,
-            `${e.type === 0 ? "正片" : "特别篇"} ${e.sort} · ${e.title}`,
+            `${e.type === 0 ? "正片" : "特别篇"} ${e.ep || e.sort} · ${e.title}`,
           ]),
         ),
       };
-      const rows = (s.unmatched || []).map((f) => ({
-        f,
-        input: select(el, f.name, "", choices),
+      const rows = (s.unmatched || []).map((file) => ({
+        key: mediaFileKey(file),
+        identity: file.localIdentity,
+        input: select(el, file.remotePath || file.path || file.name, "", choices),
       }));
+      let remote, remoteEpisode;
+      const catalog = settings.remoteEnabled && this.remoteMedia;
+      if (catalog) {
+        const claimed = new Set(this.state.shows.flatMap((show) =>
+          show.episodes.flatMap((episode) => (episode.files || [])
+            .filter((file) => file.remotePath && (!file.remoteStore || file.remoteStore === catalog.store))
+            .map((file) => C.remoteMediaPath(file.remotePath)))));
+        const paths = [...catalog.files.keys()].filter((filename) => !claimed.has(filename)).sort();
+        if (paths.length) {
+          remote = select(el, "远程视频", "", { "": "选择具体文件", ...Object.fromEntries(paths.map((name) => [name, name])) });
+          remoteEpisode = select(el, "绑定到分集", "", choices);
+        }
+      }
+      if (!rows.length && !remote) {
+        el.createEl("p", { text: "当前没有可绑定的视频。" });
+        return;
+      }
       button(
         el,
         "保存绑定",
         () =>
           this.run(async () => {
-            for (const { f, input } of rows) {
-              const ep = s.episodes.find((e) => e.id === Number(input.value));
-              if (ep) {
-                f.episodeId = ep.id;
-                ep.files.push(f);
-              }
+            const selected = rows.filter(({ input }) => input.value).map(({ key, identity, input }) => ({
+              file: (s.unmatched || []).find((candidate) => mediaFileKey(candidate) === key &&
+                (!identity || candidate.localIdentity === identity)),
+              episode: s.episodes.find((episode) => episode.id === Number(input.value)),
+            }));
+            const changes = [...selected];
+            const remotePath = remote?.value;
+            if (remotePath) {
+              const name = catalog.files.get(remotePath);
+              changes.push({
+                file: name && { name, remotePath, remoteStore: catalog.store, progress: 1, localExists: true },
+                episode: s.episodes.find((episode) => episode.id === Number(remoteEpisode.value)),
+              });
             }
-            s.unmatched = s.unmatched.filter((f) => !f.episodeId);
-            await this.persist();
-            m.close();
-          }),
-        "mod-cta",
-      );
-    }).open();
-  }
-  pullModal(s) {
-    if (s.demo) return;
-    this.confirm(
-      "读取 Bangumi 记录？",
-      "将以线上收藏、评分、短评及分集状态更新本地记录。有待同步更改时会阻止读取，避免覆盖。",
-      () =>
-        this.run(async () => {
-          if (this.state.queue.some((j) => j.showId === s.id))
-            throw Error("该番剧还有待同步任务，请先同步或在任务页撤销");
-          const bgm = this.bgm();
-          if (!this.state.settings.bgmToken)
-            throw Error("请先配置 Bangumi Token");
-          const me = await bgm.call("/v0/me"),
-            collection = await bgm.call(
-              `/v0/users/${encodeURIComponent(me.username)}/collections/${s.id}`,
-            );
-          const rows = await bgm.pages(
-            `/v0/users/-/collections/${s.id}/episodes`,
-          );
-          s.status = collection.type;
-          s.rate = collection.rate || 0;
-          s.comment = collection.comment || "";
-          s.private = collection.private || false;
-          for (const e of s.episodes) {
-            const r = rows.find((x) => x.episode.id === e.id);
-            if (r) e.watched = r.type === 2;
-          }
-          s.lastSync = Date.now();
-          await this.persist();
-        }),
-    );
-  }
-  fankuModal(s) {
-    new Panel(this, "番库页面链接", (el, m) => {
-      const input = field(el, "粘贴这部番剧的番库详情页地址", s.fankuUrl);
-      link(el, "打开番库查找", "https://fankuhub.com/");
-      button(
-        el,
-        "保存",
-        () =>
-          this.run(async () => {
-            const value = input.value.trim();
-            if (value) {
-              const u = new URL(value);
-              if (
-                u.protocol !== "https:" ||
-                !["fankuhub.com", "www.fankuhub.com"].includes(u.hostname)
-              )
-                throw Error("请输入 fankuhub.com 的 HTTPS 地址");
+            const checked = new Map();
+            for (const { file, episode } of changes) {
+              if (!file || !episode) throw Error("请选择有效的视频与分集");
+              if (file.remotePath || (file.hash && file.progress !== 1)) continue;
+              const filename = file.path;
+              const identity = file.localIdentity;
+              const stat = filename && await fs.stat(filename).catch(() => null);
+              const actual = C.localMediaIdentity(stat);
+              if (!stat?.isFile() || !stat.size || (file.size && file.size !== stat.size) || (identity && identity !== actual))
+                throw Error("视频文件已变化，请先刷新");
+              checked.set(file, { filename, identity, actual });
             }
-            s.fankuUrl = value;
+            if (!this.state.shows.includes(s) || changes.some(({ episode }) => !s.episodes.includes(episode)) ||
+              selected.some(({ file }) => !(s.unmatched || []).includes(file)) ||
+              [...checked].some(([file, { filename, identity }]) => file.path !== filename || file.localIdentity !== identity))
+              throw Error("视频或分集记录已更新，请重新打开绑定窗口");
+            const current = this.state.settings;
+            if (remotePath && (!current.remoteEnabled || catalog.store !== C.remoteMediaStore(current) ||
+              this.remoteMedia?.store !== catalog.store || !this.remoteMedia.files.has(remotePath)))
+              throw Error("远程媒体库或视频已变化，请重新选择文件");
+            const pending = new Set();
+            for (const { file } of changes) {
+              const keys = [mediaFileKey(file)];
+              const identity = checked.get(file)?.actual || file.localIdentity;
+              if (identity) keys.push("disk:" + identity);
+              if (!file.remotePath && file.path) keys.push("path:" + C.mediaPathKey(file.path));
+              if (keys.some((key) => pending.has(key))) throw Error("同一视频只能绑定到一个分集");
+              for (const key of keys) pending.add(key);
+              const used = this.state.shows.some((show) => show.episodes.some((ep) => (ep.files || []).some((other) => {
+                if (file.remotePath) return !!other.remotePath &&
+                  (!other.remoteStore || !file.remoteStore || other.remoteStore === file.remoteStore) &&
+                  C.remoteMediaPath(other.remotePath) === C.remoteMediaPath(file.remotePath);
+                return !other.remotePath && ((file.hash && other.hash && mediaFileKey(other) === mediaFileKey(file)) ||
+                  (identity && identity === other.localIdentity) ||
+                  (file.path && other.localExists !== false && C.mediaPathKey(other.path) === C.mediaPathKey(file.path)));
+              })));
+              if (used) throw Error("此视频已绑定到分集");
+            }
+            for (const { file, episode } of changes) {
+              for (const show of this.state.shows) show.unmatched = (show.unmatched || []).filter((item) =>
+                item !== file && (file.remotePath || item.remotePath || C.mediaPathKey(item.path) !== C.mediaPathKey(file.path)));
+              const identity = checked.get(file)?.actual;
+              if (identity) file.localIdentity = identity;
+              file.episodeId = episode.id;
+              episode.files.push(file);
+            }
             await this.persist();
             m.close();
           }),
@@ -1081,50 +998,6 @@ class AniLink extends Plugin {
         });
     }).open();
   }
-  settingsModal() {
-    new Panel(this, "连接与下载设置", (el, m) => {
-      const s = this.state.settings;
-      const inputs = {};
-      for (const [key, label, type] of [
-        ["qbUrl", "qBittorrent Web UI 地址"],
-        ["qbUser", "qBittorrent 用户名"],
-        ["qbPassword", "qBittorrent 密码", "password"],
-        ["bgmToken", "Bangumi Access Token", "password"],
-        ["playerExe", "弹弹play EXE 路径"],
-        ["playerUrl", "弹弹play远程访问地址"],
-        ["playerToken", "弹弹play远程访问密钥", "password"],
-        ["downloadRoot", "默认下载目录（下载器侧）"],
-        ["remoteRoot", "路径映射：下载器前缀（可选）"],
-        ["localRoot", "路径映射：本机前缀（可选）"],
-        ["pollSeconds", "状态刷新间隔（秒，最少30）", "number"],
-      ])
-        inputs[key] = field(el, label, s[key], type);
-      el.createEl("p", {
-        text: "凭据保存在本测试库插件 data.json，请勿分享该文件。需在 qBittorrent 开启 Web UI、RSS 获取和自动下载。首版观看进度手动确认。",
-        cls: "al-muted",
-      });
-      link(el, "获取 Bangumi Token", "https://next.bgm.tv/demo/access-token");
-      button(
-        el,
-        "保存并检查连接",
-        () =>
-          this.run(async () => {
-            const next = { ...s };
-            for (const [k, i] of Object.entries(inputs))
-              next[k] = i.value.trim();
-            C.baseUrl(next.qbUrl);
-            C.baseUrl(next.playerUrl);
-            next.pollSeconds = Math.max(30, Number(next.pollSeconds) || 60);
-            this.state.settings = next;
-            await this.persist();
-            await this.checkConnections();
-            m.close();
-            new Notice("连接设置已保存");
-          }),
-        "mod-cta",
-      );
-    }).open();
-  }
   async biliSource(value) {
     let endpoint;
     const text = value.trim(),
@@ -1163,20 +1036,6 @@ class Connections extends PluginSettingTab {
   constructor(app, p) {
     super(app, p);
     this.p = p;
-  }
-  display() {
-    this.containerEl.empty();
-    new Setting(this.containerEl)
-      .setName("统一追番中心")
-      .setDesc("订阅、下载、播放、进度和评价均在 AniLink 页面管理。")
-      .addButton((b) =>
-        b.setButtonText("打开 AniLink").onClick(() => this.p.open()),
-      );
-    new Setting(this.containerEl)
-      .setName("服务连接")
-      .addButton((b) =>
-        b.setButtonText("配置连接").onClick(() => this.p.settingsModal()),
-      );
   }
 }
 // Preserve the media launcher independently of optional network enrichment.

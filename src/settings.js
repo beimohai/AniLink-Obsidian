@@ -1,3 +1,79 @@
+function renderBiliUploaders(p, el) {
+  const s = p.state.settings;
+  const uploaders = new Setting(el).setName("弹幕来源 UP 主 UID").setClass("al-uploader-setting")
+    .setDesc("粘贴 UID、B 站个人主页链接或「UID：数字」即可添加。手动输入后按回车。");
+  let reset, uploaderInput;
+  uploaders.addButton((control) => {
+    reset = control.setButtonText("恢复默认");
+    reset.onClick(() => p.run(() => updateUploaders(C.DEFAULT_BILI_UPLOADERS)));
+  }).addText((control) => {
+    uploaderInput = control.setPlaceholder("粘贴 UID 或个人主页链接").inputEl;
+    uploaderInput.addEventListener("paste", (event) => {
+      const value = event.clipboardData?.getData("text");
+      if (!value) return;
+      event.preventDefault();
+      uploaderInput.value = value;
+      addUploaders();
+    });
+    uploaderInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      addUploaders();
+    });
+  });
+  const uploaderProfiles = el.createDiv("al-bili-uploaders");
+  const updateUploaders = async (value) => {
+    if (value !== s.biliUploaders) {
+      const previous = s.biliUploaders;
+      s.biliUploaders = value;
+      try { await p.persist(); }
+      catch (error) { s.biliUploaders = previous; throw error; }
+    }
+    uploaderInput.value = "";
+    renderUploaders();
+  };
+  const addUploaders = () => p.run(async () => {
+    if (!uploaderInput.value.trim()) return;
+    const ids = C.biliUploaderIds(uploaderInput.value);
+    if (!ids.length) throw Error("请输入有效的 B 站 UID 或个人主页链接");
+    const current = C.biliUploaderIds(s.biliUploaders);
+    await updateUploaders([...new Set([...current, ...ids])].join(","));
+  });
+  const renderUploaders = () => {
+    uploaderProfiles.empty();
+    p.biliUploaderCache ||= new Map();
+    const uids = C.biliUploaderIds(s.biliUploaders);
+    reset.buttonEl.hidden = [...uids].sort().join(",") === C.biliUploaderIds(C.DEFAULT_BILI_UPLOADERS).sort().join(",");
+    for (const uid of uids) {
+      const profile = uploaderProfiles.createDiv("al-bili-profile");
+      const identity = profile.createDiv("al-bili-identity");
+      const label = identity.createSpan({ text: "UID " + uid });
+      const actions = profile.createDiv("al-bili-profile-actions");
+      const remove = button(actions, "", () => p.run(() => updateUploaders(
+        C.biliUploaderIds(s.biliUploaders).filter((id) => id !== uid).join(","),
+      )), "clickable-icon");
+      remove.setAttribute("aria-label", "删除 UP 主 UID " + uid);
+      remove.title = "删除此来源";
+      setIcon(remove, "trash-2");
+      button(actions, "打开主页", () => p.openWebsite("https://space.bilibili.com/" + uid));
+      const showUser = (user) => {
+        if (!profile.isConnected) return;
+        label.setText(user.name + " · UID " + uid);
+        if (user.face) identity.prepend(identity.createEl("img", { attr: { src: user.face, referrerpolicy: "no-referrer", alt: "" } }));
+      };
+      const cached = p.biliUploaderCache.get(uid);
+      if (cached) showUser(cached);
+      else void p.http.json("https://api.bilibili.com/x/web-interface/card?mid=" + uid, "GET", undefined, { Referer: "https://www.bilibili.com/" })
+        .then((response) => {
+          if (response.code !== 0 || !response.data?.card) return;
+          p.biliUploaderCache.set(uid, response.data.card);
+          showUser(response.data.card);
+        }).catch(() => { /* UID and actions are available without profile data. */ });
+    }
+  };
+  renderUploaders();
+}
+
 // Native settings tab, organised by the services and behaviours a user
 // configures.  Keeping the controls here avoids a second, inconsistent dialog.
 Connections.prototype.display = function () {
@@ -286,41 +362,8 @@ Connections.prototype.display = function () {
   heading("bilibili");
   p.biliAccountPanel(el);
   new Setting(el).setName("弹幕屏蔽").addButton((b) => b.setButtonText("同步").onClick(() => p.run(() => p.syncBiliFilters()))).addButton((b) => b.setButtonText("屏蔽词库").onClick(() => p.filterRulesModal()));
-  const uploaders = text("弹幕来源 UP 主 UID", "biliUploaders", "多个 UID 用英文逗号分隔。");
-  uploaders.row.settingEl.addClass("al-uploader-setting");
-  const uploaderProfiles = el.createDiv("al-bili-uploaders");
-  let uploaderGeneration = 0;
-  const renderUploaders = async () => {
-    const generation = ++uploaderGeneration;
-    uploaderProfiles.empty();
-    p.biliUploaderCache ||= new Map();
-    const uids = [...new Set(String(s.biliUploaders || "").split(",").map((uid) => uid.trim()).filter((uid) => /^\d+$/.test(uid)))];
-    await Promise.all(uids.map(async (uid) => {
-      const profile = uploaderProfiles.createDiv("al-bili-profile");
-      profile.setText("UID " + uid + " · 正在读取…");
-      try {
-        let user = p.biliUploaderCache.get(uid);
-        if (!user) {
-          const response = await p.http.json("https://api.bilibili.com/x/web-interface/card?mid=" + uid, "GET", undefined, { Referer: "https://www.bilibili.com/" });
-          if (response.code !== 0 || !response.data?.card) throw Error(response.message || "账号资料不可用");
-          user = response.data.card;
-          p.biliUploaderCache.set(uid, user);
-        }
-        if (generation !== uploaderGeneration || !profile.isConnected) return;
-        profile.empty();
-        if (user.face) profile.createEl("img", { attr: { src: user.face, referrerpolicy: "no-referrer", alt: user.name } });
-        profile.createSpan({ text: user.name + " · UID " + uid });
-        button(profile, "打开主页", () => p.openWebsite("https://space.bilibili.com/" + uid));
-      } catch (error) {
-        if (generation === uploaderGeneration) profile.setText("UID " + uid + " · " + error.message);
-      }
-    }));
-  };
-  uploaders.input().addEventListener("change", () => { void renderUploaders(); });
-  void renderUploaders();
-
-
-  }
+  } else heading("bilibili");
+  renderBiliUploaders(p, el);
 
   const openExternal = (url) => Platform.isMobile ? p.openWebsite(url) : shell.openExternal(url);
   const communityStart = el.children.length;
@@ -328,7 +371,11 @@ Connections.prototype.display = function () {
     new Setting(el).setName(name).addButton((b) => b.setButtonText(text).setIcon(icon).onClick(() =>
       new Panel(p, name, (body) => {
         body.parentElement.addClass("al-community-modal");
-        body.createEl("img", { attr: { src: communityImages[kind], alt: name }, cls: "al-community-image" });
+        const artwork = kind === "sponsor"
+          ? body.createDiv({ cls: "al-sponsor-codes", attr: { role: "region", "aria-label": "收款码", tabindex: "0" } })
+          : body;
+        const alt = kind === "sponsor" ? "微信支付、支付宝和 USDT（Aptos）收款码" : name;
+        artwork.createEl("img", { attr: { src: communityImages[kind], alt }, cls: "al-community-image" });
         new Setting(body).setName("作者GitHub主页").addButton((link) => link.setButtonText("打开GitHub").setIcon("github").onClick(() => openExternal("https://github.com/beimohai")));
         new Setting(body).setName("作者B站主页").addButton((link) => link.setButtonText("打开B站").setIcon("external-link").onClick(() => openExternal("https://space.bilibili.com/1065768987")));
         if (kind === "feedback") new Setting(body).setName("问题反馈").addButton((link) => link.setButtonText("打开 GitHub Issues").setIcon("message-square-warning").onClick(() => openExternal("https://github.com/beimohai/AniLink-Obsidian/issues")));

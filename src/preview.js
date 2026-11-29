@@ -1,5 +1,5 @@
 // Each navigation owns its events and timers, including delayed recovery.
-Dashboard.prototype.bindInformationPreview = function (page, isActive, retry) {
+Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fallbackUrl) {
   const guest = page.guest;
   guest.dataset.previewBound = "1";
   let timeout, recovery;
@@ -24,11 +24,13 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry) {
     page.loading.hidden = !isActive();
     C.record(this.p.state, `网页预览 ${page.url} · ${reason}`);
     this.p.persist();
-    if (recover && isActive() && !page.recoveryAttempted) {
+    if ((recover || fallbackUrl) && isActive() && !page.recoveryAttempted) {
       page.recoveryAttempted = true;
       recovery = window.setTimeout(() => {
-        if (current() && page.failed && isActive())
+        if (current() && page.failed && isActive()) {
+          if (fallbackUrl) page.url = fallbackUrl;
           retry().catch((error) => new Notice(error.message));
+        }
       }, 500);
     }
   };

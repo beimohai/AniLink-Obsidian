@@ -50,7 +50,9 @@ try {
      }
     $tasks = Invoke-RestMethod -Uri "$root/api/v2/torrents/info" -WebSession $qbSession -TimeoutSec 20
     if ($settings.clearCompletedTasks) {
+     # AniLink imports its own tasks before clearing them, including when Obsidian was closed.
      $completed = @($tasks | Where-Object {
+      $_.category -notmatch '^AniLink-\d+$' -and
       $_.state -notmatch 'checking|moving|allocating' -and
       ($_.progress -ge 1 -or ($_.state -eq 'missingFiles' -and $_.completion_on -gt 0))
      })

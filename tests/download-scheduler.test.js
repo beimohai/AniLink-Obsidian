@@ -11,7 +11,7 @@ test("login scheduler refreshes AniLink feeds and records its completed idle exi
   const quote = (value) => "'" + value.replace(/'/g, "''") + "'";
   try {
     fs.writeFileSync(path.join(root, "data.json"), JSON.stringify({ state: { settings: { qbUrl: "http://127.0.0.1:8080", qbUser: "other-device", idleMinutes: 120 } } }));
-    fs.writeFileSync(path.join(root, "device.json"), JSON.stringify({ settings: { qbUser: "local-device", idleMinutes: 1 } }));
+    fs.writeFileSync(path.join(root, "device.json"), JSON.stringify({ settings: { qbUser: "local-device", idleMinutes: 1, clearCompletedTasks: true } }));
     fs.writeFileSync(path.join(root, "scheduler.json"), JSON.stringify({ dataFile: path.join(root, "data.json"), deviceSettingsFile: path.join(root, "device.json"), exe: "test-qbittorrent.exe" }));
     // Isolate the test's mutex from a real login scheduler already running.
     const schedulerSource = fs.readFileSync(path.resolve("scripts/download-scheduler.ps1"), "utf8");
@@ -27,12 +27,15 @@ function Get-CimInstance { [pscustomobject]@{ExecutablePath='test-qbittorrent.ex
 function Invoke-RestMethod {
  param($Uri, $WebSession, $TimeoutSec)
  if ($Uri -like '*/rss/items') { return [pscustomobject]@{'AniLink-42'=[pscustomobject]@{url='https://example.test/rss'}; Other=[pscustomobject]@{url='https://example.test/other'}} }
- if ($Uri -like '*/torrents/info') { return @() }
+ if ($Uri -like '*/torrents/info') { return @(
+  [pscustomobject]@{hash='managed';category='AniLink-42';progress=1;state='uploading'}
+  [pscustomobject]@{hash='other';category='Other';progress=1;state='uploading'}
+ ) }
  throw "Unexpected REST request: $Uri"
 }
 function Invoke-WebRequest {
  param($Uri, $Method, $Body, $SessionVariable, $WebSession, $TimeoutSec, [switch]$UseBasicParsing)
- $global:anilinkTestRequests += [pscustomobject]@{uri=$Uri;itemPath=$Body.itemPath;username=$Body.username}
+ $global:anilinkTestRequests += [pscustomobject]@{uri=$Uri;itemPath=$Body.itemPath;username=$Body.username;hashes=$Body.hashes;deleteFiles=$Body.deleteFiles}
 }
 function Start-Sleep { throw 'Scheduler did not complete its idle exit' }
 & ${quote(schedulerPath)} -Once -ManageRunning -ConfigPath ${quote(path.join(root, "scheduler.json"))}
@@ -43,6 +46,7 @@ ConvertTo-Json -InputObject @($global:anilinkTestRequests) -Compress
     const requests = JSON.parse(result.stdout.trim());
     assert.equal(requests.find((request) => request.uri.endsWith("/auth/login")).username, "local-device");
     assert.deepEqual(requests.filter((request) => request.uri.endsWith("/rss/refreshItem")).map((request) => request.itemPath), ["AniLink-42"]);
+    assert.deepEqual(requests.filter((request) => request.uri.endsWith("/torrents/delete")).map(({ hashes, deleteFiles }) => [hashes, deleteFiles]), [["other", "false"]]);
     assert.ok(requests.some((request) => request.uri.endsWith("/app/shutdown")));
     const status = JSON.parse(fs.readFileSync(path.join(root, "scheduler-status.json"), "utf8").replace(/^\uFEFF/, ""));
     assert.equal(status.state, "idle-exit");

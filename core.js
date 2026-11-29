@@ -3,6 +3,14 @@
 const { Platform } = typeof window === "undefined" ? { Platform: { isDesktop: true } } : /** @type {typeof import('obsidian')} */ (require("obsidian"));
 const path = Platform.isDesktop ? /** @type {typeof import("node:path")} */ (require("path")) : null;
 const VIDEO = /\.(mkv|mp4|avi|webm|mov|m4v|ts)$/i;
+const TYPED_EPISODE = "\\bS\\d{1,2}E(\\d{1,3})(?!\\d)";
+const TYPED_RANGE = "(?:E\\d|\\s*[-~～]\\s*(?:(?:S\\d{1,2})?E\\d|\\d{1,3}(?=v\\d|\\b))|.*\\bS\\d{1,2}E\\d)";
+const EPISODE_RANGE = "(?:^|[^\\d])\\d{1,3}\\s*[-~～]\\s*\\d{1,3}(?!\\d)";
+const typedEpisode = new RegExp(TYPED_EPISODE, "i");
+const typedRange = new RegExp("^" + TYPED_RANGE, "i");
+const episodeRange = new RegExp(EPISODE_RANGE);
+const LEGACY_BILI_UPLOADERS = "4262884,5306996,690151424,154244413,442715778,3546957240862932";
+const DEFAULT_BILI_UPLOADERS = "4262884,5306996,690151424,154244413,442715778,3493112693394137,3546957240862932,3706930719623582,3745006779109146,3546960535489453";
 const STATUS = {
   0: "未收藏（本地）",
   1: "想看",
@@ -74,12 +82,43 @@ const defaults = () => ({
     biliRegional: true,
     biliCutAlignment: true,
     biliFilterRules: [],
-    biliUploaders: "4262884,5306996,690151424,154244413,442715778,3546957240862932",
+    biliUploaders: DEFAULT_BILI_UPLOADERS,
   },
   shows: [],
   queue: [],
   events: [],
 });
+/** @param {unknown} value */
+function biliUploaderIds(value) {
+  const tokens = String(value ?? "")
+    .replace(/\bUID\s*[:：]\s*/gi, "")
+    .split(/[\s,，、;；]+/)
+    .filter(Boolean);
+  const ids = new Set();
+  for (const token of tokens) {
+    let uid = token;
+    if (!/^\d+$/.test(uid)) {
+      try {
+        const url = new URL(/^https?:\/\//i.test(token) ? token : "https://" + token);
+        uid = url.hostname === "space.bilibili.com" && !url.username && !url.password
+          ? url.pathname.match(/^\/(\d+)(?:\/|$)/)?.[1]
+          : undefined;
+      } catch {
+        return [];
+      }
+    }
+    if (!uid || !/[1-9]/.test(uid)) return [];
+    ids.add(uid.replace(/^0+/, ""));
+  }
+  return [...ids];
+}
+/** @param {AniLinkData.Settings} settings */
+function migrateBiliUploaders(settings) {
+  if (settings.biliUploadersVersion === 2) return;
+  if (settings.biliUploaders == null || biliUploaderIds(settings.biliUploaders).join(",") === LEGACY_BILI_UPLOADERS)
+    settings.biliUploaders = DEFAULT_BILI_UPLOADERS;
+  settings.biliUploadersVersion = 2;
+}
 /** @param {unknown} s */
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // A single directory component valid on Windows, macOS and Linux.
@@ -149,17 +188,19 @@ function baseUrl(value) {
 }
 /** @param {string} name */
 function parseEpisode(name) {
-  const n = (path ? path.basename(String(name)) : String(name).replace(/\/+$/, "").split("/").pop())
+  const n = String(name).split(/[\\/]/).at(-1)
     .replace(VIDEO, "")
     .replace(/\b(?:Season|S)\s*\d{1,2}(?=\s+-\s+\d)/gi, "Season");
-  if (
-    /(?:\bcomplete\b|\bbatch\b|合集|全集|(?:^|[^\d])\d{1,3}\s*[-~～]\s*\d{1,3}(?!\d))/i.test(
-      n,
-    )
-  )
-    return null;
+  if (/\bcomplete\b|\bbatch\b|合集|全集/i.test(n)) return null;
+  // An explicit season/episode can follow a title containing a numeric hyphen.
+  const typed = n.match(typedEpisode);
+  if (typed) {
+    const rest = n.slice(typed.index + typed[0].length);
+    if (typedRange.test(rest)) return null;
+    return Number(typed[1]);
+  }
+  if (episodeRange.test(n)) return null;
   const patterns = [
-    /S\d{1,2}E(\d{1,3})(?!\d)/i,
     /(?:\bEP?|第)\s*(\d{1,3})(?:[话話集]|\b)/i,
     /\[\s*(\d{1,3})(?:v\d+)?\s*\]/i,
     /\s-\s*(\d{1,3})(?:v\d+)?(?:\b|\s|\[)/i,
@@ -191,7 +232,7 @@ function ruleName(show) {
   return `AniLink-${show.id}`;
 }
 /** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub */
-function buildRule(show, sub = show.subscription) {
+function buildRule(show, sub = show.subscription, requireEpisode = true) {
   if (!sub?.feed) throw Error("请先填写 RSS 地址");
   feedUrl(sub.feed);
   const start = Number(sub.start || 1),
@@ -224,7 +265,8 @@ function buildRule(show, sub = show.subscription) {
     "全集",
     "\\bbatch\\b",
     "\\bcomplete\\b",
-    "(?:^|[^A-Za-z\\d])\\d{1,3}\\s*[-~～]\\s*\\d{1,3}(?!\\d)",
+    `^(?!.*${TYPED_EPISODE}).*(?:^|[^A-Za-z\\d])\\d{1,3}\\s*[-~～]\\s*\\d{1,3}(?!\\d)`,
+    TYPED_EPISODE + TYPED_RANGE,
   ];
   const profile = sub.profile;
   const required = [];
@@ -234,7 +276,7 @@ function buildRule(show, sub = show.subscription) {
       excludes.push(languages.简繁);
     }
     if (profile.codec) required.push(/^(HEVC|H[. ]?265|X265)$/i.test(profile.codec) ? "(?:HEVC|H[. ]?265|X265)" : /^(AVC|H[. ]?264|X264)$/i.test(profile.codec) ? "(?:AVC|H[. ]?264|X264)" : esc(profile.codec));
-    const subtitles = { 内封: "[内內]封", 内嵌: "[内內]嵌", 外挂: "外[挂掛]" };
+    const subtitles = { 内封: "[内內]封", 内嵌: "[内內]嵌", 外挂: "外[挂掛]", 无字幕: NO_SUBTITLE };
     if (subtitles[profile.subtitle]) required.push(subtitles[profile.subtitle]);
   }
   if (sub.exclude?.trim())
@@ -273,7 +315,7 @@ function buildRule(show, sub = show.subscription) {
         return `(?=.*${pattern})`;
       }).join("") +
       (legacyTitles.length ? `(?:${required.map((w) => `(?=.*${w})`).join("")}|(?=^(?:${legacyTitles.map(esc).join("|")})$))` : required.map((w) => `(?=.*${w})`).join("")) +
-      `(?=.*${episode}).*`,
+      (requireEpisode ? `(?=.*${episode})` : "") + ".*",
     mustNotContain: excludes.join("|"),
     episodeFilter: "",
     smartFilter: false,
@@ -285,19 +327,13 @@ function buildRule(show, sub = show.subscription) {
   };
 }
 /** @param {string} title @param {AniLinkData.Subscription} sub */
-function previewMatch(title, sub) {
+function previewMatch(title, sub, requireEpisode = true) {
+  const rule = buildRule({ id: 0, blockedTitles: [] }, sub, requireEpisode);
+  const number = requireEpisode ? parseEpisode(title) : null;
   return (
-    new RegExp(
-      buildRule({ id: 0, blockedTitles: [] }, sub).mustContain,
-      "i",
-    ).test(title) &&
-    !new RegExp(
-      buildRule({ id: 0, blockedTitles: [] }, sub).mustNotContain,
-      "i",
-    ).test(title) &&
-    parseEpisode(title) !== null &&
-    parseEpisode(title) >= Number(sub.start || 1) &&
-    parseEpisode(title) <= Number(sub.end || 999)
+    new RegExp(rule.mustContain, "i").test(title) &&
+    !new RegExp(rule.mustNotContain, "i").test(title) &&
+    (!requireEpisode || (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999)))
   );
 }
 /** @param {string} file @param {AniLinkData.Settings} settings */
@@ -319,8 +355,33 @@ function localPath(file, settings) {
   }
   return file;
 }
+/** @param {AniLinkData.BangumiSubject} subject */
+function bangumiAliases(subject) {
+  if (!Array.isArray(subject?.infobox)) return undefined;
+  const nameField = /^(?:[别別][名称稱]|[译譯]名|俗称|昵称|暱稱|[简簡][称稱]|[缩縮][写寫]|[罗羅][马馬][字音]|(?:简体中文|繁體中文|繁体中文|简体|繁[体體]|中文|日文|英文|韓文|韩文|原文|官方|非官方|旧|舊)(?:[译譯]名|名)|aliases?|alternative\s+(?:titles?|names?))$/i;
+  const key = (name) => name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+  const seen = new Set([subject.name, subject.name_cn].filter((name) => typeof name === "string").map(key));
+  const names = [];
+  for (const field of subject.infobox) {
+    if (!nameField.test(String(field?.key || "").normalize("NFKC").trim())) continue;
+    const { value } = field;
+    for (const entry of Array.isArray(value) ? value : [value]) {
+      const text = typeof entry === "string" ? entry : entry?.v;
+      if (typeof text !== "string") continue;
+      for (const part of text.split(/\r?\n|<br\s*\/?>/i)) {
+        const name = part.trim().replace(/\s+/g, " ");
+        if (!name || name.length > 160 || /https?:\/\/|<\/?[a-z][^>]*>|\[(?:url|img)(?:=|\])/i.test(name)) continue;
+        const identity = key(name);
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        names.push(name);
+      }
+    }
+  }
+  return names;
+}
 /** @param {AniLinkData.Show} show */
-function biliNames(show) {
+function biliNames(show, includeBangumiAliases = true) {
   // Verified alternate translation used by the configured uploader for this
   // Bangumi subject. Keep it scoped to the stable ID to avoid fuzzy matches.
   const verified = Number(show.id) === 634210
@@ -328,35 +389,111 @@ function biliNames(show) {
     : [];
   const official = show.title === "异世界舅舅" ? ["奇幻世界舅舅"] : [];
   if (Number(show.id) === 513878) official.push("赛博朋克 边缘行者 第二季");
-  return [...new Set([show.title, show.name, ...(show.biliAliases || []), ...verified, ...official].filter(Boolean))];
+  const ranmaSeason = { 489820: "第一季", 529966: "第二季", 637802: "第三季" }[Number(show.id)];
+  if (ranmaSeason) for (const name of ["乱马", "乱马二分之一", "乱马½"])
+    verified.push(name + " " + ranmaSeason);
+  return [...new Set([show.title, show.name, ...(show.biliAliases || []), ...verified, ...official,
+    ...(includeBangumiAliases ? show.bangumiAliases || [] : [])].filter(Boolean))];
+}
+const BILI_SEASON = /第\s*([0-9一二三四五六七八九十]+)\s*(?:部分|クール|季|期)|\b(?:season|part)\s*(\d{1,2})|\bS(\d{1,2})(?=E\d|\b)|\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/gi;
+const BILI_EXTRA = /解[说說]|[預预]告|混剪|[盤盘][點点]|速看|reaction|AMV|MAD|[劇剧][場场]版|\bOVA\b/i;
+const BILI_COLLECTION = /[全共]\s*\d{1,3}\s*[话話集]|合集|全集|[週周]更/i;
+/** @param {string} value */
+function biliNumber(value) {
+  if (/^\d+$/.test(value)) return Number(value);
+  const digits = "〇一二三四五六七八九";
+  if (!value.includes("十")) return value.length === 1 ? digits.indexOf(value) : -1;
+  const [tens, ones] = value.split("十");
+  return (tens ? digits.indexOf(tens) : 1) * 10 + (ones ? digits.indexOf(ones) : 0);
+}
+/** @param {string} value */
+function biliSeasons(value) {
+  const title = String(value || "").normalize("NFKC");
+  const seasons = new Set([...title.matchAll(BILI_SEASON)].map((item) => biliNumber(item[1] || item[2] || item[3] || item[4])));
+  const collection = title.match(/全\s*(?:([0-9一二三四五六七八九十]+)\s*[-~至]\s*)?([0-9一二三四五六七八九十]+)\s*季/);
+  if (collection) {
+    const first = collection[1] ? biliNumber(collection[1]) : 1;
+    const last = biliNumber(collection[2]);
+    if (first > 0 && last >= first && last <= 99)
+      for (let n = first; n <= last; n++) seasons.add(n);
+  }
+  return seasons;
+}
+/** @param {AniLinkData.Show} show */
+function biliShowSeason(show) {
+  const declared = [...biliSeasons(show.title), ...biliSeasons(show.name)].find((number) => number > 0);
+  const trailing = [show.title, show.name].map((name) => Number(String(name || "").match(/\s+(\d{1,2})$/)?.[1])).find((number) => number > 0);
+  return declared || trailing || 1;
+}
+/** @param {AniLinkData.Show} show @param {string} title */
+function biliSeriesRank(show, title, names = biliNames(show, false)) {
+  const normalize = (text) => String(text).normalize("NFKC")
+    .replace(/二分之[一壹]|二分の一|1\s*[/⁄∕]\s*2/g, "半")
+    .replace(/亂馬/g, "乱马")
+    .replace(BILI_SEASON, "").replace(/\s+\d{1,2}$/, "").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
+  const label = normalize(title);
+  const bases = names.map(normalize);
+  if (bases.some((base) => base.length >= 3 && label.includes(base))) return 2;
+  if (bases.includes("乱马") && label.includes("乱马")) return 1;
+  return (show.bangumiAliases || []).some((alias) => {
+    const base = normalize(alias);
+    const minimum = /\p{Script=Han}/u.test(base) ? 2 : 4;
+    return base.length >= minimum && label.includes(base);
+  }) ? 1 : 0;
 }
 /** @param {AniLinkData.Show} show @param {string} title */
 function biliTitleMatches(show, title) {
-  const seasonPattern = /第\s*([0-9一二三四五六七八九十]+)\s*(?:部分|クール|季|期)|(?:season|part)\s*(\d+)/i;
-  const season = (text) => {
-    const match = String(text || "").match(seasonPattern);
-    if (!match) return Number(String(text || "").match(/\s+(\d{1,2})$/)?.[1]) || null;
-    const value = match[1] || match[2];
-    return /^\d+$/.test(value) ? Number(value) : "一二三四五六七八九十".indexOf(value) + 1 || null;
-  };
-  const normalize = (text) => String(text).normalize("NFKC")
-    .replace(seasonPattern, "").replace(/\s+\d{1,2}$/, "").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
-  if (/解说|預告|预告|混剪|盘点|速看|reaction|AMV|MAD/i.test(title)) return false;
-  const expected = season(show.title) || season(show.name) || 1;
-  const actual = season(title) || 1;
-  if (actual !== expected) return false;
-  return biliNames(show).some((name) => {
-    const base = normalize(name);
-    return base.length >= 3 && normalize(title).includes(base);
-  });
+  if (BILI_EXTRA.test(title)) return false;
+  const seasons = biliSeasons(title);
+  const expected = biliShowSeason(show);
+  return (seasons.size === 1 ? seasons.has(expected) : !seasons.size && expected === 1) && biliSeriesRank(show, title) > 0;
 }
 /** @param {{part?: string, page?: number}} page @param {string} title */
 function biliPageEpisode(page, title) {
-  const explicit = parseEpisode(page.part);
-  if (explicit !== null) return explicit;
-  const leading = Number(String(page.part || "").match(/^\s*(\d{1,3})(?=\s|$|[.、_])/)?.[1]);
-  if (leading > 0 && leading === Number(page.page)) return leading;
-  return parseEpisode(title);
+  const number = (value, part) => {
+    const text = String(value || "").normalize("NFKC");
+    const label = text.match(/第\s*([0-9一二三四五六七八九十]+)\s*[话話集回]/);
+    if (label) return biliNumber(label[1]);
+    if (typedEpisode.test(text)) return parseEpisode(text);
+    const episodeText = text.replace(BILI_SEASON, "");
+    const explicit = parseEpisode(episodeText);
+    if (explicit !== null || !part) return explicit;
+    const leading = episodeText.match(/^\s*[-_:·]?\s*(\d{1,3})(?=\s|$|[.、_\-话話集])/);
+    return leading ? Number(leading[1]) : null;
+  };
+  return number(page.part, true) ?? number(title, false);
+}
+/** @param {AniLinkData.Show} show @param {AniLinkData.Episode} episode */
+function biliMatchingPages(show, episode, video) {
+  const normal = show.episodes.filter((item) => item.type === 0).sort((a, b) => a.sort - b.sort);
+  const current = normal.findIndex((item) => item.id === episode.id) + 1;
+  if (!current || BILI_EXTRA.test(video.title)) return [];
+  const local = Number(episode.ep) || current;
+  const absolute = Number(episode.sort);
+  const expected = biliShowSeason(show);
+  const seasons = biliSeasons(video.title);
+  if (seasons.size && !seasons.has(expected)) return [];
+  const names = biliNames(show, false);
+  const series = biliSeriesRank(show, video.title, names);
+  const pages = (video.pages || []);
+  return pages.flatMap((page) => {
+    if (!page.cid || !(page.duration >= 600) || BILI_EXTRA.test(page.part) || /^\s*(?:SP\b|[週周]更|更新中)/i.test(page.part)) return [];
+    const partSeasons = biliSeasons(page.part);
+    if (partSeasons.size && !partSeasons.has(expected)) return [];
+    const partNumber = biliPageEpisode(page, "");
+    const titleNumber = pages.length === 1 ? biliPageEpisode({}, video.title) : null;
+    const isTarget = (number) => number === local || number === absolute;
+    const number = [partNumber, titleNumber].find(isTarget);
+    if (!number) return [];
+    const rank = Math.max(series, biliSeriesRank(show, page.part, names));
+    if (!rank && (pages.length < 2 || !BILI_COLLECTION.test(video.title))) return [];
+    const scoped = partSeasons.size === 1 || seasons.size === 1 ||
+      (!partSeasons.size && !seasons.size && expected === 1 && rank === 2);
+    const overlapping = number !== local && normal.some((item, index) => item.id !== episode.id &&
+      (Number(item.ep) || index + 1) === number);
+    const conflicting = partNumber !== null && titleNumber !== null && ![partNumber, titleNumber].every(isTarget);
+    return [{ page, verifyEpisode: rank < 2 || !scoped || overlapping || conflicting }];
+  });
 }
 /** @param {AniLinkData.State} state @param {AniLinkData.Job} job */
 function queueJob(state, job) {
@@ -399,10 +536,12 @@ function record(state, message) {
 }
 /** @param {AniLinkData.BangumiSubject} subject @param {AniLinkData.BangumiEpisode[]} episodes @returns {AniLinkData.Show} */
 function newShow(subject, episodes = []) {
+  const aliases = bangumiAliases(subject);
   return {
     id: Number(subject.id),
     title: subject.name_cn || subject.name,
     name: subject.name,
+    ...(aliases ? { bangumiAliases: aliases } : {}),
     cover: subject.images?.medium || subject.images?.common || "",
     date: subject.date || "",
     total:
@@ -496,10 +635,17 @@ class Bangumi {
   }
   /** @param {string} endpoint @param {string} method @param {unknown} body */
   async call(endpoint, method = "GET", body) {
-    return this.http.json(this.baseUrl + endpoint, method, body, {
+    const headers = {
       "User-Agent": "AniLink/0.1.0 (Obsidian desktop integration)",
       ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-    });
+    };
+    try {
+      return await this.http.json(this.baseUrl + endpoint, method, body, headers);
+    } catch (error) {
+      const readOnly = method === "GET" || (method === "POST" && endpoint.startsWith("/v0/search/subjects?"));
+      if (!readOnly || !["https://api.bgm.lat", "https://api.bangumi.lat"].includes(this.baseUrl)) throw error;
+      return this.http.json("https://api.bgm.tv" + endpoint, method, body, headers);
+    }
   }
   /** @param {string} keyword @param {number} offset @param {string} sort */
   search(keyword, offset = 0, sort = "match") {
@@ -679,14 +825,14 @@ class QBittorrent {
     return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
   }
 }
-/** @param {AniLinkData.Show} show @param {string} title */
-function resolveEpisode(show, title) {
+/** @param {AniLinkData.Show} show @param {string} title @param {string | null} [numbering] */
+function resolveEpisode(show, title, numbering = show.subscription?.numbering) {
   const number = parseEpisode(title);
   if (number === null) return null;
   const eps = show.episodes
     .filter((e) => e.type === 0)
     .sort((a, b) => a.sort - b.sort);
-  const typed = String(title).match(/S(\d{1,2})E\d{1,3}/i);
+  const typed = String(title).split(/[\\/]/).at(-1).match(/\bS(\d{1,2})E\d{1,3}/i);
   const season = String(show.title + " " + show.name).match(
     /第\s*([\d一二三四五六七八九十]+)\s*[季期]/,
   );
@@ -717,8 +863,8 @@ function resolveEpisode(show, title) {
       ? eps[number - 1]
       : null;
   if (typed) return local || null;
-  if (show.subscription?.numbering === "local") return local || null;
-  if (show.subscription?.numbering === "absolute") return absolute || null;
+  if (numbering === "local") return local || null;
+  if (numbering === "absolute") return absolute || null;
   if (absolute && local && absolute.id !== local.id) return null;
   return absolute || local || null;
 }
@@ -744,6 +890,8 @@ function sourceQueries(show, query) {
   ];
 }
 /** @param {string} title @returns {AniLinkData.ReleaseTags} */
+const NO_SUBTITLE = "(?:[无無]字幕|字幕なし|\\bno[ _-]*subs?(?:titles?)?\\b|生肉|\\[\\s*raw\\s*\\])";
+const noSubtitle = new RegExp(NO_SUBTITLE, "i");
 function releaseTags(title) {
   return {
     language: /简繁|簡繁|CH[ST][ _&+/-]*CH[ST]/i.test(title)
@@ -760,7 +908,9 @@ function releaseTags(title) {
     codec: (
       (title.match(/HEVC|AVC|[HX][. ]?26[45]|AV1/i) || [])[0] || ""
     ).toUpperCase().replace(/^[HX][. ]?265$/, "HEVC").replace(/^[HX][. ]?264$/, "AVC"),
-    subtitle: /内封|內封/.test(title)
+    subtitle: noSubtitle.test(title)
+      ? "无字幕"
+      : /内封|內封/.test(title)
       ? "内封"
       : /内嵌|內嵌/.test(title)
         ? "内嵌"
@@ -784,7 +934,7 @@ function releaseProfiles(articles) {
   const count = (profile) => fields.filter((field) => known(profile.tags[field])).length;
   const merged = new Set();
   for (const profile of profiles) {
-    const candidates = profiles.filter((candidate) => count(candidate) > count(profile) && fields.every((field) => !known(profile.tags[field]) || profile.tags[field] === candidate.tags[field]));
+    const candidates = profiles.filter((candidate) => (candidate.tags.subtitle !== "无字幕" || profile.tags.subtitle === "无字幕") && count(candidate) > count(profile) && fields.every((field) => !known(profile.tags[field]) || profile.tags[field] === candidate.tags[field]));
     const maximal = candidates.filter((candidate) => !candidates.some((other) => count(other) > count(candidate) && fields.every((field) => !known(candidate.tags[field]) || candidate.tags[field] === other.tags[field])));
     if (maximal.length !== 1) continue;
     const target = maximal[0];
@@ -801,33 +951,122 @@ function matchesSourceSearch(tags, search) {
     return !selected.length || selected.some((value) => field === "quality" ? tags[field].includes(value) : tags[field] === (value === "多语" ? "双语" : value));
   });
 }
+/** @param {number} showId @param {number} episodeId */
+function episodeDownloadTag(showId, episodeId) {
+  return `AniLink-${showId}-Episode-${episodeId}`;
+}
+/** @param {string} value */
+function rssTorrentHash(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "magnet:") {
+      let v2;
+      for (const topic of url.searchParams.getAll("xt")) {
+        const hash = topic.match(/^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i)?.[1];
+        if (hash?.length === 40) return hash.toLowerCase();
+        if (hash) {
+          const bits = [...hash.toUpperCase()].map((char) =>
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char).toString(2).padStart(5, "0")).join("");
+          return bits.match(/.{8}/g).map((byte) => parseInt(byte, 2).toString(16).padStart(2, "0")).join("");
+        }
+        v2 ||= topic.match(/^urn:btmh:1220([a-f0-9]{64})$/i)?.[1].toLowerCase();
+      }
+      return v2;
+    }
+    // Mikan permalinks and enclosure paths expose the v1 info hash.
+    if (["https:", "http:"].includes(url.protocol) && ["mikanani.me", "mikanime.tv"].includes(url.hostname))
+      return (url.pathname.match(/^\/Download\/\d{8}\/([a-f0-9]{40})\.torrent$/i) ||
+        url.pathname.match(/^\/Home\/Episode\/([a-f0-9]{40})\/?$/i))?.[1].toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article} article */
+function rssEpisodeId(show, article) {
+  const ids = new Set();
+  const explicit = String(article.bangumiEpisodeId ?? "");
+  if (/^[1-9]\d*$/.test(explicit)) ids.add(Number(explicit));
+  for (const value of [article.link, article.id]) {
+    try {
+      const url = new URL(String(value));
+      if (!["http:", "https:"].includes(url.protocol) ||
+        !["bgm.tv", "bangumi.tv", "chii.in"].includes(url.hostname)) continue;
+      const id = url.pathname.match(/^\/ep\/([1-9]\d*)\/?$/)?.[1];
+      if (id) ids.add(Number(id));
+    } catch { /* Unrelated RSS link or GUID. */ }
+  }
+  if (!ids.size) return undefined;
+  if (ids.size !== 1) return null;
+  const id = [...ids][0];
+  return show.episodes.some((episode) => episode.id === id) ? id : null;
+}
+/** @param {string} file */
+function mediaPathKey(file) {
+  if (!file || !path) return "";
+  const normalized = path.normalize(file);
+  return path.sep === "\\" ? normalized.toLowerCase() : normalized;
+}
+/** @param {string} directory @param {string} name @param {AniLinkData.Settings} settings */
+function torrentFilePath(directory, name, settings) {
+  const relative = name.split(/[\\/]/);
+  const fsPath = directory?.includes("\\") || /^[A-Za-z]:/.test(directory)
+    ? path.win32.join(directory, ...relative)
+    : path.posix.join(directory || "", ...relative);
+  return localPath(fsPath, settings);
+}
+/** @param {import('node:fs').Stats} stat */
+function localMediaIdentity(stat) {
+  return stat?.ino && stat.birthtimeMs ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}` : "";
+}
+/** @param {AniLinkData.Settings} settings */
+function remoteMediaStore(settings) {
+  const protocol = settings.remoteProtocol || "webdav";
+  const address = String(settings.remoteAddress || "").trim();
+  if (!address) return protocol;
+  const url = new URL(address.includes("://") ? address : protocol + "://" + address);
+  return protocol + ":" + url.host.toLowerCase() + url.pathname.replace(/\/+$/, "");
+}
+/** @param {string} value */
+function remoteMediaPath(value) {
+  const parts = String(value || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  if (!parts.length || parts.some((part) => part === "." || part === ".." || /[\r\n]/.test(part))) return "";
+  return "/" + parts.join("/");
+}
+/** @param {AniLinkData.Show[]} shows @param {string} store @param {Map<string, string>} catalog */
+function reconcileRemoteMedia(shows, store, catalog) {
+  for (const show of shows) for (const episode of show.episodes)
+    for (const file of episode.files || []) {
+      if (!file.remotePath) continue;
+      const name = (!file.remoteStore || file.remoteStore === store) && catalog.get(remoteMediaPath(file.remotePath));
+      file.localExists = !!name;
+      if (name) Object.assign(file, { name, remoteStore: store, remotePath: remoteMediaPath(file.remotePath), episodeId: episode.id });
+    }
+}
 /** @param {AniLinkData.Show} show @param {AniLinkData.Torrent[]} torrents @param {AniLinkData.TorrentFile[][]} fileLists @param {AniLinkData.Settings} settings */
 function mergeFiles(show, torrents, fileLists, settings) {
-  const old = new Map(
-    [
-      ...show.episodes.flatMap((e) => e.files || []),
-      ...(show.unmatched || []),
-    ].map((f) => [f.hash + ":" + f.index, f]),
-  );
+  const old = new Map();
+  for (const episode of show.episodes)
+    for (const file of episode.files || [])
+      if (file.hash) old.set(file.hash.toLowerCase() + ":" + file.index, { file, episodeId: episode.id });
+  for (const file of show.unmatched || [])
+    if (file.hash) old.set(file.hash.toLowerCase() + ":" + file.index, { file, episodeId: null });
+  const episodes = new Map(show.episodes.map((episode) => [episode.id, episode]));
+  const updated = new Set(torrents.map((task) => task.hash.toLowerCase()));
   const result = [];
   for (let i = 0; i < torrents.length; i++) {
     const task = torrents[i];
-    for (const f of fileLists[i]) {
-      if (!VIDEO.test(f.name)) continue;
-      const title =
-        parseEpisode(f.name) !== null
-          ? f.name
-          : fileLists[i].filter((x) => VIDEO.test(x.name)).length === 1
-            ? task.name
-            : "";
-      const previous = old.get(task.hash + ":" + f.index);
-      const ep =
-        show.episodes.find((e) => e.id === previous?.episodeId) ||
-        resolveEpisode(show, title);
-      const relative = f.name.split(/[\\/]/);
-      const full = task.save_path?.includes("\\")
-        ? path.win32.join(task.save_path, ...relative)
-        : path.posix.join(task.save_path || "", ...relative);
+    const videos = fileLists[i].filter((file) => VIDEO.test(file.name));
+    const tags = [...new Set((task.tags || "").split(",").map((tag) => tag.trim()))]
+      .filter((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
+    const tagged = tags.length === 1 && /^AniLink-(\d+)-Episode-(\d+)$/.exec(tags[0]);
+    const importedEpisode = videos.length === 1
+      ? tags.length === 0 ? episodes.get(task.rssEpisodeId) :
+        tagged && Number(tagged[1]) === show.id ? episodes.get(Number(tagged[2])) : null
+      : null;
+    for (const f of videos) {
+      const bound = old.get(task.hash.toLowerCase() + ":" + f.index);
+      const previous = bound?.file;
+      const ep = episodes.get(bound?.episodeId) || importedEpisode;
       result.push({
         ...previous,
         hash: task.hash,
@@ -842,15 +1081,19 @@ function mergeFiles(show, torrents, fileLists, settings) {
               : Date.now()
             : 0),
         progress: f.progress,
-        path: localPath(full, settings),
+        path: torrentFilePath(task.save_path, f.name, settings),
+        size: f.size,
+        localOnly: false,
         episodeId: ep?.id || null,
       });
     }
   }
-  for (const e of show.episodes)
-    e.files = result.filter((f) => f.episodeId === e.id);
-  show.unmatched = result.filter((f) => !f.episodeId);
-  return result;
+  const paths = new Set(result.map((file) => mediaPathKey(file.path)));
+  const keep = (file) => !updated.has(file.hash?.toLowerCase());
+  for (const e of show.episodes) e.files = [...(e.files || []).filter(keep), ...result.filter((f) => f.episodeId === e.id)];
+  show.unmatched = [...(show.unmatched || []).filter((file) => keep(file) &&
+    (file.remotePath || file.hash || !paths.has(mediaPathKey(file.path)))), ...result.filter((f) => !f.episodeId)];
+  return [...show.episodes.flatMap((episode) => episode.files), ...show.unmatched];
 }
 // Bangumi supplies a Japanese broadcast date, without a broadcast hour.
 function episodeAirState(date, japanDate) {
@@ -898,6 +1141,9 @@ function formatDate(value, format = "yyyy/mm/dd") {
 }
 
 module.exports = {
+  DEFAULT_BILI_UPLOADERS,
+  biliUploaderIds,
+  migrateBiliUploaders,
   formatDate,
   episodeAirState,
   japanBroadcastDate,
@@ -913,9 +1159,20 @@ module.exports = {
   baseUrl,
   parseEpisode,
   biliNames,
+  bangumiAliases,
   biliTitleMatches,
   biliPageEpisode,
+  biliMatchingPages,
   resolveEpisode,
+  episodeDownloadTag,
+  rssTorrentHash,
+  rssEpisodeId,
+  mediaPathKey,
+  localMediaIdentity,
+  torrentFilePath,
+  remoteMediaStore,
+  remoteMediaPath,
+  reconcileRemoteMedia,
   releaseTags,
   releaseProfiles,
   matchesSourceSearch,

@@ -17,7 +17,13 @@ AniLink is an anime management plugin for [Obsidian](https://obsidian.md/). It b
 - Update watched progress manually, save ratings and reviews, and push changes through the Bangumi task queue.
 - Preview Bangumi, Fanku and rating trends, or open their websites.
 
-Current release **1.0.15**, updated **2026-11-22**.
+Current release **1.0.16**, updated **2026-11-29**.
+
+### Changes in 1.0.16
+
+- Link downloaded video files by Bangumi episode ID and torrent file index. Files with insufficient metadata can be assigned once from the unrecognized files dialog.
+- Use Bangumi aliases and Bilibili multipart metadata to find candidate sources, then verify ambiguous matches against audio from separate scenes.
+- On Windows, DanDanPlay receives the XML for the selected video and prefers identifiable Simplified Chinese subtitles, then Traditional Chinese.
 
 ### Changes in 1.0.15
 
@@ -65,7 +71,9 @@ AniLink is available in the Obsidian community plugin directory. For manual upda
 | Bangumi access token | Collection, progress, rating and review synchronization |
 | Bilibili login session | Access to authenticated searches, source audio and danmaku |
 
-Install NumPy with `python -m pip install numpy`. Check that `python --version` and `ffmpeg -version` work in a terminal. DanDanPlay is recommended for video and companion XML danmaku. PotPlayer, mpv and VLC require their own danmaku support and have different automatic-loading behavior.
+Install NumPy with `python -m pip install numpy`. Check that `python --version` and `ffmpeg -version` work in a terminal. On Windows, AniLink passes DanDanPlay the XML named for the full video filename, such as `episode.mkv.anilink.xml`. PotPlayer, mpv and VLC require their own danmaku support.
+
+For Windows DanDanPlay, AniLink reads subtitle sidecar names and embedded track metadata. The order is Simplified Chinese, Traditional Chinese, Chinese with an unspecified variant, then other languages. A sidecar associated with the video takes precedence within the same language. Embedded subtitle selection requires FFprobe and FFmpeg.
 
 Other Obsidian plugins, ANI-RSS, AutoBangumi and public danmaku proxy services are optional integrations. The basic workflow uses qBittorrent directly.
 
@@ -73,14 +81,14 @@ Other Obsidian plugins, ANI-RSS, AutoBangumi and public danmaku proxy services a
 
 Enter your Bangumi token, qBittorrent executable, Web UI address, username and password, dedicated media directory, and player executable. The usual local Web UI address is `http://127.0.0.1:8080`. Configure its credentials in qBittorrent itself. This interface lets AniLink submit downloads and manage tasks and RSS rules.
 
-Sign in to Bilibili using the QR login window and configure uploader UIDs as needed. A valid login does not guarantee that Bilibili will accept every request. HTTP 412 is a server-side restriction and can still occur.
+Sign in to Bilibili using the QR login window. Paste a numeric UID, a `UID: 123` label or an uploader profile URL to add a source. The list supports deleting individual sources and restoring defaults. Bilibili may return HTTP 412 even with a valid login.
 
 ## Watching workflow
 
 1. Search for an anime and add it to your shelf with a collection status.
 2. Choose the correct season, subtitle group, language and release format, then subscribe.
-3. Keep qBittorrent running to check RSS and download new releases. AniLink displays locally available unwatched episodes.
-4. Select an episode and play it. When alignment is enabled, AniLink matches source audio, calculates a reliable offset, prepares merged XML and starts the player afterwards.
+3. Keep qBittorrent running to check RSS and download new releases. Manual downloads carry the selected episode ID. RSS downloads are assigned automatically when torrent and episode metadata can be verified. Use the unrecognized files dialog to assign specific videos when the metadata is incomplete or a torrent contains multiple videos.
+4. Select an episode and play it. AniLink searches the configured uploaders with Bangumi names and aliases. With alignment enabled, ambiguous results require agreement between audio samples from separate scenes before their comments are included.
 5. After watching, use the manual progress action to mark episodes up to the selected one as watched.
 6. Save your rating and review. Bangumi writes run through the background queue. Use Bangumi settings to push or pull and General settings to inspect logs.
 7. The local progress-action preference controls whether to keep files, remove the current file or remove watched files. A separate Bangumi preference marks a fully watched season as completed. Dropping a show retains its existing directory/RSS cleanup behavior. Putting a show on hold pauses subscriptions and keeps files.
@@ -122,7 +130,7 @@ Use Node.js 24 and the committed lockfile. The production build generates `main.
 
 If AniLink helps you manage your watching routine, you can support its maintenance. Thank you!
 
-![WeChat Pay and Alipay payment codes](assets/community/support.png)
+[![WeChat Pay, Alipay and USDT (Aptos) payment codes](assets/community/support.png)](assets/community/support.png)
 
 ## Feedback and community
 

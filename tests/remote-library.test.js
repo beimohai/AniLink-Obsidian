@@ -4,6 +4,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
+const os = require("node:os");
+const crypto = require("node:crypto");
 const C = require("../core");
 
 test("desktop remote scanning reconciles missing files without changing local media", async () => {
@@ -18,15 +20,81 @@ test("desktop remote scanning reconciles missing files without changing local me
   const local = { path: "local.mkv", localExists: true };
   const missing = { remotePath: "/anime/gone.mkv", localExists: true };
   const present = { remotePath: "/anime/unlabelled.mkv", localExists: true };
-  p.state.shows = [{ title: "Example", episodes: [{ files: [local, missing, present] }] }];
+  p.state.shows = [{ title: "Example", episodes: [{ id: 2, sort: 1, type: 0, files: [local, missing, present] }] }];
   p.remoteTarget = (directory) => directory;
-  p.remoteCommand = async () => JSON.stringify([{ Name: "unlabelled.mkv", Path: "unlabelled.mkv" }]);
+  p.remoteCommand = async () => JSON.stringify([
+    { Name: "unlabelled.mkv", Path: "unlabelled.mkv" },
+    { Name: "Example - 01.mkv", Path: "Example - 01.mkv" },
+  ]);
   await p.scanRemoteVideos();
   assert.equal(local.localExists, true);
   assert.equal(missing.localExists, false);
   assert.equal(present.localExists, true);
+  assert.equal(p.state.shows[0].episodes[0].files.length, 3);
+  assert.equal(p.remoteMedia.files.get("/anime/Example - 01.mkv"), "Example - 01.mkv");
   missing.localExists = true;
   p.remoteCommand = async () => { throw Error("offline"); };
   await assert.rejects(p.scanRemoteVideos(), /offline/);
   assert.equal(missing.localExists, true);
+});
+
+function remoteCacheFixture(t, rows, files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "anilink-remote-xml-"));
+  t.after(() => {
+    assert.ok(path.basename(root).startsWith("anilink-remote-xml-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  class AniLink {}
+  vm.runInNewContext(fs.readFileSync("src/remote.js", "utf8"), { AniLink, C, fs: fs.promises, path, crypto });
+  const p = new AniLink();
+  p.state = C.defaults();
+  Object.assign(p.state.settings, { remoteAddress: "https://example.test/dav", remoteDirectory: "/anime" });
+  p.manifest = { dir: "plugin" };
+  p.app = { vault: { adapter: { getBasePath: () => root } } };
+  p.localDanmakuTarget = (file) => file.path + ".anilink.xml";
+  p.remoteTarget = (name) => name;
+  const requests = [];
+  p.remoteCommand = async (_settings, args) => {
+    requests.push(Array.from(args).slice(0, 2));
+    const [command, source, target] = args;
+    if (command === "lsjson") return JSON.stringify(rows.map((Name) => ({ Name })));
+    if (command === "deletefile") return;
+    const content = files[source];
+    if (content === undefined) {
+      await fs.promises.writeFile(target, "partial");
+      throw Error("optional XML inaccessible");
+    }
+    await fs.promises.writeFile(target, content);
+  };
+  return { p, requests };
+}
+
+test("remote danmaku uses the exact video name and discards ambiguous legacy XML caches", async (t) => {
+  const { p, requests } = remoteCacheFixture(t,
+    ["same.mkv", "same.mp4", "same.xml", "same.mkv.anilink.xml"],
+    { "/anime/same.mkv": "first video", "/anime/same.mp4": "second video", "/anime/same.mkv.anilink.xml": "exact XML" });
+  const first = { remotePath: "/anime/same.mkv" };
+  const second = { remotePath: "/anime/same.mp4" };
+  await p.cacheRemoteVideo(first);
+  await p.cacheRemoteVideo(second);
+  const oldCache = path.join(path.dirname(second.path), "same.xml");
+  fs.writeFileSync(oldCache, "ambiguous stale XML");
+  await p.cacheRemoteVideo(second);
+  assert.equal(fs.readFileSync(first.path + ".anilink.xml", "utf8"), "exact XML");
+  assert.equal(fs.existsSync(second.path + ".anilink.xml"), false);
+  assert.equal(fs.existsSync(oldCache), false);
+  assert.ok(!requests.some(([command, source]) => command === "copyto" && source === "/anime/same.xml"));
+  await p.deleteRemoteMedia(first);
+  assert.deepEqual(requests.filter(([command]) => command === "deletefile"),
+    [["deletefile", "/anime/same.mkv"], ["deletefile", "/anime/same.mkv.anilink.xml"]]);
+});
+
+test("optional remote XML failure leaves a complete playable video and removes partial XML", async (t) => {
+  const { p } = remoteCacheFixture(t,
+    ["single.mkv", "single.xml"], { "/anime/single.mkv": "playable video" });
+  const file = { remotePath: "/anime/single.mkv" };
+  await p.cacheRemoteVideo(file);
+  assert.equal(fs.readFileSync(file.path, "utf8"), "playable video");
+  assert.deepEqual(fs.readdirSync(path.dirname(file.path)), ["single.mkv"]);
+  assert.ok(p.state.events.some(({ message }) => message.includes("远程弹幕读取失败")));
 });

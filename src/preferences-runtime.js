@@ -109,18 +109,32 @@ AniLink.prototype.play = async function (show, episode, file) {
   if (settings.remoteEnabled && settings.networkPlayer && settings.networkPlayer !== "local") {
     const base = new URL(settings.networkPlayerUrl);
     if (!["http:", "https:"].includes(base.protocol)) throw Error("播放器服务地址须为 HTTP(S)");
-    const mediaPath = (settings.networkPlayerRoot || "").replace(/\/$/, "") + "/" + String(file.remotePath || file.name).replace(/^\//, "");
+    if (!file.remotePath || (file.remoteStore && file.remoteStore !== C.remoteMediaStore(settings)))
+      throw Error("请先绑定此媒体库里的远程视频");
+    const mediaPath = (settings.networkPlayerRoot || "").replace(/[\\/]$/, "") + C.remoteMediaPath(file.remotePath);
     if (settings.networkPlayer === "kodi") {
       const result = await this.http.json(new URL("jsonrpc", base.href.endsWith("/") ? base : base.href + "/").href, "POST", { jsonrpc: "2.0", id: 1, method: "Player.Open", params: { item: { file: mediaPath } } });
       if (result.error) throw Error("Kodi 播放失败：" + result.error.message);
     } else {
       const headers = { "X-Emby-Token": settings.networkPlayerToken || "" };
       const root = base.href.replace(/\/$/, "");
-      const response = await this.http.json(root + "/Items?Recursive=true&Fields=Path&IncludeItemTypes=Episode&SearchTerm=" + encodeURIComponent(show.title), "GET", undefined, headers);
-      const matches = (response.Items || []).filter((item) => item.Path === mediaPath || item.Path?.replace(/\\/g, "/").endsWith("/" + file.name));
-      if (matches.length !== 1) throw Error("网络媒体库未找到唯一文件，请核对媒体路径");
+      const pathKey = (value) => {
+        const normalized = String(value || "").replace(/\\/g, "/");
+        return /^(?:[A-Za-z]:\/|\/\/)/.test(normalized) ? normalized.toLowerCase() : normalized;
+      };
+      const key = pathKey(mediaPath);
+      const ids = new Set();
+      for (let start = 0;;) {
+        const response = await this.http.json(root + "/Items?Recursive=true&Fields=Path&IncludeItemTypes=Episode,Movie,Video&Limit=200&StartIndex=" + start,
+          "GET", undefined, headers);
+        const rows = response.Items || [];
+        for (const item of rows) if (item.Id && pathKey(item.Path) === key) ids.add(item.Id);
+        start += rows.length;
+        if (!rows.length || start >= (response.TotalRecordCount ?? start) || ids.size > 1) break;
+      }
+      if (ids.size !== 1) throw Error("网络媒体库未找到唯一文件，请核对媒体路径");
       if (!settings.networkPlayerSession) throw Error("请填写在线播放器会话 ID");
-      await this.http.request(root + "/Sessions/" + encodeURIComponent(settings.networkPlayerSession) + "/Playing?PlayCommand=PlayNow&ItemIds=" + encodeURIComponent(matches[0].Id), "POST", undefined, headers);
+      await this.http.request(root + "/Sessions/" + encodeURIComponent(settings.networkPlayerSession) + "/Playing?PlayCommand=PlayNow&ItemIds=" + encodeURIComponent(ids.values().next().value), "POST", undefined, headers);
     }
     return;
   }
@@ -146,12 +160,12 @@ const settingsUploader = AniLink.prototype.prepareUploaderDanmaku;
 AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) {
   let uploaderResult;
   try { uploaderResult = await settingsUploader.call(this, show, episode, file); }
-  catch (error) { C.record(this.state, `${show.title} 第${episode.sort}集 · UP ${this.state.settings.biliUploaders || C.defaults().settings.biliUploaders} · 弹幕获取失败：${error.message}`); }
+  catch (error) { C.record(this.state, `${show.title} 第${episode.sort}集 · UP ${C.biliUploaderIds(this.state.settings.biliUploaders).join(",")} · 弹幕获取失败：${error.message}`); }
   if (this.state.settings.biliOfficialFirst !== false) {
     try {
       let url = show.biliOfficialUrl;
       if (!url) {
-        const names = C.biliNames(show);
+        const names = C.biliNames(show, false);
         const queries = [...new Set([show.title === "异世界舅舅" ? "奇幻世界舅舅" : show.title, ...names])];
         const normalize = (value) => String(value).replace(/<[^>]*>/g, "").replace(/[（(]?[仅僅]限.*$/, "").normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
         for (const query of queries) {
@@ -171,7 +185,8 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
       if (url) {
         const rows = await this.biliSource(url);
         const number = show.episodes.filter((item) => item.type === 0).sort((a, b) => a.sort - b.sort).findIndex((item) => item.id === episode.id) + 1;
-        const match = rows.find((item) => item.sort === number);
+        const matches = rows.filter((item) => item.sort === number);
+        const match = matches.length === 1 ? matches[0] : null;
         if (match) {
           const response = await this.http.request("https://comment.bilibili.com/" + match.cid + ".xml");
           const document = new DOMParser().parseFromString(response.text, "text/xml");
@@ -180,18 +195,22 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
           const cuts = this.state.settings.biliCutAlignment === false ? [] : await this.officialCuts(show, number, match.cid);
           const align = (time) => time + cuts.filter((cut) => time >= cut.at).reduce((total, cut) => total + cut.duration, 0);
           for (const node of document.querySelectorAll("d")) alignDanmakuNode(node, match.cid, align);
-          const target = file.path.replace(/\.[^.]+$/, ".xml");
+          const target = await this.localDanmakuTarget(file);
           try {
             const existing = await fs.readFile(target, "utf8");
             const previous = new DOMParser().parseFromString(existing, "text/xml");
             if (previous.querySelector("parsererror")) throw Error("已有弹幕 XML 无法解析，已保留原文件");
-            if (!this.danmakuResetPaths?.has(target)) {
+            if (!this.danmakuResetPaths?.has(target) &&
+              (!file.danmakuOptions || file.danmakuOptions === danmakuOptions(this.state.settings, show, episode))) {
               const alignments = new Map([[String(match.cid), align]]);
               for (const node of mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments))
                 document.documentElement.appendChild(document.importNode(node, true));
             }
           } catch (error) { if (error.code !== "ENOENT") throw error; }
           await fs.writeFile(target, new XMLSerializer().serializeToString(document), "utf8");
+          file.danmakuPath = target;
+          file.danmakuOptions = danmakuOptions(this.state.settings, show, episode);
+          file.danmakuMatchVersion = 3;
           this.danmakuResetPaths?.delete(target);
           episode.danmaku = { ...episode.danmaku, cid: match.cid, official: true, cuts, xmlPath: target, biliMatchedAt: Date.now() };
           await this.persist();
@@ -228,23 +247,28 @@ AniLink.prototype.installSubscription = async function (show, sub) {
     const rows = await this.readFeed(sub.feed);
     const latest = new Map();
     for (const row of rows.filter((row) => C.previewMatch(row.title, { ...sub, supersededTitles: [] }))) {
-      const episode = C.resolveEpisode(show, row.title);
+      const explicit = C.rssEpisodeId(show, row);
+      const episode = explicit ? show.episodes.find((item) => item.id === explicit) : C.resolveEpisode(show, row.title);
       if (!episode || episode.watched) continue;
       const revision = Number(row.title.match(/\d+v(\d+)/i)?.[1] || 1);
       const previous = latest.get(episode.id);
       if (!previous || revision > previous.revision) latest.set(episode.id, { row, revision });
     }
     sub.supersededTitles = rows.filter((row) => {
-      const episode = C.resolveEpisode(show, row.title);
-      const best = episode && latest.get(episode.id);
+      const episodeId = C.rssEpisodeId(show, row) || C.resolveEpisode(show, row.title)?.id;
+      const best = latest.get(episodeId);
       return best && Number(row.title.match(/\d+v(\d+)/i)?.[1] || 1) < best.revision;
     }).map((row) => row.title);
     if (policy === "upgrade") {
       for (const [episodeId, best] of latest) {
         const episode = show.episodes.find((episode) => episode.id === episodeId);
-        for (const hash of new Set((episode.files || []).filter((file) => file.hash && Number((file.taskTitle || file.name).match(/\d+v(\d+)/i)?.[1] || 1) < best.revision).map((file) => file.hash))) {
+        const old = new Set((episode.files || []).filter((file) => file.hash && Number((file.taskTitle || file.name).match(/\d+v(\d+)/i)?.[1] || 1) < best.revision).map((file) => file.hash));
+        if (!old.size) continue;
+        const replacementHashes = await this.rssReleaseHashes(best.row);
+        if (!replacementHashes.length) continue;
+        for (const hash of old) {
           if (show.episodes.some((other) => other.id !== episodeId && other.files?.some((file) => file.hash === hash))) continue;
-          episode.pendingRevision = { hash, title: best.row.title };
+          episode.pendingRevision = { hash, title: best.row.title, replacementHashes };
         }
       }
     }
@@ -259,8 +283,10 @@ AniLink.prototype.refresh = async function (manual) {
   for (const show of this.state.shows) {
     for (const episode of show.episodes.filter((episode) => C.revisionPolicy(this.state.settings, show.subscription) === "upgrade" && !episode.watched && episode.pendingRevision)) {
       const pending = episode.pendingRevision;
-      if (!(episode.files || []).some((file) => file.progress === 1 && file.hash !== pending.hash && file.taskTitle === pending.title)) continue;
-      if (show.episodes.some((other) => other.id !== episode.id && other.files?.some((file) => file.hash === pending.hash))) continue;
+      if (!(episode.files || []).some((file) => file.progress === 1 && file.localExists === true &&
+        file.hash !== pending.hash && pending.replacementHashes?.includes(file.hash?.toLowerCase()))) continue;
+      if ([...(show.unmatched || []), ...show.episodes.filter((other) => other.id !== episode.id).flatMap((other) => other.files || [])]
+        .some((file) => file.hash === pending.hash)) continue;
       await this.qb().delete(pending.hash);
       episode.files = episode.files.filter((file) => file.hash !== pending.hash);
       delete episode.pendingRevision;
@@ -295,7 +321,7 @@ Dashboard.prototype.renderDetail = function (el, show) {
   if (this.p.state.settings.bgmMirror && this.p.state.settings.bgmMirrorWeb !== false) {
     for (const guest of el.querySelectorAll("webview")) {
       const src = guest.getAttribute("src");
-      if (src?.startsWith("https://bgm.tv/")) guest.setAttribute("src", src.replace("https://bgm.tv/", "https://bgm.lat/"));
+      if (!guest.dataset.previewBound && src?.startsWith("https://bgm.tv/")) guest.setAttribute("src", src.replace("https://bgm.tv/", "https://bgm.lat/"));
     }
   }
 };
@@ -378,6 +404,8 @@ AniLink.prototype.onload = async function () {
     this.background("启动下载器", async () => {
       await this.ensureDownloader({ allowStart: true });
       await this.refreshRssSubscriptions();
+      await this.syncDownloadFiles();
+      await this.persist();
       await this.armIdleShutdown();
     });
   if (process.platform !== "win32") return;

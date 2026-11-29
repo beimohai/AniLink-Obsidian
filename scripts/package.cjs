@@ -9,25 +9,21 @@ cp.execFileSync(process.execPath, ["scripts/review-audit.cjs"], {
 });
 const manifest = JSON.parse(fs.readFileSync("manifest.json")),
   target = path.resolve("dist", "anilink");
+const assets = ["main.js", "manifest.json", "styles.css"];
+const embedded = ["align-audio.py", "download-scheduler.ps1", "install-scheduler.ps1"];
 fs.mkdirSync(target, { recursive: true });
-for (const name of fs.readdirSync(target))
-  if (
-    !["main.js", "manifest.json", "styles.css", "align-audio.py", "download-scheduler.ps1", "install-scheduler.ps1"].includes(name)
-  )
-    throw Error("Unexpected file in package: " + name);
+const entries = fs.readdirSync(target, { withFileTypes: true });
+for (const entry of entries)
+  if (!entry.isFile() || ![...assets, ...embedded].includes(entry.name))
+    throw Error("Unexpected file in package: " + entry.name);
+for (const entry of entries)
+  if (embedded.includes(entry.name)) fs.unlinkSync(path.join(target, entry.name));
 const sums = [];
-for (const name of [
-  "main.js",
-  "manifest.json",
-  "styles.css",
-  "align-audio.py",
-  "download-scheduler.ps1",
-  "install-scheduler.ps1",
-]) {
-  const source = /\.(py|ps1)$/.test(name) ? path.join("scripts", name) : name;
-  fs.copyFileSync(source, path.join(target, name));
+for (const name of assets) {
+  const bytes = fs.readFileSync(name);
+  fs.writeFileSync(path.join(target, name), bytes);
   sums.push(
-    crypto.createHash("sha256").update(fs.readFileSync(source)).digest("hex") +
+    crypto.createHash("sha256").update(bytes).digest("hex") +
       "  " +
       name,
   );

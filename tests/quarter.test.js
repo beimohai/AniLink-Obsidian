@@ -14,29 +14,40 @@ test("verified Bilibili translation matches the correct cour and rejects other s
 });
 test("optional danmaku failure still launches local media", async () => {
   const source = fs.readFileSync("src/ux.js", "utf8");
-  const start = source.indexOf("AniLink.prototype.play = async function (show, episode, file, onPrepared)");
+  const start = source.indexOf("function danmakuOptions(");
   const end = source.indexOf("AniLink.prototype.suspendSearch", start);
   let launched = 0;
+  let playbackXml;
   const Plugin = function () {};
-  vm.runInNewContext(source.slice(start, end), {
+  const danmakuOptions = vm.runInNewContext(source.slice(start, end) + "\ndanmakuOptions", {
     AniLink: Plugin,
     C,
     fs: { access: async () => {} },
-    launchLocalMedia: async () => { launched++; },
+    pairedDanmakuPaths: async (file) => [file.path + ".anilink.xml"],
+    launchLocalMedia: async (show, episode, file, showNotice, xml) => { launched++; playbackXml = xml; },
   });
   const p = new Plugin();
   p.state = C.defaults();
+  p.localDanmakuTarget = (file) => file.path + ".anilink.xml";
   let refreshes = 0;
   p.prepareUploaderDanmaku = async () => { refreshes++; throw Error("没有匹配来源"); };
-  const episode = { watched: false, danmaku: { biliMatchedAt: 1, official: true, sourceOptions: "opening-consensus-v2:true:true:true:154244413,3546957240862932,4262884,442715778,5306996,690151424:0" } };
-  const file = { path: "D:/Anime/episode.mkv" };
-  await p.play({}, episode, file);
+  const show = { id: 1 };
+  const episode = { id: 2, watched: false };
+  const file = { path: "D:/Anime/episode.mkv", danmakuMatchVersion: 3 };
+  file.danmakuOptions = danmakuOptions(p.state.settings, show, episode);
+  file.danmakuPath = p.localDanmakuTarget(file);
+  await p.play(show, episode, file);
   assert.equal(refreshes, 1);
   assert.equal(launched, 1);
   episode.watched = true;
-  await p.play({}, episode, file);
+  await p.play(show, episode, file);
   assert.equal(refreshes, 1);
   assert.equal(launched, 2);
+  assert.equal(playbackXml, file.danmakuPath);
+  await p.play(show, episode, { ...file, path: "D:/Anime/episode.mp4" });
+  assert.equal(refreshes, 2);
+  assert.equal(launched, 3);
+  assert.equal(playbackXml, "D:/Anime/episode.mp4.anilink.xml");
 });
 function fixture() {
   return C.newShow(
@@ -53,6 +64,7 @@ function harness() {
   const state = {
     rules: {},
     feeds: {},
+    articles: {},
     tasks: [],
     files: {},
     collections: {},
@@ -101,7 +113,7 @@ function harness() {
             ? Object.fromEntries(
                 Object.entries(state.feeds).map(([k, v]) => [
                   k,
-                  { url: v, articles: [] },
+                  { url: v, articles: state.articles[k] || [] },
                 ]),
               )
             : state.feeds,
@@ -130,17 +142,19 @@ function harness() {
         return ok(state.tasks);
       case "torrents/files":
         return ok(state.files[u.searchParams.get("hash")]);
-      case "torrents/delete":
-        state.tasks = state.tasks.filter((t) => t.hash !== p.get("hashes"));
-        delete state.files[p.get("hashes")];
+      case "torrents/delete": {
+        const hashes = p.get("hashes").split("|");
+        state.tasks = state.tasks.filter((t) => !hashes.includes(t.hash));
+        for (const hash of hashes) delete state.files[hash];
         return ok();
+      }
       default:
         throw Error("Unhandled request " + req.method + " " + req.url);
     }
   };
   return { state, http: new C.Http(transport) };
 }
-function plugin(http) {
+function plugin(http, Notice = class {}, Modal = class {}) {
   const sandbox = {
     require: (id) =>
       id === "obsidian"
@@ -150,8 +164,8 @@ function plugin(http) {
               register() {}
             },
             ItemView: class {},
-            Modal: class {},
-            Notice: class {},
+            Modal,
+            Notice,
             PluginSettingTab: class {},
             Setting: class {},
             requestUrl: () => {
@@ -168,6 +182,7 @@ function plugin(http) {
     clearTimeout,
     URL,
     URLSearchParams,
+    Buffer,
     Date,
     DOMParser: undefined,
   };
@@ -186,6 +201,30 @@ function plugin(http) {
   p.scanLocalVideos = async () => {};
   return p;
 }
+test("opening the dashboard waits until its deferred view is ready and skips hidden placeholders", async () => {
+  const p = plugin(harness().http);
+  let finish, renders = 0;
+  const active = { view: {} }, hidden = { view: {} };
+  p.app = { workspace: {
+    getLeavesOfType: () => [active, hidden],
+    revealLeaf: (leaf) => new Promise((resolve) => {
+      assert.equal(leaf, active);
+      finish = () => {
+        active.view = { filter: "all", render() { renders++; } };
+        resolve();
+      };
+    }),
+  } };
+  const opening = p.open();
+  await Promise.resolve();
+  assert.equal(renders, 0);
+  finish();
+  await opening;
+  assert.equal(active.view.filter, "watch");
+  assert.equal(renders, 1);
+  assert.deepEqual(hidden.view, {});
+});
+
 test("foreground status clicks persist while a remote request is still pending", async () => {
   const p = plugin(harness().http),
     s = fixture();
@@ -281,8 +320,9 @@ test("NAS path mapping respects directory boundary and never marks absent specia
     ],
     {},
   );
-  assert.equal(s.episodes[0].files[0].path, "D:\\Anime\\Star Rail - 01.mkv");
-  assert.equal(s.unmatched.length, 1);
+  assert.equal(s.episodes[0].files.length, 0);
+  assert.equal(s.unmatched[0].path, "D:\\Anime\\Star Rail - 01.mkv");
+  assert.equal(s.unmatched.length, 2);
 });
 test("complete 12-week quarter: subscribe, download, watch, outage retry, delete, finish and review", async () => {
   const h = harness(),
@@ -305,7 +345,10 @@ test("complete 12-week quarter: subscribe, download, watch, outage retry, delete
   assert.equal(h.state.collections["42"].type, 3);
   for (let week = 1; week <= 12; week++) {
     const title = `[Group] Star Rail - ${String(week).padStart(2, "0")} [1080p].mkv`,
-      hash = "week" + week;
+      hash = week.toString(16).padStart(40, "0");
+    h.state.articles[C.feedPath(s)] = [{
+      title, torrentURL: "magnet:?xt=urn:btih:" + hash, link: "https://bgm.tv/ep/" + s.episodes[week - 1].id,
+    }];
     h.state.tasks.push({
       hash,
       name: title,
@@ -313,15 +356,8 @@ test("complete 12-week quarter: subscribe, download, watch, outage retry, delete
       progress: 1,
     });
     h.state.files[hash] = [{ index: 0, name: title, progress: 1 }];
-    // Refresh intentionally does not interrogate qBittorrent. The downloader
-    // workflow supplies task metadata when an explicit download operation runs;
-    // this scenario then verifies the remaining watch/sync/cleanup lifecycle.
-    C.mergeFiles(
-      s,
-      h.state.tasks.filter((task) => task.hash === hash),
-      [h.state.files[hash]],
-      p.state.settings,
-    );
+    h.state.tasks.at(-1).category = C.feedPath(s);
+    h.state.tasks.at(-1).save_path = require("node:os").tmpdir();
     await p.refresh(false);
     const e = s.episodes[week - 1];
     assert.equal(e.files.length, 1);
@@ -532,6 +568,23 @@ test("metadata refresh retains watched files and episode IDs when upstream is em
   assert.equal(s.episodes.length, 12);
   assert.equal(s.episodes[0].title, "Revised");
   assert.equal(s.episodes[0].files[0].path, "D:\\Anime\\one.mkv");
+});
+
+test("older library entries fetch and persist Bangumi aliases once by their subject ID", async () => {
+  const p = plugin(harness().http), show = fixture(), requests = [];
+  p.state.shows = [show];
+  let saved = 0;
+  p.persist = async () => { saved++; };
+  p.bgm = () => ({ call: async (route) => {
+    requests.push(route);
+    return { id: show.id, name: show.name, name_cn: show.title,
+      infobox: [{ key: "别名", value: [{ v: "星轨故事" }] }] };
+  } });
+  await Promise.all([p.ensureBangumiAliases(show), p.ensureBangumiAliases(show)]);
+  await p.ensureBangumiAliases(show);
+  assert.deepEqual(requests, ["/v0/subjects/" + show.id]);
+  assert.deepEqual(Array.from(show.bangumiAliases), ["星轨故事"]);
+  assert.equal(saved, 1);
 });
 test("cancel want-to-watch pauses the rule and removes pending writes without inventing a DELETE API", async () => {
   const h = harness(),
@@ -817,6 +870,7 @@ test("download ordering timestamp comes from completed local release, not the br
         name: "Show - 01.mkv",
         save_path: "D:\\Anime",
         completion_on: 100,
+        tags: C.episodeDownloadTag(s.id, s.episodes[0].id),
       },
     ],
     [[{ index: 0, name: "Show - 01.mkv", progress: 1 }]],
@@ -828,15 +882,124 @@ test("download ordering timestamp comes from completed local release, not the br
     [
       {
         hash: "h",
-        name: "Show - 01.mkv",
+        name: "Another name",
         save_path: "D:\\Anime",
         completion_on: 200,
       },
     ],
-    [[{ index: 0, name: "Show - 01.mkv", progress: 1 }]],
+    [[{ index: 0, name: "Renamed to deceptive - 09.mkv", progress: 1 }]],
     {},
   );
   assert.equal(s.episodes[0].files[0].completedAt, 100000);
+  assert.equal(s.episodes[0].files[0].name, "Renamed to deceptive - 09.mkv");
+});
+
+test("season episode codes take priority over a hyphenated number in the show title", () => {
+  const show = C.newShow({ id: 42, name: "Fixture 第三季" }, [
+    { id: 8, sort: 32, ep: 8, type: 0 },
+    { id: 9, sort: 33, ep: 9, type: 0 },
+  ]);
+  show.subscription = { ...show.subscription, feed: "https://example.test/rss", numbering: "local", start: 8, end: 9 };
+  const single = "Fixture.1-2.2024.S03E08.Title.1080p.mkv";
+  const batch = "Fixture.1-2.2024.S03E08-E09.1080p.mkv";
+  assert.equal(C.resolveEpisode(show, single, null).id, 8);
+  assert.equal(C.resolveEpisode(show, single.replace("S03", "S02"), null), null);
+  assert.equal(C.resolveEpisode(show, batch, null), null);
+  assert.ok(C.previewMatch(single, show.subscription));
+  assert.equal(C.previewMatch(batch, show.subscription), false);
+  assert.equal(C.resolveEpisode(show, "Fixture - 32.mkv", null).id, 8);
+  show.subscription.numbering = "absolute";
+  assert.equal(C.resolveEpisode(show, single, null).id, 8);
+});
+
+test("download association uses the episode tag and RSS hash before cleaning completed tasks", async (t) => {
+  const h = harness(), p = plugin(h.http), show = fixture();
+  const os = require("node:os"), path = require("node:path");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "anilink-download-bind-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  p.state.shows = [show];
+  p.state.settings.clearCompletedTasks = true;
+  show.subscription.feed = "https://example.test/rss";
+  const category = C.feedPath(show);
+  const rssHash = "a".repeat(40);
+  const titleOnly = "b".repeat(40);
+  const samples = [
+    { hash: "manual", file: "Unnumbered.mkv", tags: C.episodeDownloadTag(show.id, show.episodes[2].id) },
+    { hash: rssHash, file: "Renamed - 02.mkv" },
+    { hash: titleOnly, file: "Fixture - 01.mkv" },
+  ];
+  for (const { hash, file, tags } of samples) {
+    fs.writeFileSync(path.join(root, file), "sample");
+    h.state.tasks.push({ hash, name: "Renamed task", category, tags, save_path: root, progress: 1 });
+    h.state.files[hash] = [{ index: 0, name: file, progress: 1 }];
+  }
+  h.state.feeds[category] = show.subscription.feed;
+  h.state.articles[category] = [
+    { title: "Fixture - 01", torrentURL: "https://mikanani.me/Download/20261129/" + rssHash + ".torrent",
+      link: "https://bgm.tv/ep/" + show.episodes[3].id },
+    { title: "Fixture - 01", torrentURL: "https://mikanani.me/Download/20261129/" + titleOnly + ".torrent" },
+  ];
+  p.ensureDownloader = async () => { throw Error("refresh should not start the downloader"); };
+  const saved = [];
+  p.saveData = async (state) => { saved.push(state); };
+  await p.refresh(true);
+  assert.deepEqual(h.state.tasks.map((task) => task.hash), [titleOnly]);
+  assert.equal(show.episodes[0].files.length, 0);
+  assert.equal(show.episodes[1].files.length, 0);
+  assert.equal(show.episodes[2].files[0].name, samples[0].file);
+  assert.equal(show.episodes[3].files[0].name, samples[1].file);
+  assert.equal(show.unmatched[0].name, samples[2].file);
+  assert.ok(saved.some((state) => state.shows[0].episodes[3].files.some((file) => file.hash === rssHash)));
+  show.subscription = { ...show.subscription, feed: "https://example.test/other", numbering: "absolute" };
+  await p.refresh(true);
+  assert.equal(show.episodes[3].files[0].localOnly, true);
+  assert.equal(show.episodes[3].files[0].hash, rssHash);
+  assert.ok(fs.existsSync(path.join(root, samples[1].file)));
+});
+
+test("manual download sends the episode already selected by the caller as a qBittorrent tag", async () => {
+  const h = harness(), p = plugin(h.http), show = fixture();
+  p.state.shows = [show];
+  p.showFolder = async () => require("node:os").tmpdir();
+  const request = p.http.request.bind(p.http);
+  p.http.request = async (url, method, body) => {
+    if (url === "https://example.test/sample.torrent")
+      return { arrayBuffer: Uint8Array.from(Buffer.from("d4:infod4:name6:sampleee")).buffer };
+    if (url.endsWith("/torrents/add")) {
+      assert.match(Buffer.from(body).toString(), /name="tags"\r\n\r\nAniLink-42-Episode-104\r\n/);
+      return { text: "Ok." };
+    }
+    return request(url, method, body);
+  };
+  await p.downloadRelease(show, { title: "Unnumbered", url: "https://example.test/sample.torrent" }, true, 104);
+  await assert.rejects(p.downloadRelease(show, { title: "Unnumbered", url: "https://example.test/sample.torrent",
+    link: "https://bgm.tv/ep/999" }, true, 104), /选定分集不一致/);
+});
+
+test("local scanning keeps a bound file after a rename and leaves a plausible title unassigned", async (t) => {
+  const { tmpdir } = require("node:os");
+  const { join } = require("node:path");
+  const root = fs.mkdtempSync(join(tmpdir(), "anilink-local-identity-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const p = plugin(harness().http);
+  const show = fixture();
+  p.state.shows = [show];
+  p.libraryDirectories = async () => [root];
+  const scan = () => Object.getPrototypeOf(p).scanLocalVideos.call(p);
+  const original = join(root, "source.mkv"), renamed = join(root, "Fixture - 07.mkv");
+  fs.writeFileSync(original, "video");
+  fs.writeFileSync(join(root, "Star Rail - 02.mkv"), "unassigned");
+  const binding = { episodeId: 100, path: original, localOnly: true, progress: 1 };
+  show.episodes[0].files.push(binding);
+  await scan();
+  assert.ok(binding.localIdentity);
+  assert.equal(show.episodes[1].files.length, 0);
+  assert.equal(show.unmatched.length, 1);
+  fs.renameSync(original, renamed);
+  await scan();
+  assert.equal(binding.path, renamed);
+  assert.equal(binding.localExists, true);
+  assert.equal(show.unmatched.length, 1);
 });
 
 test("cleanup preserves torrents containing videos absent from local metadata", async () => {
@@ -864,6 +1027,93 @@ test("cleanup preserves torrents containing videos absent from local metadata", 
   assert.equal(h.state.tasks.length, 1);
   assert.equal(s.episodes[0].files.length, 1);
   assert.equal(s.episodes[0].watched, true);
+});
+
+test("first-time binding saves a current video once and rejects a row removed while validating", async (t) => {
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "anilink-bind-once-"));
+  t.after(() => {
+    assert.ok(path.basename(root).startsWith("anilink-bind-once-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  let chooser, save;
+  const element = {
+    addClass() {},
+    empty() {},
+    createDiv() { return this; },
+    createEl(tag, options) {
+      const child = { createEl() {}, value: "" };
+      if (tag === "select") chooser = child;
+      if (tag === "button" && options.text === "保存绑定") save = child;
+      return child;
+    },
+  };
+  class Modal {
+    modalEl = element;
+    contentEl = element;
+    open() { this.onOpen(); }
+    close() { this.onClose(); }
+  }
+  const p = plugin(harness().http, undefined, Modal);
+  p.run = (fn) => fn();
+  const show = fixture();
+  const episode = show.episodes[0];
+  const file = { path: path.join(root, "unnumbered.mkv"), progress: 1, localOnly: true };
+  fs.writeFileSync(file.path, "fixture video");
+  p.state.shows = [show];
+  show.unmatched = [file];
+  await p.mappingModal(show);
+  chooser.value = String(episode.id);
+  const staleSave = save.onclick();
+  show.unmatched = [];
+  await assert.rejects(staleSave, /记录已更新/);
+  assert.equal(episode.files.length, 0);
+  show.unmatched = [file];
+  await p.mappingModal(show);
+  chooser.value = String(episode.id);
+  await save.onclick();
+  assert.equal(episode.files[0], file);
+  assert.equal(file.episodeId, episode.id);
+  assert.equal(file.localIdentity, C.localMediaIdentity(fs.statSync(file.path)));
+  assert.equal(show.unmatched.length, 0);
+});
+
+test("cleanup preserves active torrents when their video is replaced or their save directory moves", async (t) => {
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "anilink-active-cleanup-"));
+  t.after(() => {
+    assert.ok(path.basename(root).startsWith("anilink-active-cleanup-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const h = harness();
+  const p = plugin(h.http);
+  const show = fixture(), episode = show.episodes[0];
+  p.state.shows = [show];
+  episode.watched = true;
+  const filename = "video.mkv";
+  const video = path.join(root, filename);
+  fs.writeFileSync(video, "original");
+  const file = { name: filename, path: video, localIdentity: C.localMediaIdentity(fs.statSync(video)),
+    hash: "active", index: 0, progress: 1, episodeId: episode.id };
+  episode.files = [file];
+  h.state.tasks = [{ hash: "active", save_path: root }];
+  h.state.files.active = [{ name: filename, index: 0, progress: 1 }];
+
+  const moved = path.join(root, "moved");
+  fs.mkdirSync(moved);
+  fs.writeFileSync(path.join(moved, filename), "another release");
+  h.state.tasks[0].save_path = moved;
+  await p.cleanupWatched(show, [episode]);
+  assert.equal(h.state.tasks.length, 1);
+  assert.equal(fs.readFileSync(path.join(moved, filename), "utf8"), "another release");
+
+  h.state.tasks[0].save_path = root;
+  fs.renameSync(video, path.join(root, "original.mkv"));
+  fs.writeFileSync(video, "replacement");
+  await p.cleanupWatched(show, [episode]);
+  assert.equal(h.state.tasks.length, 1);
+  assert.equal(episode.files[0], file);
+  assert.equal(fs.readFileSync(video, "utf8"), "replacement");
 });
 test("single subject inspection refuses an edit that arrived during remote reads", async () => {
   const p = plugin(harness().http),
@@ -1064,6 +1314,54 @@ test("last episode completion follows the Bangumi preference", () => {
   assert.equal(p.state.queue.find((job) => job.kind === "collection").payload.type, 2);
 });
 
+test("subscription actions show progress and surface connection failures", async () => {
+  const notices = [];
+  const p = plugin(harness().http, class {
+    constructor(message) { this.message = message; notices.push(this); }
+    hide() { this.hidden = true; }
+  });
+  const show = fixture();
+  show.subscription.feed = "https://example.test/rss";
+  p.ensureDownloader = async () => { throw Error("ECONNREFUSED"); };
+  const pending = p.removeSubscriptionWithFeedback(show);
+  assert.match(notices[0].message, /正在移除订阅/);
+  await pending;
+  assert.equal(notices[0].hidden, true);
+  assert.match(notices[1].message, /移除订阅失败.*qBittorrent/);
+  assert.equal(show.subscription.feed, "https://example.test/rss");
+  p.ensureDownloader = async () => {};
+  p.removeManagedSubscription = async () => {};
+  await p.removeSubscriptionWithFeedback(show);
+  assert.match(notices.at(-1).message, /已移除/);
+  assert.equal(show.subscription.feed, "");
+});
+
+test("marking a show watched clears its tracked files and removes its empty download folder", async (t) => {
+  const h = harness(), p = plugin(h.http), s = fixture();
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "anilink-watched-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "show");
+  fs.mkdirSync(folder);
+  const media = path.join(folder, "episode.mkv");
+  fs.writeFileSync(media, "");
+  const unrelated = path.join(folder, "keep.txt");
+  fs.writeFileSync(unrelated, "");
+  p.state.settings.downloadRoot = root;
+  p.state.shows = [s];
+  s.subscription.savePath = folder;
+  s.episodes[0].files = [{ path: media, localOnly: true, progress: 1 }];
+  await p.changeStatus(s, 2);
+  await p.cleanupChain;
+  assert.equal(fs.existsSync(media), false);
+  assert.equal(fs.existsSync(unrelated), true);
+  fs.unlinkSync(unrelated);
+  await p.changeStatus(s, 2);
+  await p.cleanupChain;
+  assert.equal(fs.existsSync(folder), false);
+  assert.equal(fs.existsSync(root), true);
+});
+
 test("exit synchronization can drain the queue after normal background work is disposed", async () => {
   const h = harness(), p = plugin(h.http), s = fixture();
   p.state.shows = [s];
@@ -1106,4 +1404,31 @@ test("date-only episode schedules use the Japan day and keep the broadcast day p
   assert.equal(C.episodeAirState("2026-11-23", after), "today");
   assert.equal(C.episodeAirState("2026-11-22", after), "past");
   assert.equal(C.episodeAirState("", after), "unknown");
+});
+
+test("recent updates sort resource waits and upcoming episodes in ascending date order", () => {
+  const source = fs.readFileSync("src/control.js", "utf8");
+  const helpers = source.slice(0, source.indexOf("const fieldsOf"));
+  const start = source.indexOf("const cardControl =");
+  const end = source.indexOf("const controlRender =", start);
+  class Dashboard {
+    renderCards() { this.rendered = this.p.state.shows.map((show) => show.id); }
+  }
+  vm.runInNewContext(helpers + source.slice(start, end), {
+    Dashboard,
+    C: { ...C, japanBroadcastDate: () => "2026-11-24" },
+  });
+  const show = (id, airdate) => ({
+    id, title: String(id), episodes: [{ type: 0, watched: false, files: [], airdate }],
+  });
+  const original = [show(22, "2026-11-22"), show(26, "2026-11-26"),
+    show(21, "2026-11-21"), show(25, "2026-11-25")];
+  const view = new Dashboard();
+  view.p = { state: { shows: original, settings: { shelfSort: "ready" } } };
+  for (const dateFormat of ["yyyy/mm/dd", "mm/dd/yyyy", "dd/mm/yyyy", "yyyymmdd"]) {
+    view.p.state.settings.dateFormat = dateFormat;
+    view.renderCards({ querySelectorAll: () => [] });
+    assert.deepEqual(Array.from(view.rendered), [21, 22, 25, 26]);
+    assert.equal(view.p.state.shows, original);
+  }
 });

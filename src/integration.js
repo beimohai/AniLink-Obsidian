@@ -1,6 +1,7 @@
 // Desktop integration UI. Included in main.js by build.js.
 AniLink.prototype.focusShow = function (s) {
   for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) {
+    if (typeof leaf.view.render !== "function") continue;
     leaf.view.selected = s.id;
     leaf.view.tab = "episodes";
     leaf.view.render();
@@ -12,12 +13,15 @@ AniLink.prototype.removeShow = function (s) {
     `${s.title}：保留已下载文件与 Bangumi 收藏，移除订阅和待同步任务。`,
     () =>
       this.run(async () => {
-        if (s.subscription.feed && !s.demo)
+        if (s.subscription.feed && !s.demo) {
+          await this.ensureDownloader({ allowStart: true });
           await this.removeManagedSubscription(s);
+        }
         this.state.shows = this.state.shows.filter((x) => x !== s);
         this.state.queue = this.state.queue.filter((j) => j.showId !== s.id);
         await this.persist();
       }),
+    s,
   );
 };
 AniLink.prototype.updateEpisodes = async function (s) {
@@ -26,6 +30,8 @@ AniLink.prototype.updateEpisodes = async function (s) {
     this.bgm().call(`/v0/subjects/${s.id}`),
     this.bgm().episodes(s.id),
   ]);
+  const aliases = C.bangumiAliases(subject);
+  if (aliases && Number(subject.id) === Number(s.id)) s.bangumiAliases = aliases;
   const old = new Map(s.episodes.map((e) => [e.id, e]));
   // An empty or regressed API response must never erase watched files or IDs.
   if (rows.length) {
@@ -52,6 +58,23 @@ AniLink.prototype.updateEpisodes = async function (s) {
   s.metadataAt = Date.now();
   s.metadataError = "";
   await this.persist();
+};
+AniLink.prototype.ensureBangumiAliases = function (show) {
+  const id = Number(show.id);
+  if (show.demo || !Number.isSafeInteger(id) || id <= 0 || Array.isArray(show.bangumiAliases)) return Promise.resolve();
+  this.bangumiAliasRequests ||= new Map();
+  let entry = this.bangumiAliasRequests.get(id);
+  if (!entry || Date.now() - entry.at >= 300000) {
+    const request = Promise.resolve().then(() => this.bgm().call("/v0/subjects/" + id)).then((subject) =>
+      Number(subject?.id) === id ? C.bangumiAliases(subject) : undefined).catch(() => undefined);
+    entry = { at: Date.now(), request };
+    this.bangumiAliasRequests.set(id, entry);
+  }
+  return entry.request.then(async (aliases) => {
+    if (!aliases || Array.isArray(show.bangumiAliases) || this.disposed) return;
+    show.bangumiAliases = aliases;
+    await this.persist();
+  }).catch((error) => C.record(this.state, show.title + " · 保存 Bangumi 别名失败：" + error.message));
 };
 const baseRefresh = AniLink.prototype.refresh;
 AniLink.prototype.refresh = async function (manual) {
@@ -128,6 +151,7 @@ AniLink.prototype.cancelWish = function (s) {
       this.run(async () => {
         if (s.subscription.enabled) {
           const next = { ...s.subscription, enabled: false };
+          if (!next.backendId) await this.ensureDownloader({ allowStart: true });
           await this.updateSubscriptionRule(s, next);
           s.subscription = next;
         }
@@ -353,6 +377,55 @@ AniLink.prototype.findSources = async function (s, query) {
     throw Error("蜜柑条目核验失败：" + failure.message);
   return matches;
 };
+AniLink.prototype.runSubscriptionAction = function (show, action, fn) {
+  this.subscriptionActions ??= new Set();
+  if (this.subscriptionActions.has(show.id)) {
+    new Notice(`${show.title}的订阅操作正在处理中`);
+    return;
+  }
+  this.subscriptionActions.add(show.id);
+  const pending = new Notice(`正在${action}《${show.title}》…`, 0);
+  return this.run(async () => {
+    try {
+      const message = await fn();
+      new Notice(message, 6000);
+    } catch (error) {
+      const detail = error?.message || String(error);
+      const message = `${action}失败：${isConnectionFailure(detail) ? C.qbConnectionMessage(error) : detail}`;
+      new Notice(message, 10000);
+      C.record(this.state, message);
+      await this.persist();
+    }
+  }).finally(() => {
+    pending.hide();
+    this.subscriptionActions.delete(show.id);
+  });
+};
+AniLink.prototype.toggleSubscription = function (show, onChanged) {
+  const enabled = !show.subscription.enabled;
+  return this.runSubscriptionAction(show, enabled ? "恢复订阅" : "暂停订阅", async () => {
+    const next = { ...show.subscription, enabled };
+    await this.installSubscription(show, next);
+    show.subscription = next;
+    await this.persist();
+    onChanged?.();
+    return `《${show.title}》的订阅已${enabled ? "恢复" : "暂停"}`;
+  });
+};
+AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
+  return this.runSubscriptionAction(show, "移除订阅", async () => {
+    await this.ensureDownloader({ allowStart: true });
+    await this.syncDownloadFiles();
+    await this.removeManagedSubscription(show);
+    Object.assign(show.subscription, { enabled: false, feed: "", group: "" });
+    delete show.subscription.sourceGroup;
+    delete show.subscription.profile;
+    delete show.subscription.backendId;
+    await this.persist();
+    onRemoved?.();
+    return `已移除《${show.title}》的订阅，已下载文件保留`;
+  });
+};
 AniLink.prototype.subscriptionModal = function (s) {
   if (s.demo) {
     new Notice("演练条目不创建真实下载");
@@ -444,7 +517,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                       box,
                       "订阅",
                       () =>
-                        this.run(async () => {
+                        this.runSubscriptionAction(s, "保存订阅", async () => {
                           const eps = s.episodes
                             .filter((e) => e.type === 0)
                             .sort((a, b) => a.sort - b.sort);
@@ -524,16 +597,18 @@ AniLink.prototype.subscriptionModal = function (s) {
                           if (
                             s.subscription.feed &&
                             s.subscription.feed !== sub.feed
-                          )
+                          ) {
+                            await this.ensureDownloader({ allowStart: true });
+                            await this.syncDownloadFiles();
                             await this.removeManagedSubscription(s);
+                            delete sub.backendId;
+                          }
                           await this.installSubscription(s, sub);
                           s.subscription = sub;
                           await this.persist();
                           modal.close();
                           m.close();
-                          new Notice(
-                            `已保存 ${group.name}，${sub.enabled ? "自动下载已启用" : "尚未开始下载"}`,
-                          );
+                          return `已订阅 ${group.name}，${sub.enabled ? "自动下载已启用" : "已暂存订阅"}`;
                         }),
                       "mod-cta",
                     );
@@ -574,7 +649,7 @@ AniLink.prototype.subscriptionModal = function (s) {
         const language = chips("语言", "language", { 简中: "简体", 繁中: "繁体", 简繁: "简繁", 简日: "简日", 繁日: "繁日", 双语: "双语", 生肉: "生肉" });
         const quality = chips("分辨率", "quality", { "720": "720p", "1080": "1080p", "2160": "2160p/4K" });
         const codec = chips("编码", "codec", { HEVC: "HEVC / H.265", AVC: "AVC / H.264", AV1: "AV1" });
-        const subtitle = chips("封装", "subtitle", { 内嵌: "内嵌", 内封: "内封", 外挂: "外挂" });
+        const subtitle = chips("字幕", "subtitle", { 内嵌: "内嵌", 内封: "内封", 外挂: "外挂", 无字幕: "无字幕" });
         button(body, "应用并搜索", () => this.run(async () => {
           s.sourceSearch = { group: group.value.trim(), quality: [...quality], language: [...language], codec: [...codec], subtitle: [...subtitle], exclude: exclude.value.trim() };
           query.value = name.value.trim();
@@ -588,15 +663,6 @@ AniLink.prototype.subscriptionModal = function (s) {
   }).open();
 };
 
-const baseCheckConnections = AniLink.prototype.checkConnections;
-AniLink.prototype.checkConnections = async function () {
-  await baseCheckConnections.call(this);
-  try {
-    await fs.access(this.state.settings.playerExe);
-    this.health.player = { ok: true, text: "本机播放器可用（远程 API 可选）" };
-  } catch  { /* Best-effort optional operation; retain the existing state on failure. */ }
-  this.redraw();
-};
 AniLink.prototype.autoConfigure = async function (useSystemProxy = false) {
   const settings = this.state.settings;
   // Respect the configured executable and the downloader's existing profile.
@@ -663,75 +729,4 @@ AniLink.prototype.autoConfigure = async function (useSystemProxy = false) {
   await this.persist();
   await this.checkConnections();
   return this.health;
-};
-const advancedSettings = AniLink.prototype.settingsModal;
-AniLink.prototype.settingsModal = function () {
-  new Panel(this, "服务连接", (el, m) => {
-    el.createEl("p", {
-      text: "必需：Bangumi（搜索与收藏）、qBittorrent（后台 RSS 下载）、弹弹play（播放）。蜜柑作为内置来源，无需安装。",
-    });
-    el.createEl("p", {
-      text: "一键配置会连接已配置的下载器并开启 RSS，不会覆盖已有 WebUI 密码。",
-    });
-    const proxy = select(el, "RSS 网络", "1", {
-      1: "沿用 Windows 已启用的本机 HTTP 代理（下载连接保持直连）",
-      0: "保留下载器现有代理设置",
-    });
-    const result = el.createDiv();
-    button(
-      el,
-      "一键配置并检查",
-      () =>
-        this.run(async () => {
-          result.empty();
-          const health = await this.autoConfigure(proxy.value === "1");
-          for (const [key, value] of Object.entries(health))
-            result.createEl("p", { text: `${key}：${value.text}` });
-        }),
-      "mod-cta",
-    );
-    button(el, "恢复一键配置前的代理", () =>
-      this.run(async () => {
-        const old = this.state.settings.previousQbProxy;
-        if (!old) throw Error("没有需要恢复的代理配置");
-        await this.qb().call("app/setPreferences", {
-          json: JSON.stringify(old),
-        });
-        delete this.state.settings.previousQbProxy;
-        await this.persist();
-        new Notice("已恢复原下载器代理设置");
-      }),
-    );
-    const token = field(
-      el,
-      "Bangumi Token",
-      this.state.settings.bgmToken,
-      "password",
-    );
-    link(
-      el,
-      "生成 Token（可选择一年有效期）",
-      "https://next.bgm.tv/demo/access-token",
-    );
-    button(el, "保存 Token 并同步", () =>
-      this.run(async () => {
-        this.state.settings.bgmToken = token.value.trim();
-        await this.persist();
-        await this.sync();
-        await this.checkConnections();
-        result.empty();
-        for (const [name, value] of Object.entries(this.health))
-          result.createEl("p", { text: `${name}：${value.text}` });
-        new Notice("Token 已保存");
-      }),
-    );
-    button(el, "高级连接设置", () => {
-      m.close();
-      advancedSettings.call(this);
-    });
-    el.createEl("p", {
-      text: "首次安装仍需要软件本身和 Web UI 账号密码。高级设置包含下载目录、远程地址、路径映射；本机播放不要求启用弹弹play远程 API。",
-      cls: "al-muted",
-    });
-  }).open();
 };

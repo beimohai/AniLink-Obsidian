@@ -45,9 +45,11 @@ test("opening the downloader waits for Web UI and refreshes subscriptions even w
     assert.ok(spawned && probes >= 3);
     events.push("refresh");
   };
+  p.syncDownloadFiles = async () => events.push("associate");
+  p.persist = async () => events.push("save");
   p.armIdleShutdown = async () => events.push("idle");
   await p.openDownloader();
-  assert.deepEqual(events, ["refresh", "idle"]);
+  assert.deepEqual(events, ["refresh", "associate", "save", "idle"]);
   assert.equal(p.downloaderStartedByAniLink, true);
 });
 
@@ -61,10 +63,12 @@ test("enabled Obsidian startup refreshes RSS after downloader readiness with pol
   p.background = (label, task) => work.push(task());
   p.ensureDownloader = async () => events.push("ready");
   p.refreshRssSubscriptions = async () => events.push("refresh");
+  p.syncDownloadFiles = async () => events.push("associate");
+  p.persist = async () => events.push("save");
   p.armIdleShutdown = async () => events.push("idle");
   await p.onload();
   await Promise.all(work);
-  assert.deepEqual(events, ["ready", "refresh", "idle"]);
+  assert.deepEqual(events, ["ready", "refresh", "associate", "save", "idle"]);
 });
 
 test("multi-select source filters use OR inside facets and AND across facets", () => {
@@ -84,6 +88,50 @@ test("Cyberpunk season 2 matches Chinese season titles and numbered Bilibili par
   assert.equal(C.biliPageEpisode({ part: "2026 预告", page: 1 }, "全10集"), null);
 });
 
+test("Bilibili source matching reads Ranma aliases and actual parts across seasons", () => {
+  const show = C.newShow({ id: 637802, name_cn: "乱马1/2 第三季", name: "らんま1/2 第3期" },
+    Array.from({ length: 12 }, (_, index) => ({ id: index + 100, sort: index + 25, ep: index + 1, type: 0 })));
+  const episode = show.episodes[8];
+  const part = (name, cid = 1, page = 1, duration = 1667) => ({ part: name, cid, page, duration });
+  const candidates = (title, ...pages) =>
+    C.biliMatchingPages(show, episode, { title, pages }).map(({ page, verifyEpisode }) => [page.cid, verifyEpisode]);
+  assert.deepEqual(candidates("〖乱马 第三季〗第9话", part("〖乱马 第三季〗第9话")), [[1, true]]);
+  assert.deepEqual(candidates("【乱马二分之一 第三季】第9集", part("第九集")), [[1, false]]);
+  assert.deepEqual(candidates("【乱马二分之一 第三季】第9集", part("1")), [[1, true]]);
+  assert.deepEqual(candidates("【乱马½ 第三季】全13话 周更", part("第8话"), part("第９话", 9), part("周更", 10)), [[9, false]]);
+  assert.deepEqual(candidates("新版【乱马½ 第一季+第二季】", part("第二季09")), []);
+  assert.deepEqual(candidates("【新乱马二分之一】全1-3季", part("第一季9", 101), part("第二季9", 201), part("第三季8", 308)), []);
+  assert.deepEqual(candidates("【新乱马二分之一】全三季", part("第二季9", 201), part("第三季-9", 309, 32)), [[309, false]]);
+  assert.deepEqual(candidates("【新乱马二分之一】全三季", part("8", 308), part("33", 309)), [[309, true]]);
+  assert.deepEqual(candidates("【b站上了】全13集", part("8"), part("9", 9), part("第9话预告", 109), part("09", 209, 9, 432)), [[9, true]]);
+});
+
+test("Bangumi infobox aliases work for an arbitrary show and require audio when only its alias matches", () => {
+  const subject = {
+    id: 81234,
+    name: "古都の食堂 第2期",
+    name_cn: "古都食堂 第二季",
+    infobox: [
+      { key: "别名", value: [{ v: "街角小厨房" }, { k: "英文名", v: "The 1/2 Kitchen" },
+        { v: "Ｔｈｅ 1/2 Kitchen" }, { v: "古都食堂 第二季" }, { v: "https://example.test" }] },
+      { key: "繁體中文名", value: "街角小廚房<br>古都小食堂" },
+      { key: "官方网站", value: "Website" },
+    ],
+  };
+  const show = C.newShow(subject, [{ id: 71, sort: 15, ep: 3, type: 0 }]);
+  assert.deepEqual(show.bangumiAliases, ["街角小厨房", "The 1/2 Kitchen", "街角小廚房", "古都小食堂"]);
+  assert.ok(C.biliNames(show).includes("街角小厨房"));
+  assert.ok(!C.biliNames(show, false).includes("街角小厨房"));
+  const video = (title) => ({ title, pages: [{ cid: 20, part: "第3话", duration: 1440 }] });
+  assert.equal(C.biliMatchingPages(show, show.episodes[0], video("街角小厨房 第2季"))[0].verifyEpisode, true);
+  assert.equal(C.biliMatchingPages(show, show.episodes[0], video("古都食堂 第2季"))[0].verifyEpisode, false);
+  assert.deepEqual(C.biliMatchingPages(show, show.episodes[0], video("街角小厨房 第1季")), []);
+  assert.deepEqual(C.biliMatchingPages(show, show.episodes[0], video("The 1/2 Kitchen 1st Season")), []);
+  assert.equal(C.biliPageEpisode({}, "古都食堂 第2季"), null);
+  assert.equal(C.biliPageEpisode({}, "Kitchen.S02E03"), 3);
+  assert.equal(C.biliPageEpisode({}, "Kitchen.S02E03-E04"), null);
+});
+
 test("FX LoliHouse ASSx2 releases share the unique compatible profile and download rule", () => {
   const title = (episode, suffix) => `[LoliHouse] FX战士久留美 / FX Senshi Kurumi-chan - ${episode} [WebRip 1080p HEVC-10bit AAC${suffix}]`;
   const rows = [1, 2].map((episode) => ({ title: title(String(episode).padStart(2, "0"), " ASSx2") }));
@@ -101,6 +149,20 @@ test("FX LoliHouse ASSx2 releases share the unique compatible profile and downlo
 test("incomplete releases stay separate when subtitle versions are ambiguous", () => {
   const rows = ["[Group] Show - 01 [1080p HEVC ASSx2]", "[Group] Show - 02 [1080p HEVC][简繁内封]", "[Group] Show - 02 [1080p HEVC][简中内嵌]"].map((title) => ({ title }));
   assert.equal(C.releaseProfiles(rows).length, 3);
+});
+
+test("an explicit no-subtitle release stays separate from unlabelled and subtitled versions", () => {
+  const title = "[LoliHouse] 与暗黑召唤师秘密恋爱中 - 08 [WebRip 1080p HEVC-10bit AAC]";
+  const raw = title + "[无字幕]";
+  const rows = [raw, title, title + "[简繁内封字幕]"].map((title) => ({ title }));
+  const profiles = C.releaseProfiles(rows);
+  const profile = profiles.find(({ tags }) => tags.subtitle === "无字幕");
+  assert.deepEqual(profile.rows, [rows[0]]);
+  assert.equal(C.releaseTags(title + "[簡繁內封字幕]").subtitle, "内封");
+  assert.ok(C.matchesSourceSearch(profile.tags, { subtitle: ["无字幕"] }));
+  const sub = { feed: "https://example.test/rss", group: "LoliHouse", start: 1, end: 12, profile: profile.tags };
+  assert.ok(C.previewMatch(raw, sub));
+  assert.equal(C.previewMatch(title, sub), false);
 });
 
 test("Bangumi mirror routes API calls and retains authentication", async () => {
@@ -198,10 +260,12 @@ test("upgrade rules exclude older unwatched versions and leave watched episodes 
   show.episodes[1].watched = true;
   const rows = ["Show - 01", "Show - 01v2", "Show - 02v2"].map((title) => ({ title }));
   p.readFeed = async () => rows;
+  p.rssReleaseHashes = async () => ["new-hash"];
   const sub = { feed: "https://example.test/rss", keyword: "Show", start: 1, end: 2, enabled: true };
   await p.installSubscription(show, sub);
   assert.deepEqual(Array.from(sub.supersededTitles), ["Show - 01"]);
   assert.equal(show.episodes[0].pendingRevision.title, "Show - 01v2");
+  assert.deepEqual(show.episodes[0].pendingRevision.replacementHashes, ["new-hash"]);
   assert.equal(show.episodes[1].pendingRevision, undefined);
   p.state.settings.rssUpgradeUnwatched = false;
   await p.installSubscription(show, sub);
@@ -236,10 +300,9 @@ test("RSS auto configuration uses configured downloader and keeps its existing d
   class AniLink {}
   const source = fs.readFileSync(require.resolve("../src/integration.js"), "utf8");
   const start = source.indexOf("AniLink.prototype.autoConfigure =");
-  const end = source.indexOf("const advancedSettings", start);
   const path = require("node:path");
   const created = [];
-  vm.runInNewContext(source.slice(start, end), { AniLink, C, path, URL, process, require, fs: { mkdir: async (value) => created.push(value) } });
+  vm.runInNewContext(source.slice(start), { AniLink, C, path, URL, process, require, fs: { mkdir: async (value) => created.push(value) } });
   const p = new AniLink();
   const root = path.resolve("configured-downloads");
   p.state = { settings: {} };
@@ -259,9 +322,8 @@ test("system proxy configuration covers RSS and torrent file requests", async ()
   class AniLink {}
   const source = fs.readFileSync(require.resolve("../src/integration.js"), "utf8");
   const start = source.indexOf("AniLink.prototype.autoConfigure =");
-  const end = source.indexOf("const advancedSettings", start);
   const path = require("node:path");
-  vm.runInNewContext(source.slice(start, end), {
+  vm.runInNewContext(source.slice(start), {
     AniLink, C, path, URL, process: { platform: "win32" }, fs: { mkdir: async () => {} },
     execFile: (command, args, options, callback) => callback(null, "ProxyEnable REG_DWORD 0x1\nProxyServer REG_SZ 127.0.0.1:7890\n"),
   });

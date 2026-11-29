@@ -138,6 +138,8 @@ Dashboard.prototype.renderDetail = function (el, s) {
     );
     button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
   }
+  if (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length))
+    button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };
 // Use stable subject IDs, not titles, for card metadata (different seasons can share titles).
 const renderExperience = Dashboard.prototype.render;

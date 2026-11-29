@@ -1,14 +1,3 @@
-AniLink.prototype.openFanku = async function (s) {
-  let url;
-  try {
-    url = await this.resolveFanku(s);
-  } catch {
-    url =
-      "https://fankuhub.com/anime?q=" +
-      encodeURIComponent(s.title || s.name_cn || s.name);
-  }
-  await shell.openExternal(url);
-};
 const priorRender = Dashboard.prototype.render;
 Dashboard.prototype.render = function () {
   const shelf = this.contentEl.querySelector(".al-cards"),

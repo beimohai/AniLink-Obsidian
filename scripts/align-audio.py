@@ -9,8 +9,13 @@ INITIAL_SAMPLE_FRACTIONS = (.2, .5, .8)
 RETRY_SAMPLE_FRACTIONS = (.1, .35, .65)
 
 
-def audio(filename, ffmpeg):
-    result = subprocess.run([ffmpeg, '-v', 'error', *(['-headers', 'Referer: https://www.bilibili.com/\r\n', '-user_agent', 'Mozilla/5.0'] if filename.startswith('https://') else []), '-i', filename, '-t', str(OPENING_SECONDS), '-vn', '-ac', '1', '-ar', '2000', '-f', 'f32le', '-'], capture_output=True, check=True, timeout=45)
+def audio(filename, ffmpeg, start=0, duration=OPENING_SECONDS):
+    headers = ['-headers', 'Referer: https://www.bilibili.com/\r\n',
+               '-user_agent', 'Mozilla/5.0'] if filename.startswith('https://') else []
+    seek = ['-ss', str(start)] if start else []
+    result = subprocess.run([ffmpeg, '-v', 'error', *headers, *seek, '-i', filename, '-t', str(duration),
+                             '-vn', '-ac', '1', '-ar', '2000', '-f', 'f32le', '-'],
+                            capture_output=True, check=True, timeout=45)
     return np.frombuffer(result.stdout, dtype='<f4').astype(np.float64)
 
 
@@ -57,13 +62,49 @@ def align_spectral(source, target, rate=2000):
 
 
 
+def verify_episode(read_source, read_target, opening_offset=0):
+    # Different episodes often share the same opening. Require matching scenes
+    # at two separate points in the feature with agreeing time offsets.
+    matches = []
+    for at in (240, 390, 540):
+        start = max(0., round(at - opening_offset - 55, 2))
+        try:
+            scene = align_spectral(read_target(at, 40), read_source(start, 150))
+        except ValueError:
+            continue
+        source_at = round(start + scene['offsetSeconds'], 3)
+        matches.append({'source': source_at, 'target': at, 'offset': round(at - source_at, 3),
+                        'score': float(np.median([anchor['score'] for anchor in scene['anchors']]))})
+    accepted = max(
+        ([match for match in matches if abs(match['offset'] - origin['offset']) <= .25] for origin in matches),
+        key=lambda group: (len(group), sum(match['score'] for match in group)), default=[],
+    )
+    if len(accepted) < 2:
+        raise ValueError('Episode audio does not match')
+    return {'offsetSeconds': float(np.median([match['offset'] for match in accepted])),
+            'anchors': accepted, 'rejectedAnchors': [match for match in matches if match not in accepted],
+            'sampling': 'episode-audio-consensus'}
+
+
 if __name__ == '__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('source');parser.add_argument('target')
     parser.add_argument('--ffmpeg',default='ffmpeg')
+    parser.add_argument('--verify-episode', action='store_true')
     parser.add_argument('--xml');parser.add_argument('--output')
     args=parser.parse_args();started=time.perf_counter()
-    result=align_spectral(audio(args.source,args.ffmpeg),audio(args.target,args.ffmpeg))
+    try:
+        result = align_spectral(audio(args.source, args.ffmpeg), audio(args.target, args.ffmpeg))
+    except ValueError:
+        if not args.verify_episode:
+            raise
+        result = None
+    if args.verify_episode:
+        result = verify_episode(
+            lambda start, duration: audio(args.source, args.ffmpeg, start, duration),
+            lambda start, duration: audio(args.target, args.ffmpeg, start, duration),
+            result['offsetSeconds'] if result else 0,
+        )
     if args.xml:
         import xml.etree.ElementTree as ET
         if not args.output or Path(args.xml).resolve()==Path(args.output).resolve():

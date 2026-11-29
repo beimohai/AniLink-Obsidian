@@ -107,7 +107,10 @@ AniLink.prototype.changeStatus = async function (s, status) {
   await this.persist();
   this.redraw();
   this.background("Bangumi 推送", () => this.sync());
-  if ([2, 4, 5].includes(status) && s.subscription.enabled) {
+  if ([2, 4, 5].includes(status)) await this.pauseCompletedSubscription(s);
+};
+AniLink.prototype.pauseCompletedSubscription = async function (s) {
+  if (s.subscription.enabled) {
     s.subscription.enabled = false;
     await this.persist();
     this.background(`订阅暂停 ${s.id}`, async () => {
@@ -199,178 +202,12 @@ AniLink.prototype.resolveConflict = async function (s, remote) {
   await this.sync();
   this.redraw();
 };
-AniLink.prototype.syncModal = function () {
-  new Panel(this, "同步管理", (el, m) => {
-    m.modalEl.addClass("al-sync-modal");
-    const status = el.createDiv("al-sync-status al-muted");
-    status.createEl("p", { text: `待推送 ${this.state.queue.length} 项` });
-    status.createEl("p", { text: `上次推送 ${time(this.state.lastPush, this.state.settings.dateFormat)}` });
-    const actions = el.createDiv("al-sync-toolbar");
-    button(
-      actions,
-      "推送本地修改",
-      () => this.background("Bangumi 推送", () => this.sync()),
-      "mod-cta",
-    );
-    button(actions, "检查远端收藏", () =>
-      this.background("检查远端", async () => {
-        await this.syncBangumi();
-        m.close();
-        this.syncModal();
-      }),
-    );
-    if (!this.state.lastAccountSync)
-      button(actions, "首次导入收藏与进度", () =>
-        this.background("导入收藏", async () => {
-          this.importPolicy = "remote";
-          try {
-            await this.syncBangumi();
-          } finally {
-            this.importPolicy = null;
-          }
-          m.close();
-          this.syncModal();
-        }),
-      );
-
-    for (const s of this.state.shows.filter((s) => s.remoteConflict)) {
-      const row = el.createDiv("al-result");
-      row.createEl("strong", { text: s.title });
-      row.createEl("p", {
-        text: `本地：${C.STATUS[s.status]} · 远端：${C.STATUS[s.remoteConflict.status]}`,
-        cls: "al-muted",
-      });
-      button(row, "保留本地", async () => {
-        await this.resolveConflict(s, false);
-        row.remove();
-      });
-      button(row, "采用远端", async () => {
-        await this.resolveConflict(s, true);
-        row.remove();
-      });
-    }
-    button(actions, "查看日志", () => {
-      m.close();
-      this.logsModal();
-    });
-  }).open();
-};
-AniLink.prototype.preferencesModal = function () {
-  new Panel(this, "偏好设置", (el, m) => {
-    m.modalEl.addClass("al-preferences-modal");
-    const s = this.state.settings,
-      inputs = {};
-    if (this.state.schedulePending)
-      el.createEl("p", {
-        text: "下载调度：配置已保存，自动启动未安装",
-        cls: "al-muted",
-      });
-    const choices = (key, label, defaultValue, options) =>
-      (inputs[key] = select(
-        el,
-        label,
-        String(s[key] ?? defaultValue),
-        options,
-      ));
-    choices("autoRefresh", "自动刷新下载与重试推送", true, {
-      true: "开启",
-      false: "关闭",
-    });
-    inputs.pollSeconds = field(
-      el,
-      "下载状态刷新（秒）",
-      s.pollSeconds || 60,
-      "number",
-    );
-    inputs.metadataHours = field(
-      el,
-      "分集资料更新（小时，仅想看／在看）",
-      s.metadataHours || 6,
-      "number",
-    );
-    choices("cleanupAfterWatch", "标记看到后清理文件", true, {
-      true: "自动清理",
-      false: "保留文件",
-    });
-    choices("downloadNotifications", "下载完成通知", true, {
-      true: "显示",
-      false: "静默",
-    });
-    choices("shelfSort", "默认排序", "ready", {
-      ready: "待看优先 · 最近下载",
-      title: "番剧名称",
-      progress: "观看进度",
-      added: "最近加入",
-    });
-    choices("shelfColumns", "书架列数", "auto", {
-      auto: "随面板宽度自动切换",
-      1: "始终单列",
-      2: "双列（空间足够时）",
-    });
-    choices("cardDensity", "卡片大小", "comfortable", {
-      comfortable: "标准",
-      compact: "紧凑",
-    });
-    choices("showOriginalName", "显示原文标题", true, {
-      true: "显示",
-      false: "隐藏",
-    });
-    choices("downloadMode", "下载器运行方式（配置）", "off", {
-      cycle: "登录启动 · 完成后退出 · 定时唤醒",
-      continuous: "登录启动 · 持续订阅",
-      off: "不自动启动",
-    });
-    inputs.wakeMinutes = field(
-      el,
-      "下载器唤醒间隔（分钟）",
-      s.wakeMinutes || 30,
-      "number",
-    );
-    inputs.idleMinutes = field(
-      el,
-      "完成后等待退出（分钟）",
-      s.idleMinutes || 3,
-      "number",
-    );
-    inputs.rssMinutes = field(
-      el,
-      "RSS 检查间隔（分钟）",
-      s.rssMinutes || 15,
-      "number",
-    );
-    button(
-      el,
-      "保存",
-      () =>
-        this.run(async () => {
-          for (const [k, input] of Object.entries(inputs)) {
-            const value = input.value;
-            s[k] = ["true", "false"].includes(value) ? value === "true" : value;
-          }
-          for (const [k, min, max, def] of [
-            ["pollSeconds", 30, 3600, 60],
-            ["metadataHours", 1, 168, 6],
-            ["wakeMinutes", 5, 1440, 30],
-            ["idleMinutes", 1, 120, 3],
-            ["rssMinutes", 5, 1440, 15],
-          ])
-            s[k] = Math.min(max, Math.max(min, Number(s[k]) || def));
-          await this.persist();
-          await this.configureDownloadSchedule();
-          m.close();
-          this.redraw();
-        }),
-      "mod-cta",
-    );
-    button(el, "追番后端", () => this.backendModal());
-  }).open();
-};
 const controlRefresh = AniLink.prototype.refresh;
 AniLink.prototype.refresh = async function (manual) {
   const beforeReady = new Set(
     this.state.shows.flatMap((s) =>
       readyEpisodes(s).flatMap((e) =>
-        e.files.map((f) => f.hash + ":" + f.index),
+        e.files.map(mediaFileKey),
       ),
     ),
   );
@@ -378,10 +215,10 @@ AniLink.prototype.refresh = async function (manual) {
   for (const s of this.state.shows) {
     for (const e of s.episodes)
       for (const f of e.files || []) {
-        if (f.progress !== 1) continue;
+        if (f.progress !== 1 || f.remotePath) continue;
         try {
-          await fs.access(f.path);
-          f.localExists = true;
+          const stat = await fs.stat(f.path);
+          f.localExists = stat.isFile() && (!f.localIdentity || f.localIdentity === C.localMediaIdentity(stat));
           if (!f.completedAt) f.completedAt = Date.now();
         } catch {
           f.localExists = false;
@@ -395,7 +232,7 @@ AniLink.prototype.refresh = async function (manual) {
           (f) =>
             f.progress === 1 &&
             f.localExists === true &&
-            !beforeReady.has(f.hash + ":" + f.index),
+            !beforeReady.has(mediaFileKey(f)),
         ),
       );
       s.notifiedDownloads ||= [];
@@ -439,7 +276,7 @@ Dashboard.prototype.renderCards = function (cards) {
     const left = dates.get(a), right = dates.get(b);
     return left.group - right.group ||
       (left.group === 0 ? Number(right.date) - Number(left.date)
-        : left.group === 2 ? String(left.date).localeCompare(String(right.date))
+        : left.group === 1 || left.group === 2 ? String(left.date).localeCompare(String(right.date))
         : String(right.date).localeCompare(String(left.date))) ||
       a.title.localeCompare(b.title, "zh-CN");
   };

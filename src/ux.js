@@ -107,20 +107,13 @@ AniLink.prototype.subscriptionsManager = function () {
         this.subscriptionModal(s);
       });
       button(actions, s.subscription.enabled ? "暂停" : "恢复", () =>
-        this.run(async () => {
-          const next = { ...s.subscription, enabled: !s.subscription.enabled };
-          await this.installSubscription(s, next);
-          s.subscription = next;
-          await this.persist();
+        this.toggleSubscription(s, () => {
           m.close();
           this.subscriptionsManager();
         }),
       );
       button(actions, "自定义 RSS", () => { m.close(); this.customRssModal(s); });
-      button(actions, "移除", () => this.run(async () => {
-        await this.removeManagedSubscription(s);
-        s.subscription = { ...s.subscription, feed: "", enabled: false };
-        await this.persist();
+      button(actions, "移除", () => this.removeSubscriptionWithFeedback(s, () => {
         m.close();
         this.subscriptionsManager();
       }));
@@ -270,15 +263,8 @@ Dashboard.prototype.renderDetail = function (el, s) {
   this.trendGuest = null;
 };
 const removalConfirm = AniLink.prototype.confirm;
-AniLink.prototype.confirm = function (title, text, fn) {
+AniLink.prototype.confirm = function (title, text, fn, selected) {
   if (title !== "移出书架？") return removalConfirm.call(this, title, text, fn);
-  const selected =
-    this.state.shows.find((s) => text.includes(s.title)) ||
-    this.state.shows.find((s) =>
-      this.app.workspace
-        .getLeavesOfType(VIEW)
-        .some((l) => l.view.selected === s.id),
-    );
   new Panel(this, title, (el, m) => {
     m.modalEl.addClass("al-remove-modal");
     if (selected)
@@ -312,15 +298,38 @@ Dashboard.prototype.renderDetail = function (el, s) {
   const head = el.querySelector(".al-detail-head .al-actions");
   if (head) button(head, "弹幕", () => this.p.danmakuModal(s));
 };
-AniLink.prototype.scanLocalVideos = async function () {
+AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   if (this.state.settings.remoteEnabled) {
     await this.scanRemoteVideos();
     return;
   }
-  for (const s of this.state.shows) {
+  const byPath = new Map();
+  const byIdentity = new Map();
+  for (const show of this.state.shows) {
+    for (const episode of show.episodes) for (const file of episode.files || []) {
+      if (!file.path || file.remotePath) continue;
+      const key = C.mediaPathKey(file.path);
+      if (byPath.has(key)) byPath.get(key).push(file);
+      else byPath.set(key, [file]);
+      if (!file.localIdentity || !file.localOnly) continue;
+      if (byIdentity.has(file.localIdentity)) byIdentity.get(file.localIdentity).push(file);
+      else byIdentity.set(file.localIdentity, [file]);
+    }
+    for (const file of show.unmatched || []) {
+      if (!file.hash || file.remotePath || !file.path) continue;
+      const key = C.mediaPathKey(file.path);
+      if (!byPath.has(key)) byPath.set(key, [file]);
+    }
+  }
+  const checked = new Map();
+  const inspect = (filename) => {
+    const key = C.mediaPathKey(filename);
+    if (!checked.has(key)) checked.set(key, fs.stat(filename).catch(() => null));
+    return checked.get(key);
+  };
+  for (const s of shows) {
     if (s.status === 0) continue;
-    for (const e of s.episodes)
-      e.files = (e.files || []).filter((f) => f.localExists !== false);
+    const pending = new Map();
     const directories = await this.libraryDirectories(s);
     const walk = async (dir, depth) => {
       let entries;
@@ -336,86 +345,57 @@ AniLink.prototype.scanLocalVideos = async function () {
           continue;
         }
         if (!item.isFile() || !C.VIDEO.test(item.name)) continue;
-        const e = C.resolveEpisode(s, item.name);
-        if (
-          !e ||
-          e.files?.some((f) => f.path && path.normalize(f.path) === path.normalize(full))
-        )
+        const key = C.mediaPathKey(full);
+        const st = await inspect(full);
+        if (!st?.isFile() || !st.size) continue;
+        const identity = C.localMediaIdentity(st);
+        const existing = byPath.get(key) || [];
+        for (const file of existing) {
+          if (file.progress !== 1) continue;
+          file.localExists = (!file.size || file.size === st.size) &&
+            (!file.localIdentity || !identity || file.localIdentity === identity);
+          if (file.localExists && identity) file.localIdentity = identity;
+        }
+        if (existing.some((file) => file.localExists !== false)) continue;
+        const original = identity && byIdentity.get(identity);
+        if (original?.length === 1 && C.localMediaIdentity(await inspect(original[0].path)) !== identity) {
+          const file = original[0];
+          const oldKey = C.mediaPathKey(file.path);
+          byPath.set(oldKey, byPath.get(oldKey).filter((item) => item !== file));
+          Object.assign(file, { path: full, name: item.name, localExists: true });
+          byPath.set(key, [...existing, file]);
           continue;
-        const st = await fs.stat(full);
-        if (!st.size) continue;
-        e.files ||= [];
-        e.files.push({
+        }
+        pending.set(key, {
           name: item.name,
           path: full,
           index: 0,
           progress: 1,
           localExists: true,
-          episodeId: e.id,
+          localIdentity: identity,
+          episodeId: null,
           completedAt: st.mtimeMs,
           localOnly: true,
         });
       }
     };
     for (const directory of directories) await walk(directory, 0);
+    s.unmatched = [...(s.unmatched || []).filter((file) => file.hash || file.remotePath), ...pending.values()];
+    for (const episode of s.episodes) for (const file of episode.files || []) {
+      if (file.remotePath || !file.path || !file.localOnly || file.progress !== 1) continue;
+      const stat = await inspect(file.path);
+      file.localExists = !!stat?.isFile() && (!file.localIdentity || file.localIdentity === C.localMediaIdentity(stat));
+      if (file.localExists) file.localIdentity ||= C.localMediaIdentity(stat);
+    }
   }
 };
 const diskRefresh = AniLink.prototype.refresh;
 AniLink.prototype.refresh = async function (manual) {
   await diskRefresh.call(this, manual);
+  await this.syncDownloadFiles();
   await this.scanLocalVideos();
   await this.persist();
   this.redraw();
-};
-AniLink.prototype.autoMatchBili = async function (s) {
-  if (s.episodes.filter((e) => e.type === 0).every((e) => e.danmaku?.cid))
-    return;
-  if (Date.now() - (s.biliSearchAt || 0) < 3600000) return;
-  const response = await this.http.json(
-    "https://api.bilibili.com/x/web-interface/search/type?search_type=media_bangumi&keyword=" +
-      encodeURIComponent(s.title),
-    "GET",
-    undefined,
-    { Referer: "https://www.bilibili.com/" },
-  );
-  if (response.code !== 0) throw Error("B站自动匹配暂不可用");
-  const norm = (x) =>
-    String(x || "")
-      .normalize("NFKC")
-      .replace(/[\s\p{P}\p{S}]/gu, "")
-      .toLowerCase();
-  const matches = (response.data?.result || []).filter((x) => {
-    const name = new DOMParser().parseFromString(x.title || "", "text/html")
-      .body.textContent;
-    return [s.title, s.name].some((n) => n && norm(n) === norm(name));
-  });
-  if (matches.length !== 1) throw Error("未找到唯一同季度弹幕源");
-  const url =
-      "https://www.bilibili.com/bangumi/play/ss" + Number(matches[0].season_id),
-    rows = await this.biliSource(url);
-  const seen = new Set();
-  for (const r of rows) {
-    if (!Number.isInteger(r.sort) || seen.has(r.sort))
-      throw Error("弹幕分集不明确");
-    seen.add(r.sort);
-  }
-  for (const e of s.episodes.filter((e) => e.type === 0)) {
-    const row = rows.find((r) => r.sort === (e.ep || e.sort));
-    if (row) e.danmaku = { cid: row.cid, offset: 0 };
-  }
-  s.biliSearchAt = Date.now();
-  s.biliSource = url;
-  await this.persist();
-};
-const matchedPlay = AniLink.prototype.play;
-AniLink.prototype.play = async function (s, e, f) {
-  try {
-    await this.autoMatchBili(s);
-    if (e.danmaku?.cid) await this.downloadMappedDanmaku(s);
-  } catch (err) {
-    C.record(this.state, "自动弹幕：" + err.message);
-  }
-  return matchedPlay.call(this, s, e, f);
 };
 AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true } = {}) {
   const exe = this.state.settings.qbExe;
@@ -433,6 +413,8 @@ AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true
   if (refreshSubscriptions) {
     await this.waitForDownloader();
     await this.refreshRssSubscriptions();
+    await this.syncDownloadFiles();
+    await this.persist();
     await this.armIdleShutdown();
   }
 };
@@ -512,73 +494,6 @@ Dashboard.prototype.render = function () {
     if (details) details.remove();
   }
 };
-AniLink.prototype.matchBiliVideo = async function (s, e) {
-  const ep = e.ep || e.sort,
-    keyword = `${s.title} 第${ep}集`;
-  const r = await this.http.json(
-    "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=" +
-      encodeURIComponent(keyword),
-    "GET",
-    undefined,
-    { Referer: "https://www.bilibili.com/" },
-  );
-  if (r.code !== 0) throw Error("B站视频搜索失败：" + (r.message || r.code));
-  const plain = (t) =>
-    new DOMParser().parseFromString(t || "", "text/html").body.textContent;
-  const norm = (t) =>
-    String(t || "")
-      .normalize("NFKC")
-      .replace(/[\s\p{P}\p{S}]/gu, "")
-      .toLowerCase();
-  const candidates = (r.data?.result || [])
-    .map((x) => ({ ...x, clean: plain(x.title) }))
-    .filter((x) => {
-      if (/解说|reaction|预告|混剪|盘点|吐槽|讲解|速看|AMV|MAD/i.test(x.clean))
-        return false;
-      if (!norm(x.clean).includes(norm(s.title))) return false;
-      const n = C.parseEpisode(x.clean);
-      if (n !== ep) return false;
-      const duration = String(x.duration || "")
-        .split(":")
-        .map(Number)
-        .reduce((a, n) => a * 60 + n, 0);
-      return duration >= 600;
-    });
-  if (candidates.length !== 1)
-    throw Error(
-      candidates.length
-        ? "存在多个同集视频，未自动绑定"
-        : "未找到同季度同集完整视频",
-    );
-  const c = candidates[0],
-    view = await this.http.json(
-      "https://api.bilibili.com/x/web-interface/view?bvid=" +
-        encodeURIComponent(c.bvid),
-      "GET",
-      undefined,
-      { Referer: "https://www.bilibili.com/" },
-    );
-  if (view.code !== 0) throw Error("B站视频详情读取失败");
-  const pages = view.data?.pages || [];
-  const page =
-    pages.length === 1
-      ? pages[0]
-      : pages.find((p) => C.parseEpisode(p.part) === ep);
-  if (!page?.cid) throw Error("分P集数无法确定");
-  e.danmaku = { cid: page.cid, offset: 0 };
-  await this.persist();
-};
-const searchVideoPlay = AniLink.prototype.play;
-AniLink.prototype.play = async function (s, e, f) {
-  if (!e.danmaku?.cid) {
-    try {
-      await this.matchBiliVideo(s, e);
-    } catch (err) {
-      C.record(this.state, "视频弹幕匹配：" + err.message);
-    }
-  }
-  return searchVideoPlay.call(this, s, e, f);
-};
 const mergedDetail = Dashboard.prototype.renderDetail;
 Dashboard.prototype.renderDetail = function (el, s) {
   mergedDetail.call(this, el, s);
@@ -607,14 +522,6 @@ Dashboard.prototype.renderDetail = function (el, s) {
       actions.appendChild(b);
     for (const p of sub.querySelectorAll(":scope > p"))
       if (p.textContent === "尚未选择字幕组") p.remove();
-  }
-};
-const watchOpen = AniLink.prototype.open;
-AniLink.prototype.open = async function () {
-  await watchOpen.call(this);
-  for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) {
-    leaf.view.filter = "watch";
-    leaf.view.render();
   }
 };
 const stableDetail = Dashboard.prototype.renderDetail;
@@ -780,7 +687,8 @@ Dashboard.prototype.renderDetail = function (el, s) {
       page.guest.addClass("al-trend-frame");
       this.trendGuest = page.guest;
       this.trendSubject = s.id;
-      this.bindInformationPreview(page, () => active === key, () => activate(key));
+      this.bindInformationPreview(page, () => active === key, () => activate(key), key === "bangumi"
+        && page.url.startsWith("https://bgm.lat/") ? `https://bgm.tv/subject/${s.id}` : undefined);
       page.guest.setAttribute("src", page.url);
     }
     active = key;
@@ -831,12 +739,6 @@ Dashboard.prototype.renderDetail = function (el, s) {
 
 
 
-const refreshWithFeedFallback = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  // RSS is owned by qBittorrent. Refreshing AniLink deliberately only scans
-  // known local media and syncs metadata; it must never probe the downloader.
-  return refreshWithFeedFallback.call(this, manual);
-};
 const sourceSearchWithAliases = AniLink.prototype.findSources;
 AniLink.prototype.findSources = async function (show, query) {
   const names = C.sourceQueries(show, query);
@@ -851,22 +753,6 @@ AniLink.prototype.findSources = async function (show, query) {
   }
   if (failure) throw failure;
   return [];
-};
-const videoMatchWithAliases = AniLink.prototype.matchBiliVideo;
-AniLink.prototype.matchBiliVideo = async function (show, episode) {
-  let failure;
-  for (const title of [...new Set([show.title, show.name].filter(Boolean))]) {
-    try {
-      return await videoMatchWithAliases.call(
-        this,
-        { ...show, title },
-        episode,
-      );
-    } catch (err) {
-      failure = err;
-    }
-  }
-  throw failure;
 };
 const relocatedSubscription = Dashboard.prototype.renderDetail;
 Dashboard.prototype.renderDetail = function (el, show) {
@@ -902,24 +788,26 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
     `删除本集 ${files.length} 个视频及其绑定的弹幕 XML，保留观看记录。`,
     () =>
       this.run(async () => {
-        const danmakuPaths = new Set(episode.danmaku?.ownedPaths || []);
         for (const file of files) {
-          const xml = file.path.replace(/\.[^.]+$/, ".xml");
-          if (this.state.settings.deleteTorrentWithFiles !== false && file.hash &&
+          if (!file.remotePath && file.localIdentity) {
+            const stat = await fs.stat(file.path).catch(() => null);
+            if (stat && C.localMediaIdentity(stat) !== file.localIdentity)
+              throw Error("视频文件已变化，请刷新后再操作");
+          }
+        }
+        for (const file of files) {
+          if (this.state.settings.deleteTorrentWithFiles !== false && file.hash && !file.localOnly &&
+              !show.unmatched?.some((media) => media.hash === file.hash) &&
               !show.episodes.some((other) => other.id !== episode.id && other.files?.some((media) => media.hash === file.hash)))
             await this.qb().call("torrents/delete", { hashes: file.hash, deleteFiles: "false" });
           if (file.remotePath) await this.deleteRemoteMedia(file);
-          danmakuPaths.add(xml);
-          await fs.unlink(file.path).catch((err) => {
-            if (err.code !== "ENOENT") throw err;
-          });
+          for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean))
+            await fs.unlink(target).catch((err) => {
+              if (err.code !== "ENOENT") throw err;
+            });
           if (file.taskTitle && !show.blockedTitles.includes(file.taskTitle))
             show.blockedTitles.push(file.taskTitle);
         }
-        for (const danmakuPath of danmakuPaths)
-          await fs.unlink(danmakuPath).catch((err) => {
-            if (err.code !== "ENOENT") throw err;
-          });
         episode.files = (episode.files || []).filter((f) => !files.includes(f));
         delete episode.danmaku;
         await this.persist();
@@ -1029,18 +917,6 @@ Dashboard.prototype.render = function () {
     this.p.openWebsite(`https://yuc.wiki/${now.getFullYear()}${month}/`);
   });
 };
-const compactSyncPanel = AniLink.prototype.syncModal;
-AniLink.prototype.syncModal = function () {
-  compactSyncPanel.call(this);
-  const panel = [...(this.panels || [])].find((p) => p.title === "同步管理");
-  if (!panel) return;
-  panel.modalEl.addClass("al-sync-modal");
-  const toolbar = panel.contentEl.createDiv("al-actions al-sync-toolbar");
-  panel.contentEl.insertBefore(toolbar, panel.contentEl.children[2] || null);
-  for (const b of [...panel.contentEl.querySelectorAll(":scope > button")])
-    toolbar.appendChild(b);
-};
-
 const settledDetail = Dashboard.prototype.renderDetail;
 Dashboard.prototype.renderDetail = function (el, show) {
   settledDetail.call(this, el, show);
@@ -1262,76 +1138,67 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
   file,
 ) {
   const started = Date.now();
-  const uploaders = new Set(
-    String(
-      this.state.settings.biliUploaders ||
-        "4262884,5306996,690151424,154244413,442715778,3546957240862932",
-    )
-      .split(/[\s,，]+/)
-      .filter(Boolean)
-      .map(Number),
-  );
+  const uploaders = new Set(C.biliUploaderIds(this.state.settings.biliUploaders));
+  if (!uploaders.size) return;
   const normal = show.episodes
     .filter((e) => e.type === 0)
     .sort((a, b) => a.sort - b.sort);
-  const number = normal.findIndex((e) => e.id === episode.id) + 1;
-  if (number < 1) throw Error("无法确定本季集数");
+  const position = normal.findIndex((e) => e.id === episode.id) + 1;
+  if (position < 1) throw Error("无法确定本季集数");
+  const number = Number(episode.ep) || position;
   const candidates = new Map();
-  for (const name of C.biliNames(show)) {
+  const pendingAliases = this.ensureBangumiAliases(show);
+  const names = C.biliNames(show, false);
+  const shortName = names.filter((name) => !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(name))
+    .sort((a, b) => a.length - b.length)[0] || names[0];
+  const queries = new Map(names.map((name, index) => [name + " 第" + number + "话", index < 2 ? 2 : 1]));
+  for (const name of new Set([names[0], shortName, shortName && shortName + " 4K修复"].filter(Boolean)))
+    queries.set(name, 1);
+  if (shortName && Number(episode.sort) > 0 && Number(episode.sort) !== number)
+    queries.set(shortName + " 第" + episode.sort + "话", 1);
+  this.biliSearchCache ||= new Map();
+  const search = async (keyword, limit) => {
     try {
-      for (let page = 1; page <= 2; page++) {
-        const response = await this.http.json(
-          "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=" +
-            encodeURIComponent(name + " 第" + number + "话") +
-            "&page=" +
-            page,
-          "GET",
-          undefined,
-          { Referer: "https://www.bilibili.com/" },
-        );
-        if (response.code !== 0) {
-          C.record(this.state, `${show.title} 第${number}集 · 搜索词 ${name} · 第${page}页 · UP ${[...uploaders].join(",")}：B站搜索失败 ${response.code} ${response.message || ""}`);
-          break;
+      for (let page = 1; page <= limit; page++) {
+        const key = JSON.stringify([keyword, page]);
+        let cached = this.biliSearchCache.get(key);
+        if (!cached || Date.now() - cached.at >= 90000) {
+          const response = await this.http.json(
+            "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=" +
+              encodeURIComponent(keyword) + "&page=" + page,
+            "GET", undefined, { Referer: "https://www.bilibili.com/" },
+          );
+          if (response.code !== 0) throw Error(response.message || String(response.code));
+          cached = { at: Date.now(), data: response.data };
+          if (this.biliSearchCache.size >= 128) this.biliSearchCache.delete(this.biliSearchCache.keys().next().value);
+          this.biliSearchCache.set(key, cached);
         }
-        for (const candidate of response.data?.result || [])
-          if (uploaders.has(Number(candidate.mid)))
+        for (const candidate of cached.data?.result || [])
+          if (/^BV[0-9A-Za-z]+$/.test(candidate.bvid) && uploaders.has(String(candidate.mid)))
             candidates.set(candidate.bvid, candidate);
-        if (page >= Number(response.data?.numPages || 1)) break;
+        if (page >= Number(cached.data?.numPages || 1)) break;
       }
     } catch (error) {
-      C.record(this.state, `${show.title} 第${number}集 · 搜索词 ${name} · UP ${[...uploaders].join(",")}：B站检索失败 ${error.message}`);
+      C.record(this.state, `${show.title} 第${number}集 · 搜索词 ${keyword}：${error.message}`);
     }
+  };
+  for (const [keyword, limit] of queries) await search(keyword, limit);
+  if (!Array.isArray(show.bangumiAliases)) {
+    let timer;
+    try {
+      await Promise.race([pendingAliases, new Promise((resolve) => { timer = setTimeout(resolve, 1500); })]);
+    } finally { clearTimeout(timer); }
   }
-  const hasNamedCandidate = [...candidates.values()].some((candidate) =>
-    C.biliTitleMatches(show, new DOMParser().parseFromString(candidate.title, "text/html").body.textContent));
-  if (!hasNamedCandidate) {
-    for (const name of C.biliNames(show).slice(0, 3)) {
-      try {
-        const response = await this.http.json(
-          "https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=" + encodeURIComponent(name) + "&page=1",
-          "GET", undefined, { Referer: "https://www.bilibili.com/" });
-        if (response.code !== 0) throw Error(response.message || String(response.code));
-        for (const candidate of response.data?.result || [])
-          if (uploaders.has(Number(candidate.mid))) candidates.set(candidate.bvid, candidate);
-      } catch (error) {
-        C.record(this.state, `${show.title} 第${number}集 · 备用搜索 ${name} 失败：${error.message}`);
-      }
-    }
-  }
+  const aliases = C.biliNames(show).filter((name) => !names.includes(name) && /[\p{L}\p{N}]/u.test(name))
+    .sort((a, b) => Number(/\p{Script=Han}/u.test(b)) - Number(/\p{Script=Han}/u.test(a))).slice(0, 4);
+  for (const name of aliases) await search(name + " 第" + number + "话", 1);
+  if (aliases[0] && !queries.has(aliases[0])) await search(aliases[0], 1);
   const freshNodes = new Map();
   const sources = [],
     comments = new Map();
+  const matchedCids = new Set();
   for (const candidate of candidates.values()) {
     try {
-      if (!uploaders.has(Number(candidate.mid))) continue;
-      const title = new DOMParser().parseFromString(
-        candidate.title,
-        "text/html",
-      ).body.textContent;
-      if (!C.biliTitleMatches(show, title)) {
-        C.record(this.state, `${show.title} 第${number}集 · UP ${candidate.mid} · ${candidate.bvid}：番名或季数核验失败，视频标题 ${title}`);
-        continue;
-      }
       const detail = await this.http.json(
         "https://api.bilibili.com/x/web-interface/view?bvid=" +
           encodeURIComponent(candidate.bvid),
@@ -1340,12 +1207,16 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
         C.record(this.state, `${show.title} 第${number}集 · UP ${candidate.mid} · ${candidate.bvid}：视频详情读取失败 ${detail.code} ${detail.message || ""}`);
         continue;
       }
-      if (!uploaders.has(Number(detail.data?.owner?.mid))) continue;
-      if (!C.biliTitleMatches(show, detail.data?.title || "")) continue;
-      for (const page of detail.data?.pages || []) {
+      if (!uploaders.has(String(detail.data?.owner?.mid))) continue;
+      const title = detail.data.title || "";
+      const pages = C.biliMatchingPages(show, episode, detail.data);
+      for (const { page, verifyEpisode } of pages) {
         try {
-          const ep = C.biliPageEpisode(page, title);
-          if (ep !== number || page.duration < 600) continue;
+          if (matchedCids.has(page.cid)) continue;
+          if (verifyEpisode && this.state.settings.calibrateDanmaku === false) {
+            C.record(this.state, `${show.title} 第${number}集 · ${candidate.bvid} P${page.page}：需用正片音轨确认`);
+            continue;
+          }
           let calibration = { offsetSeconds: 0, disabled: true };
           if (this.state.settings.calibrateDanmaku !== false) {
             const play = await this.http.json(
@@ -1355,9 +1226,15 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
                 page.cid +
                 "&fnval=16",
             );
-            const audioUrl = play.data?.dash?.audio?.at(-1)?.baseUrl;
+            const audio = play.data?.dash?.audio?.at(-1);
+            const audioUrl = audio?.baseUrl || audio?.base_url;
             if (!audioUrl) throw Error("来源音轨不可用");
-            calibration = await this.alignSourceAudio(audioUrl, file.path);
+            try {
+              calibration = await this.alignSourceAudio(audioUrl, file.path, { verifyEpisode });
+            } catch (error) {
+              if (verifyEpisode || !/Opening audio confidence|Ambiguous opening audio/i.test(error.message)) throw error;
+              calibration = await this.alignSourceAudio(audioUrl, file.path, { verifyEpisode: true });
+            }
           }
           const result = await this.http.request(
             "https://comment.bilibili.com/" + page.cid + ".xml",
@@ -1369,23 +1246,28 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
             doc.documentElement.tagName !== "i"
           )
             throw Error("B站弹幕格式错误");
+          let count = 0;
           for (const node of doc.querySelectorAll("d")) {
             const identity = alignDanmakuNode(node, page.cid, (time) => time + calibration.offsetSeconds);
             if (Number(node.getAttribute("p").split(",")[0]) < 0) continue;
             freshNodes.set(identity, node);
             comments.set(identity, new XMLSerializer().serializeToString(node));
+            count++;
           }
+          matchedCids.add(page.cid);
           sources.push({
             bvid: candidate.bvid,
             cid: page.cid,
+            page: page.page,
             calibration,
-            mid: candidate.mid,
+            mid: detail.data.owner.mid,
             title,
+            count,
           });
         } catch (error) {
           C.record(
             this.state,
-            `${show.title} 第${number}集 · UP ${candidate.mid} · ${candidate.bvid}：${error.message}`,
+            `${show.title} 第${number}集 · UP ${candidate.mid} · ${candidate.bvid} P${page.page}：${error.message}`,
           );
         }
       }
@@ -1393,19 +1275,23 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
       C.record(this.state, `${show.title} 第${number}集 · UP ${candidate.mid} · ${candidate.bvid}：${error.message}`);
     }
   }
-  for (const uid of uploaders) if (!sources.some((source) => Number(source.mid) === uid)) C.record(this.state, `${show.title} 第${number}集 · ${this.biliUploaderCache?.get(String(uid))?.name || "UP"}（UID ${uid}）弹幕获取失败：未通过番名、季数、集数及时长核验，候选视频 ${[...candidates.values()].filter((item) => Number(item.mid) === uid).map((item) => item.bvid).join("、") || "无"}`);
+  for (const uid of uploaders) if (!sources.some((source) => String(source.mid) === uid)) {
+    const found = [...candidates.values()].filter((item) => String(item.mid) === uid).map((item) => item.bvid);
+    C.record(this.state, `${show.title} 第${number}集 · ${this.biliUploaderCache?.get(uid)?.name || "UP"}（UID ${uid}）：${found.length ? "候选未确认到可用的同集分 P · " + found.join("、") : "未搜到候选视频"}`);
+  }
   if (!sources.length)
     throw Error(`${show.title} 第${number}集 · UP ${[...uploaders].join(",")}：没有通过校验的弹幕来源`);
   if (!comments.size)
     throw Error(`${show.title} 第${number}集：已匹配 ${sources.length} 个来源，来源弹幕为空或均被屏蔽`);
-  const target = file.path.replace(/\.[^.]+$/, ".xml");
+  const target = await this.localDanmakuTarget(file);
   let existing = "";
   try {
     existing = await fs.readFile(target, "utf8");
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  if (existing && !this.danmakuResetPaths?.has(target)) {
+  if (existing && !this.danmakuResetPaths?.has(target) &&
+    (!file.danmakuOptions || file.danmakuOptions === danmakuOptions(this.state.settings, show, episode))) {
     const old = new DOMParser().parseFromString(existing, "text/xml");
     if (old.querySelector("parsererror")) throw Error("已有弹幕 XML 无法解析，已保留原文件");
     const alignments = new Map(sources.map(({ cid, calibration }) => [String(cid), (time) => time + calibration.offsetSeconds]));
@@ -1422,6 +1308,9 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
     "utf8",
   );
   this.danmakuResetPaths?.delete(target);
+  file.danmakuPath = target;
+  file.danmakuOptions = danmakuOptions(this.state.settings, show, episode);
+  file.danmakuMatchVersion = 3;
   episode.danmaku = {
     ...episode.danmaku,
     sources,
@@ -1433,48 +1322,55 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
   await this.persist();
   return { sources, count: comments.size, elapsedMs: Date.now() - started };
 };
+function danmakuOptions(settings, show, episode) {
+  return JSON.stringify([show.id, episode.id, settings.biliOfficialFirst !== false,
+    !!settings.biliRegional, settings.biliCutAlignment !== false, settings.calibrateDanmaku !== false,
+    C.biliUploaderIds(settings.biliUploaders).sort(), settings.biliFilterRevision || 0]);
+}
 AniLink.prototype.play = async function (show, episode, file, onPrepared) {
   if (file.remotePath) await this.cacheRemoteVideo(file);
-  let cached = !!episode.danmaku?.biliMatchedAt;
-  const uploaderIds = String(this.state.settings.biliUploaders || "").split(/[\s,，]+/).filter(Boolean).sort().join(",");
-  const sourceOptions = ["opening-consensus-v2", this.state.settings.biliOfficialFirst !== false, !!this.state.settings.biliRegional, this.state.settings.biliCutAlignment !== false, uploaderIds, this.state.settings.biliFilterRevision || 0].join(":");
-  if (cached && episode.danmaku.sourceOptions !== sourceOptions) {
-    const xml = file.path.replace(/\.[^.]+$/, ".xml");
+  const target = await this.localDanmakuTarget(file);
+  if (!target) return launchLocalMedia.call(this, show, episode, file, !onPrepared);
+  const uploaderIds = C.biliUploaderIds(this.state.settings.biliUploaders).sort().join(",");
+  const sourceOptions = danmakuOptions(this.state.settings, show, episode);
+  const changed = file.danmakuOptions && file.danmakuOptions !== sourceOptions;
+  if (changed) {
     this.danmakuResetPaths ||= new Set();
-    this.danmakuResetPaths.add(xml);
-    cached = false;
+    this.danmakuResetPaths.add(target);
   }
-  if (this.state.settings.biliOfficialFirst !== false && !episode.danmaku?.official && !episode.danmaku?.officialCheckedAt) cached = false;
-  if (cached) {
-    try {
-      await fs.access(file.path.replace(/\.[^.]+$/, ".xml"));
-    } catch {
-      cached = false;
-    }
-  }
-  if (
-    this.state.settings.calibrateDanmaku !== false &&
-    episode.danmaku?.sources?.some((source) => source.calibration?.disabled)
-  )
-    cached = false;
+  const cached = episode.watched && file.danmakuMatchVersion === 3 && file.danmakuOptions === sourceOptions &&
+    file.danmakuPath === target && await fs.access(target).then(() => true, () => false);
   let prepared;
-  if (!cached || !episode.watched) {
-    cached = false;
+  if (!cached) {
     try {
       prepared = await this.prepareUploaderDanmaku(show, episode, file);
-      if (episode.danmaku) episode.danmaku.sourceOptions = sourceOptions;
     } catch (error) {
-      C.record(this.state, `${show.title} 第${episode.sort}集 · UP ${this.state.settings.biliUploaders || C.defaults().settings.biliUploaders}：弹幕匹配失败 ${error.message}`);
+      C.record(this.state, `${show.title} 第${episode.sort}集 · UP ${uploaderIds}：弹幕匹配失败 ${error.message}`);
     } finally {
-      this.danmakuResetPaths?.delete(file.path.replace(/\.[^.]+$/, ".xml"));
+      this.danmakuResetPaths?.delete(target);
+    }
+    if (!prepared && changed && file.danmakuPath === target && target.endsWith(".anilink.xml")) {
+      await fs.unlink(target).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
+      delete file.danmakuPath;
+      delete file.danmakuOptions;
+    }
+  }
+  let danmakuPath;
+  if (prepared || cached) danmakuPath = target;
+  else {
+    for (const candidate of await pairedDanmakuPaths(file)) {
+      if (await fs.access(candidate).then(() => true, () => false)) {
+        danmakuPath = candidate;
+        break;
+      }
     }
   }
   if (onPrepared && !show.demo) {
     let count = prepared?.count || 0;
     if (!prepared) {
       try {
-        const xml = await fs.readFile(file.path.replace(/\.[^.]+$/, ".xml"), "utf8");
-        count = new DOMParser().parseFromString(xml, "text/xml").querySelectorAll("i > d").length;
+        const xml = danmakuPath && await fs.readFile(danmakuPath, "utf8");
+        if (xml) count = new DOMParser().parseFromString(xml, "text/xml").querySelectorAll("i > d").length;
       } catch {
         // Playback can still start if the cached sidecar cannot be read.
       }
@@ -1482,14 +1378,14 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
     const videos = new Set((prepared?.sources || []).map((source) => String(source.cid))).size;
     onPrepared({ videos, count, cached, reusedLocal: !prepared && count > 0 });
   }
-  const result = await launchLocalMedia.call(this, show, episode, file, !onPrepared);
+  const result = await launchLocalMedia.call(this, show, episode, file, !onPrepared, danmakuPath);
   if (show.episodes && !this.danmakuPrefetchRunning) {
     this.danmakuPrefetchRunning = true;
     this.background("后续剧集弹幕", async () => {
       try {
         for (const next of show.episodes.filter((item) => item.type === 0 && !item.watched && item.sort > episode.sort)) {
           if (this.disposed) break;
-          const media = next.files?.find((item) => item.progress === 1 && item.localExists !== false);
+          const media = next.files?.find((item) => item.path && item.progress === 1 && item.localExists !== false && !item.remotePath);
           if (!media) continue;
           try { await this.prepareUploaderDanmaku(show, next, media); }
           catch (error) { C.record(this.state, "预抓取弹幕：" + error.message); }
@@ -1527,12 +1423,10 @@ Dashboard.prototype.renderDetail = function (el, show) {
   for (const guest of panel.querySelectorAll("webview, iframe"))
     guest.style.setProperty("height", Math.max(100, height) + "px");
 };
-AniLink.prototype.cleanupShow = async function (show) {
+AniLink.prototype.cleanupShow = async function (show, { allowStart = false } = {}) {
   show.subscription.enabled = false;
   show.cleanupPending = true;
   await this.persist();
-  const qb = this.qb();
-  await qb.removeSubscription(show);
   const root = path.resolve(
     this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"),
   );
@@ -1560,8 +1454,12 @@ AniLink.prototype.cleanupShow = async function (show) {
         .map((file) => file.hash),
     ),
   ];
-  for (const hash of hashes)
-    await qb.call("torrents/delete", { hashes: hash, deleteFiles: "false" });
+  if (show.subscription.feed || hashes.length) {
+    await this.ensureDownloader({ allowStart });
+    if (show.subscription.feed) await this.removeManagedSubscription(show);
+    for (const hash of hashes)
+      await this.qb().call("torrents/delete", { hashes: hash, deleteFiles: "false" });
+  }
   await fs.rm(folder, { recursive: true, force: true });
   for (const episode of show.episodes) episode.files = [];
   show.unmatched = [];
@@ -1573,7 +1471,8 @@ AniLink.prototype.cleanupShow = async function (show) {
 const lifecycleStatus = AniLink.prototype.changeStatus;
 AniLink.prototype.changeStatus = async function (show, status) {
   await lifecycleStatus.call(this, show, status);
-  if (Number(status) === 5) await this.cleanupShow(show);
+  if (Number(status) === 2) this.queueWatchedCleanup(show, show.episodes, true);
+  if (Number(status) === 5) await this.cleanupShow(show, { allowStart: true });
 };
 const retryCleanupRefresh = AniLink.prototype.refresh;
 AniLink.prototype.refresh = async function (manual) {
@@ -1659,17 +1558,12 @@ AniLink.prototype.settingsModal = function () {
       }),
     );
     const bili = section("bilibili");
-    const uploaders = add(bili, "biliUploaders", "弹幕抓取来源（UP 主 UID）");
-    uploaders.placeholder = "多个 UID 用逗号或换行分隔";
-    if (!uploaders.value)
-      uploaders.value = "4262884,5306996,690151424,154244413,442715778,3546957240862932";
     this.biliAccountPanel(bili);
+    renderBiliUploaders(this, bili);
     const save = async () => {
       const values = Object.fromEntries(
         Object.entries(inputs).map(([key, input]) => [key, input.value.trim()]),
       );
-      if (!/^\d+(?:[\s,，]+\d+)*$/.test(values.biliUploaders))
-        throw Error("请输入有效的 UP 主 UID");
       Object.assign(settings, values);
       settings.remoteEnabled = values.remoteEnabled === "true";
       await this.persist();
@@ -1765,12 +1659,13 @@ AniLink.prototype.biliAccountPanel = function (el) {
         return;
       }
       const user = result.data;
+      const identity = profile.createDiv("al-bili-identity");
       if (user.face)
-        profile.createEl("img", {
-          attr: { src: user.face, referrerpolicy: "no-referrer" },
+        identity.createEl("img", {
+          attr: { src: user.face, referrerpolicy: "no-referrer", alt: "" },
         });
-      profile.createSpan({ text: user.uname + " · UID " + user.mid });
-      button(profile, "打开主页", () => this.openWebsite("https://space.bilibili.com/" + user.mid));
+      identity.createSpan({ text: user.uname + " · UID " + user.mid });
+      button(profile.createDiv("al-bili-profile-actions"), "打开主页", () => this.openWebsite("https://space.bilibili.com/" + user.mid));
     } catch (error) {
       profile.setText("登录状态检查失败");
       C.record(this.state, error.message);
@@ -1969,7 +1864,7 @@ AniLink.prototype.installCalibrationNumpy = async function () {
   );
 };
 
-AniLink.prototype.alignSourceAudio = async function (source, target) {
+AniLink.prototype.alignSourceAudio = async function (source, target, { verifyEpisode = false } = {}) {
   const program = await this.calibrationPython();
   const script = path.join(
     this.app.vault.adapter.getBasePath(),
@@ -1980,16 +1875,13 @@ AniLink.prototype.alignSourceAudio = async function (source, target) {
   return new Promise((resolve, reject) =>
     execFile(
       program,
-      [script, source, target],
+      [script, source, target, ...(verifyEpisode ? ["--verify-episode"] : [])],
       { windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error) {
-          reject(
-            Error(
-              String(stderr).match(/ValueError:([^\r\n]+)/)?.[1] ||
-                "音频校准失败，请检查 Python、NumPy、FFmpeg 与来源音轨",
-            ),
-          );
+          const cause = String(stderr).match(/ValueError:\s*([^\r\n]+)/)?.[1];
+          reject(Error(cause === "Episode audio does not match" ? "正片音轨未通过同集核验" :
+            cause || "音频校准失败，请检查 Python、NumPy、FFmpeg 与来源音轨"));
           return;
         }
         try {
@@ -2063,31 +1955,4 @@ Dashboard.prototype.render = function () {
     "al-mobile-back",
   );
   back.setAttribute("aria-label", "返回番单");
-};
-const readyDownload = AniLink.prototype.downloadRelease;
-AniLink.prototype.downloadRelease = async function (show, article, allowStart = false) {
-  await this.ensureDownloader({ allowStart });
-  return readyDownload.call(this, show, article);
-};
-
-const completedTasksRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  const result = await completedTasksRefresh.call(this, manual);
-  if (!this.state.settings.clearCompletedTasks || Platform.isMobile) return result;
-  try {
-    const qb = this.qb();
-    const tasks = await qb.call("torrents/info");
-    const completed = tasks.filter((task) =>
-      !/checking|moving|allocating/i.test(task.state) &&
-      (task.progress >= 1 || (task.state === "missingFiles" && task.completion_on > 0)),
-    );
-    if (completed.length) {
-      await qb.call("torrents/delete", { hashes: completed.map((task) => task.hash).join("|"), deleteFiles: "false" });
-      C.record(this.state, `已清除 ${completed.length} 个已完成的下载任务，保留文件`);
-      await this.persist();
-    }
-  } catch (error) {
-    C.record(this.state, `自动清除下载任务失败：${error.message}`);
-  }
-  return result;
 };

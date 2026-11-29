@@ -3,6 +3,10 @@ AniLink.prototype.displayMetadata = async function (show) {
   const settings = this.state.settings;
   const base = settings.bgmMirror && settings.bgmMirrorData !== false ? "https://api.bgm.lat" : "https://api.bgm.tv";
   const subject = await new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
+  if (!Array.isArray(show.bangumiAliases) && Number(subject.id) === Number(show.id)) {
+    const aliases = C.bangumiAliases(subject);
+    if (aliases) show.bangumiAliases = aliases;
+  }
   show.displayMetadata = { title: subject.name_cn || subject.name, name: subject.name, cover: subject.images?.medium || subject.images?.common || "", source: "bangumi" };
 };
 AniLink.prototype.refreshDisplayMetadata = async function () {

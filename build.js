@@ -4,7 +4,19 @@ const releaseDate = JSON.parse(fs.readFileSync("package.json", "utf8")).releaseD
 const core = fs.readFileSync("core.js", "utf8").replace(/\r\n?/g, "\n");
 const icon = fs.readFileSync("assets/branding/anilink-icon-white.svg", "utf8").replace(/\r\n?/g, "\n").replace(/#fff/g, "currentColor");
 const iconBody = '<g transform="scale(0.09765625)">' + icon.replace(/<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '') + '</g>';
-const source = ("\"use strict\";\nconst ANI_RELEASE_DATE = " + JSON.stringify(releaseDate) + ";\nconst ANI_ICON = " + JSON.stringify(icon) + ";\nconst ANI_ICON_BODY = " + JSON.stringify(iconBody) + ";\n") + fs
+const communityImages = {
+  sponsor: "data:image/png;base64," + fs.readFileSync("assets/community/support.png", "base64"),
+  feedback: "data:image/jpeg;base64," + fs.readFileSync("assets/community/qq-group.jpg", "base64"),
+};
+const header = [
+  "\"use strict\";",
+  "const ANI_RELEASE_DATE = " + JSON.stringify(releaseDate) + ";",
+  "const ANI_ICON = " + JSON.stringify(icon) + ";",
+  "const ANI_ICON_BODY = " + JSON.stringify(iconBody) + ";",
+  "const communityImages = " + JSON.stringify(communityImages) + ";",
+  "",
+].join("\n");
+const source = header + fs
   .readFileSync("src/main.js", "utf8")
   .replace(/^"use strict";\s*/, "")
   .replace(
@@ -21,8 +33,8 @@ const source = ("\"use strict\";\nconst ANI_RELEASE_DATE = " + JSON.stringify(re
         "workflow",
         "remote",
         "preview",
+        "subtitles",
         "ux",
-        "community",
         "settings",
         "device-sync",
         "preferences-runtime",

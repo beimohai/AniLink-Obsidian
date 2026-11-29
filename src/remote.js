@@ -78,48 +78,72 @@ AniLink.prototype.scanRemoteVideos = async function () {
   const settings = this.state.settings;
   if (!settings.remoteEnabled) return;
   const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(settings.remoteDirectory), "--recursive", "--max-depth", "3", "--files-only"]));
-  const normalize = (text) => String(text).normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
-  const names = this.state.shows.map((show) => ({ show, names: [show.title, show.name].filter(Boolean).map(normalize) }));
-  const found = new Set();
+  const store = C.remoteMediaStore(settings);
+  const files = new Map();
   for (const row of rows.filter((item) => C.VIDEO.test(item.Name))) {
-    const remotePath = path.posix.join(settings.remoteDirectory || "/", row.Path);
-    found.add(remotePath);
-    const filename = normalize(row.Path);
-    const subjects = names.filter((entry) => entry.names.some((name) => filename.includes(name))).map((entry) => entry.show);
-    if (subjects.length !== 1) continue;
-    const show = subjects[0];
-    const episode = C.resolveEpisode(show, row.Name);
-    if (!episode) continue;
-    const cache = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "media-cache", String(show.id), path.basename(row.Name));
-    episode.files ||= [];
-    const existing = episode.files.find((file) => file.remotePath === remotePath);
-    const file = { name: row.Name, path: cache, remotePath, progress: 1, localExists: true, episodeId: episode.id };
-    if (existing) Object.assign(existing, file);
-    else episode.files.push(file);
+    const remotePath = C.remoteMediaPath((settings.remoteDirectory || "/") + "/" + row.Path);
+    if (remotePath) files.set(remotePath, row.Name);
   }
-  for (const show of this.state.shows) for (const episode of show.episodes)
-    for (const file of episode.files || []) if (file.remotePath) file.localExists = found.has(file.remotePath);
+  this.remoteMedia = { store, files };
+  C.reconcileRemoteMedia(this.state.shows, store, files);
 };
+function remoteDanmakuNames(file, rows) {
+  const filename = path.posix.basename(file);
+  const stem = path.posix.basename(filename, path.posix.extname(filename));
+  const names = new Set(rows.map((row) => row.Name));
+  const candidates = [filename + ".anilink.xml"];
+  const shared = rows.some(({ Name }) => Name !== filename && C.VIDEO.test(Name) &&
+    path.posix.basename(Name, path.posix.extname(Name)).toLowerCase() === stem.toLowerCase());
+  if (!shared) candidates.push(stem + ".xml");
+  return candidates.filter((name) => names.has(name));
+}
 AniLink.prototype.cacheRemoteVideo = async function (file) {
   if (!file.remotePath) return;
+  const settings = { ...this.state.settings };
+  const store = C.remoteMediaStore(settings);
+  if (file.remoteStore && file.remoteStore !== store) throw Error("视频绑定在另一远程媒体库");
+  const key = crypto.createHash("sha256").update(store + "\n" + file.remotePath).digest("hex");
+  file.path = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "media-cache", key, path.posix.basename(file.remotePath));
   await fs.mkdir(path.dirname(file.path), { recursive: true });
-  try { await fs.access(file.path); }
-  catch { await this.remoteCommand(this.state.settings, ["copyto", this.remoteTarget(file.remotePath), file.path]); }
-  const remoteXml = file.remotePath.replace(/\.[^.]+$/, ".xml");
-  const localXml = file.path.replace(/\.[^.]+$/, ".xml");
-  try { await fs.access(localXml); }
-  catch {
-    const rows = JSON.parse(await this.remoteCommand(this.state.settings, ["lsjson", this.remoteTarget(path.posix.dirname(remoteXml)), "--files-only"]));
-    if (rows.some((row) => row.Name === path.posix.basename(remoteXml)))
-      await this.remoteCommand(this.state.settings, ["copyto", this.remoteTarget(remoteXml), localXml]);
-  }
+  const copy = async (source, target) => {
+    const temporary = target + "." + crypto.randomUUID() + ".part";
+    try {
+      await this.remoteCommand(settings, ["copyto", this.remoteTarget(source), temporary]);
+      await fs.rename(temporary, target);
+    } finally {
+      await fs.unlink(temporary).catch(() => { /* Copy may have failed or output may have moved. */ });
+    }
+  };
+  if (!await fs.access(file.path).then(() => true, () => false)) await copy(file.remotePath, file.path);
+  const exactXml = file.path + ".anilink.xml";
+  const legacyXml = file.path.replace(/\.[^.]+$/, ".xml");
+  const directory = path.posix.dirname(file.remotePath);
+  try {
+    const target = await this.localDanmakuTarget(file);
+    if (target === legacyXml && file.danmakuPath === legacyXml && file.danmakuMatchVersion === 3 &&
+      await fs.access(legacyXml).then(() => true, () => false)) return;
+    if (!await fs.access(exactXml).then(() => true, () => false)) {
+      // Existing caches may contain a legacy XML fetched without checking other videos.
+      await fs.unlink(legacyXml).catch((error) => { if (error.code !== "ENOENT") throw error; });
+      const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+      const [name] = remoteDanmakuNames(file.remotePath, rows);
+      if (!name) return;
+      await copy(path.posix.join(directory, name), exactXml);
+    }
+    if (target === legacyXml) await fs.copyFile(exactXml, legacyXml);
+  } catch (error) { C.record(this.state, "远程弹幕读取失败：" + error.message); }
 };
 AniLink.prototype.deleteRemoteMedia = async function (file) {
-  const xml = file.remotePath.slice(0, file.remotePath.lastIndexOf(".")) + ".xml";
-  const rows = JSON.parse(await this.remoteCommand(this.state.settings, ["lsjson", this.remoteTarget(path.posix.dirname(xml)), "--files-only"]));
-  if (rows.some((row) => row.Name === path.posix.basename(xml)))
-    await this.remoteCommand(this.state.settings, ["deletefile", this.remoteTarget(xml)]);
-  await this.remoteCommand(this.state.settings, ["deletefile", this.remoteTarget(file.remotePath)]);
+  const settings = { ...this.state.settings };
+  if (file.remoteStore && file.remoteStore !== C.remoteMediaStore(settings)) throw Error("视频绑定在另一远程媒体库");
+  const directory = path.posix.dirname(file.remotePath);
+  const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+  const companions = remoteDanmakuNames(file.remotePath, rows);
+  await this.remoteCommand(settings, ["deletefile", this.remoteTarget(file.remotePath)]);
+  for (const name of companions) {
+    try { await this.remoteCommand(settings, ["deletefile", this.remoteTarget(path.posix.join(directory, name))]); }
+    catch (error) { C.record(this.state, "远程视频已删除，弹幕清理失败：" + error.message); }
+  }
 };
 AniLink.prototype.chooseRemoteDirectory = function (settings, input) {
   new Panel(this, "选择远程目录", (el, modal) => {

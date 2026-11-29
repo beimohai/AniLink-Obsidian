@@ -154,7 +154,7 @@ AniLink.prototype.installSubscription = async function (s, sub) {
     delete s.ruleError;
     return;
   }
-  if (sub.feed !== s.subscription.feed && s.subscription.backendId)
+  if (sub.feed !== s.subscription.feed && sub.backendId)
     throw Error("请先移除旧订阅，再更换来源");
   const native = { ...sub, enabled: false };
   await this.qb().install(s, native);
@@ -265,7 +265,7 @@ AniLink.prototype.backendModal = function () {
           }),
         );
       button(row, "交给默认后端管理", () =>
-        this.run(async () => {
+        this.runSubscriptionAction(s, "建立后端订阅", async () => {
           if (s.subscription.backendId)
             throw Error("此订阅已由后端管理，换后端前请先移除订阅");
           const sub = {
@@ -277,7 +277,7 @@ AniLink.prototype.backendModal = function () {
           await this.installSubscription(s, sub);
           s.subscription = sub;
           await this.persist();
-          new Notice("后端订阅已建立，保持暂停；可在订阅页启用");
+          return "后端订阅已建立，保持暂停；可在订阅页启用";
         }),
       );
     }

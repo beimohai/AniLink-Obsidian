@@ -24,7 +24,8 @@ test('factory settings contain preferences and exclude personal configuration', 
  const b = C.defaults();
  for (const key of ['qbUser', 'qbPassword', 'qbExe', 'downloadRoot', 'libraryRoot', 'bgmToken', 'playerExe']) assert.equal(a.settings[key], '');
  assert.equal(a.settings.qbUrl, 'http://127.0.0.1:8080');
- assert.equal(a.settings.biliUploaders, '4262884,5306996,690151424,154244413,442715778,3546957240862932');
+ assert.deepEqual(a.settings.biliUploaders.split(','), ['4262884','5306996','690151424','154244413','442715778',
+  '3493112693394137','3546957240862932','3706930719623582','3745006779109146','3546960535489453']);
  assert.deepEqual(a.settings.biliFilterRules, []);
  assert.equal(a.settings.idleMinutes, 5);
  assert.equal(a.settings.openFirstShow, true);
@@ -38,6 +39,21 @@ test('factory settings contain preferences and exclude personal configuration', 
  assert.deepEqual(b.settings.biliFilterRules, []);
 });
 
+test("Bilibili uploader entry accepts links and UID labels without coercing digits to a number", () => {
+ const C = require("../core");
+ const longId = "9007199254740993";
+ assert.deepEqual(C.biliUploaderIds("UID： 4262884\nhttps://space.bilibili.com/" + longId + "/video?from=share，4262884"), ["4262884", longId]);
+ assert.deepEqual(C.biliUploaderIds("space.bilibili.com/42"), ["42"]);
+ assert.deepEqual(C.biliUploaderIds("https://space.bilibili.com.example.test/42"), []);
+ assert.deepEqual(C.biliUploaderIds("0"), []);
+ const previous = { biliUploaders: "4262884,5306996,690151424,154244413,442715778,3546957240862932" };
+ C.migrateBiliUploaders(previous);
+ assert.equal(previous.biliUploaders, C.DEFAULT_BILI_UPLOADERS);
+ previous.biliUploaders = "";
+ C.migrateBiliUploaders(previous);
+ assert.equal(previous.biliUploaders, "");
+});
+
 
 test('standard release embeds both maintained Windows scheduler scripts', () => {
  const source = fs.readFileSync('main.js', 'utf8');
@@ -49,6 +65,16 @@ test('standard release embeds both maintained Windows scheduler scripts', () => 
  assert.equal(Object.keys(sandbox.AniLink.prototype.bundledSchedulerScripts).length, 2);
 });
 
+test('sponsorship and feedback artwork is bundled from the repository assets', () => {
+ const source = fs.readFileSync('main.js', 'utf8');
+ const line = source.split('\n').find(line => line.startsWith('const communityImages = '));
+ const images = vm.runInNewContext(line + '\ncommunityImages');
+ for (const [key, file] of Object.entries({ sponsor: 'support.png', feedback: 'qq-group.jpg' })) {
+   const bundled = Buffer.from(images[key].split(',')[1], 'base64');
+   assert.deepEqual(bundled, fs.readFileSync('assets/community/' + file));
+ }
+});
+
 test('build output is identical with LF and CRLF source inputs', (t) => {
  const os = require('node:os');
  const path = require('node:path');
@@ -57,7 +83,7 @@ test('build output is identical with LF and CRLF source inputs', (t) => {
   assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep + 'anilink-repro-'));
   fs.rmSync(root, { recursive: true, force: true });
  });
- for (const name of ['src', 'scripts', 'assets/branding']) fs.cpSync(name, path.join(root, name), { recursive: true });
+ for (const name of ['src', 'scripts', 'assets']) fs.cpSync(name, path.join(root, name), { recursive: true });
  for (const name of ['build.js', 'core.js', 'package.json']) fs.copyFileSync(name, path.join(root, name));
  for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1']) {
   const file = path.join(root, name);

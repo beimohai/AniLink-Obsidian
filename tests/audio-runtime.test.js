@@ -27,6 +27,8 @@ test("audio checks, dependency installation and alignment use the available plat
     assert.equal((await p.calibrationDependencies()).numpy, true);
     await p.installCalibrationNumpy();
     assert.equal((await p.alignSourceAudio("source.mp4", "target.mp4")).offsetSeconds, 0);
+    await p.alignSourceAudio("verification.mp4", "target.mp4", { verifyEpisode: true });
+    assert.ok(calls.find((call) => call.args.includes("verification.mp4")).args.includes("--verify-episode"));
     assert.equal(calls.find((call) => call.args.includes("pip")).program, "python3");
     assert.equal(calls.find((call) => call.args.includes("source.mp4")).program, "python3");
   }

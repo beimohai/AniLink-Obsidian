@@ -8,6 +8,7 @@ class MobileAniLink extends AniLink {
     this.state = { ...C.defaults(), ...saved, settings: { ...C.defaults().settings, ...saved.settings } };
     const localSettings = this.app.loadLocalStorage("anilink-mobile-settings");
     if (localSettings && typeof localSettings === "object") Object.assign(this.state.settings, DeviceModel.localSettings(localSettings));
+    C.migrateBiliUploaders(this.state.settings);
     this.mobileLocalSettingsJSON = JSON.stringify(localSettings);
     this.mobileBaseline = DeviceModel.project(this.state);
     const deviceKey = "anilink-mobile-device";
@@ -273,28 +274,19 @@ class MobileAniLink extends AniLink {
   async scanRemoteVideos() {
     const settings = this.state.settings;
     if (!settings.remoteEnabled) return;
-    const found = new Set();
-    const normalize = (value) => String(value).normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
-    const names = this.state.shows.map((show) => ({ show, names: [show.title, show.name].filter(Boolean).map(normalize) }));
+    const store = C.remoteMediaStore(settings);
+    const files = new Map();
     const walk = async (directory, depth) => {
       for (const row of await this.mobileRemoteList(settings, directory)) {
         if (row.IsDir) { if (depth < 3) await walk(row.Path, depth + 1); continue; }
         if (!C.VIDEO.test(row.Name)) continue;
-        found.add("/" + row.Path);
-        const filename = normalize(row.Path);
-        const shows = names.filter((entry) => entry.names.some((name) => filename.includes(name))).map((entry) => entry.show);
-        if (shows.length !== 1) continue;
-        const episode = C.resolveEpisode(shows[0], row.Name);
-        if (!episode) continue;
-        const file = { name: row.Name, remotePath: "/" + row.Path, progress: 1, localExists: true, episodeId: episode.id };
-        episode.files ||= [];
-        const existing = episode.files.find((item) => item.remotePath === file.remotePath);
-        if (existing) Object.assign(existing, file); else episode.files.push(file);
+        const remotePath = C.remoteMediaPath(row.Path);
+        if (remotePath) files.set(remotePath, row.Name);
       }
     };
     await walk(settings.remoteDirectory || "/", 0);
-    for (const show of this.state.shows) for (const episode of show.episodes)
-      for (const file of episode.files || []) if (file.remotePath) file.localExists = found.has(file.remotePath);
+    this.remoteMedia = { store, files };
+    C.reconcileRemoteMedia(this.state.shows, store, files);
     await this.persist();
   }
   pickFile(show, episode, files) {
@@ -307,6 +299,7 @@ class MobileAniLink extends AniLink {
   async play(show, episode, file) {
     return this.run(async () => {
       const settings = this.state.settings;
+      if (file.remoteStore && file.remoteStore !== C.remoteMediaStore(settings)) throw Error("视频绑定在另一远程媒体库");
       const url = this.mobileRemoteUrl(settings, file.remotePath);
       new Panel(this, `${show.title} · 第${episode.sort}集`, (el) => {
         if (settings.remoteUser || settings.remotePassword)

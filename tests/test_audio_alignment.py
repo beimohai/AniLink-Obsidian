@@ -48,6 +48,23 @@ class OpeningAlignmentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'confidence'):
             alignment.align_spectral(rng.normal(size=60 * 2000), rng.normal(size=60 * 2000))
 
+    def test_same_episode_requires_matching_scenes_after_the_opening(self):
+        rate = 2000
+        rng = np.random.default_rng(305)
+        source = rng.normal(size=660 * rate)
+        def reader(signal):
+            return lambda start, duration: signal[int(start * rate):int((start + duration) * rate)]
+        delay = 11
+        shifted = np.concatenate([np.zeros(delay * rate), source])
+        verified = alignment.verify_episode(reader(source), reader(shifted), opening_offset=delay)
+        self.assertAlmostEqual(verified['offsetSeconds'], delay, places=2)
+        self.assertEqual(len(verified['anchors']), 3)
+        other = source.copy()
+        other[180 * rate:] = rng.normal(size=480 * rate)
+        self.assertEqual(alignment.align_spectral(source, other)['offsetSeconds'], 0)
+        with self.assertRaisesRegex(ValueError, 'Episode audio does not match'):
+            alignment.verify_episode(reader(source), reader(other))
+
 
 if __name__ == '__main__':
     unittest.main()
