@@ -1431,6 +1431,23 @@ class Dashboard extends ItemView {
     this.render();
   }
   render() {
+    const scroll = this.contentEl.querySelector(".al-cards")?.scrollTop || 0;
+    this.applyShelfDefaults();
+    this.renderWithScroll();
+    this.bindDashboardActions();
+    this.applyShelfControls();
+    this.renderQuarterControls();
+    this.tidyDashboard();
+    this.alignDashboard(scroll);
+    this.bindRefreshAction();
+    this.bindShelfDefaults();
+    this.fitInformation();
+    this.bindConnections();
+    this.orderToolbar();
+    this.adaptDashboard();
+    this.hideLegacySettings();
+  }
+  renderBase() {
     const p = this.p,
       root = this.contentEl;
     root.querySelector(":scope > .al-top")?.remove();
@@ -3249,7 +3266,13 @@ AniLink.prototype.webPanel = function (title, url) {
 AniLink.prototype.fankuModal = function (s) {
   return this.run(() => this.openFanku(s));
 };
-AniLink.prototype.readFeed = async function (url) {
+AniLink.prototype.readFeed = function (url) {
+  this.feedRequests ||= new Map();
+  if (!this.feedRequests.has(url))
+    this.feedRequests.set(url, this.fetchFeed(url).finally(() => this.feedRequests.delete(url)));
+  return this.feedRequests.get(url);
+};
+AniLink.prototype.fetchFeed = async function (url) {
   const r = await this.http.request(url);
   const doc = new DOMParser().parseFromString(r.text, "application/xml");
   if (doc.querySelector("parsererror")) throw Error("RSS 数据格式错误");
@@ -3871,13 +3894,12 @@ AniLink.prototype.backendModal = function () {
   }).open();
 };
 
-const priorRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
+Dashboard.prototype.renderWithScroll = function () {
   const shelf = this.contentEl.querySelector(".al-cards"),
     body = this.contentEl.querySelector(".al-tab-body");
   const left = shelf?.scrollTop || 0,
     right = body?.scrollTop || 0;
-  priorRender.call(this);
+  this.renderBase();
   const a = this.contentEl.querySelector(".al-cards"),
     b = this.contentEl.querySelector(".al-tab-body");
   if (a) a.scrollTop = left;
@@ -4185,9 +4207,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };
 // Use stable subject IDs, not titles, for card metadata (different seasons can share titles).
-const renderExperience = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  renderExperience.call(this);
+Dashboard.prototype.bindDashboardActions = function () {
   const refreshButton = [...this.contentEl.querySelectorAll("button")].find(
     (b) => b.textContent === "刷新",
   );
@@ -4513,9 +4533,7 @@ Dashboard.prototype.renderCards = function (cards) {
     if (badge) badge.textContent = `${readyEpisodes(s).length} 集待看`;
   }
 };
-const controlRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  controlRender.call(this);
+Dashboard.prototype.applyShelfControls = function () {
   const root = this.contentEl,
     s = this.p.state.settings;
   root.dataset.columns = s.shelfColumns || "auto";
@@ -5667,9 +5685,7 @@ Dashboard.prototype.renderCards = function (el) {
     this.p.state.shows = original;
   }
 };
-const quarterRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  quarterRender.call(this);
+Dashboard.prototype.renderQuarterControls = function () {
   const nav = this.contentEl.querySelector(".al-nav");
   if (!nav) return;
   const selectEl = nav.createEl("select", { attr: { "aria-label": "季度" } });
@@ -5987,9 +6003,7 @@ AniLink.prototype.armIdleShutdown = async function () {
   if (!this.downloaderStartedByAniLink || Number(this.state.settings.idleMinutes || 10) <= 0) return;
   await this.runScheduler(["-Once", "-ManageRunning"]);
 };
-const tidyRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  tidyRender.call(this);
+Dashboard.prototype.tidyDashboard = function () {
   const root = this.contentEl,
     tools = root.querySelector(".al-top>.al-actions"),
     footer = root.querySelector(".al-footer");
@@ -6068,10 +6082,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   this.alignWorkspace?.();
   this.fitInformation?.();
 };
-const alignedRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  const scroll = this.contentEl.querySelector(".al-cards")?.scrollTop || 0;
-  alignedRender.call(this);
+Dashboard.prototype.alignDashboard = function (scroll) {
   const root = this.contentEl;
   root.querySelector(".al-cards").scrollTop = scroll;
   this.alignWorkspace = () => {
@@ -6414,9 +6425,7 @@ Dashboard.prototype.renderCards = function (cards) {
     });
   }
 };
-const finalToolbar = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  finalToolbar.call(this);
+Dashboard.prototype.bindRefreshAction = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");
   const refresh = [...bar.children].find(
     (b) => b.textContent === "刷新整个插件",
@@ -6451,21 +6460,10 @@ Dashboard.prototype.renderDetail = function (el, show) {
     state.remove();
   }
 };
-const defaultsRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
+Dashboard.prototype.applyShelfDefaults = function () {
+};
+Dashboard.prototype.bindShelfDefaults = function () {
   const settings = this.p.state.settings;
-  if (!this.shelfDefaultsApplied) {
-    this.shelfDefaultsApplied = true;
-    const now = new Date();
-    this.seasonFilter =
-      settings.shelfQuarterDefault === "current"
-        ? `${now.getFullYear()}-${Math.ceil((now.getMonth() + 1) / 3)}`
-        : settings.shelfQuarterDefault === "last"
-          ? settings.lastShelfQuarter || ""
-          : "";
-    this.sortMode = settings.shelfSort || "ready";
-  }
-  defaultsRender.call(this);
   const root = this.contentEl;
   const season = root.querySelector('select[aria-label="季度"]');
   if (season)
@@ -6560,9 +6558,7 @@ AniLink.prototype.onload = async function () {
   };
 };
 
-const fittedInformationRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  fittedInformationRender.call(this);
+Dashboard.prototype.fitInformation = function () {
   const root = this.contentEl;
   this.fitInformation = () => {
     if (Platform.isMobile) return;
@@ -7095,9 +7091,7 @@ AniLink.prototype.settingsModal = function () {
     );
   }).open();
 };
-const connectionToolbarRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  connectionToolbarRender.call(this);
+Dashboard.prototype.bindConnections = function () {
   const toolbar = this.contentEl.querySelector(".al-top>.al-actions");
   if (!toolbar) return;
   const connection = [...toolbar.children].find(
@@ -7248,9 +7242,7 @@ AniLink.prototype.websiteLogin = function (service) {
   }, 2500);
   this.register(() => window.clearInterval(timer));
 };
-const orderedToolbar = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  orderedToolbar.call(this);
+Dashboard.prototype.orderToolbar = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");
   if (!bar) return;
   const order = this.p.state.settings.toolbarOrder || [
@@ -7434,9 +7426,7 @@ AniLink.prototype.ensureDownloader = async function ({ allowStart = true } = {})
 // Keep the dashboard's existing desktop layout, but expose a true master/detail
 // flow for phones.  The class is intentionally state-driven rather than based
 // on window width so rotating a device never loses the current selection.
-const responsiveDashboardRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  responsiveDashboardRender.call(this);
+Dashboard.prototype.adaptDashboard = function () {
   const root = this.contentEl;
   root.querySelectorAll(".al-mobile-back").forEach((back) => back.remove());
   const compact = Platform?.isMobile || root.clientWidth <= 620;
@@ -7886,9 +7876,7 @@ Connections.prototype.display = function () {
   el.insertBefore(authorLinks, footer);
 };
 
-const settingsOnlyDashboardRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  settingsOnlyDashboardRender.call(this);
+Dashboard.prototype.hideLegacySettings = function () {
   const toolbar = this.contentEl.querySelector(".al-top > .al-actions");
   for (const control of toolbar?.querySelectorAll("button") || [])
     if (control.textContent === "连接配置") control.remove();

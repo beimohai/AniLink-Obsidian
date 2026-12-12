@@ -1,10 +1,9 @@
-const priorRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
+Dashboard.prototype.renderWithScroll = function () {
   const shelf = this.contentEl.querySelector(".al-cards"),
     body = this.contentEl.querySelector(".al-tab-body");
   const left = shelf?.scrollTop || 0,
     right = body?.scrollTop || 0;
-  priorRender.call(this);
+  this.renderBase();
   const a = this.contentEl.querySelector(".al-cards"),
     b = this.contentEl.querySelector(".al-tab-body");
   if (a) a.scrollTop = left;

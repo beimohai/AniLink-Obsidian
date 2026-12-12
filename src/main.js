@@ -156,6 +156,23 @@ class Dashboard extends ItemView {
     this.render();
   }
   render() {
+    const scroll = this.contentEl.querySelector(".al-cards")?.scrollTop || 0;
+    this.applyShelfDefaults();
+    this.renderWithScroll();
+    this.bindDashboardActions();
+    this.applyShelfControls();
+    this.renderQuarterControls();
+    this.tidyDashboard();
+    this.alignDashboard(scroll);
+    this.bindRefreshAction();
+    this.bindShelfDefaults();
+    this.fitInformation();
+    this.bindConnections();
+    this.orderToolbar();
+    this.adaptDashboard();
+    this.hideLegacySettings();
+  }
+  renderBase() {
     const p = this.p,
       root = this.contentEl;
     root.querySelector(":scope > .al-top")?.remove();

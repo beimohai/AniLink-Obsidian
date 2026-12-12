@@ -306,9 +306,7 @@ Dashboard.prototype.renderCards = function (cards) {
     if (badge) badge.textContent = `${readyEpisodes(s).length} 集待看`;
   }
 };
-const controlRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  controlRender.call(this);
+Dashboard.prototype.applyShelfControls = function () {
   const root = this.contentEl,
     s = this.p.state.settings;
   root.dataset.columns = s.shelfColumns || "auto";

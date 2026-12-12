@@ -1499,7 +1499,7 @@ test("recent updates sort resource waits and upcoming episodes in ascending date
   const source = fs.readFileSync("src/control.js", "utf8");
   const helpers = source.slice(0, source.indexOf("const fieldsOf"));
   const start = source.indexOf("const cardControl =");
-  const end = source.indexOf("const controlRender =", start);
+  const end = source.indexOf("Dashboard.prototype.applyShelfControls =", start);
   class Dashboard {
     renderCards() { this.rendered = this.p.state.shows.map((show) => show.id); }
   }

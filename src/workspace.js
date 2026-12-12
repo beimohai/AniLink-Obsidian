@@ -145,7 +145,13 @@ AniLink.prototype.webPanel = function (title, url) {
 AniLink.prototype.fankuModal = function (s) {
   return this.run(() => this.openFanku(s));
 };
-AniLink.prototype.readFeed = async function (url) {
+AniLink.prototype.readFeed = function (url) {
+  this.feedRequests ||= new Map();
+  if (!this.feedRequests.has(url))
+    this.feedRequests.set(url, this.fetchFeed(url).finally(() => this.feedRequests.delete(url)));
+  return this.feedRequests.get(url);
+};
+AniLink.prototype.fetchFeed = async function (url) {
   const r = await this.http.request(url);
   const doc = new DOMParser().parseFromString(r.text, "application/xml");
   if (doc.querySelector("parsererror")) throw Error("RSS 数据格式错误");

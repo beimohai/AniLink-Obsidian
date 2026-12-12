@@ -412,9 +412,7 @@ Connections.prototype.display = function () {
   el.insertBefore(authorLinks, footer);
 };
 
-const settingsOnlyDashboardRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  settingsOnlyDashboardRender.call(this);
+Dashboard.prototype.hideLegacySettings = function () {
   const toolbar = this.contentEl.querySelector(".al-top > .al-actions");
   for (const control of toolbar?.querySelectorAll("button") || [])
     if (control.textContent === "连接配置") control.remove();

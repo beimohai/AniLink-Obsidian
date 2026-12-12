@@ -146,9 +146,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };
 // Use stable subject IDs, not titles, for card metadata (different seasons can share titles).
-const renderExperience = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  renderExperience.call(this);
+Dashboard.prototype.bindDashboardActions = function () {
   const refreshButton = [...this.contentEl.querySelectorAll("button")].find(
     (b) => b.textContent === "刷新",
   );

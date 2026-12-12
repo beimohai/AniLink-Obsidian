@@ -156,9 +156,7 @@ Dashboard.prototype.renderCards = function (el) {
     this.p.state.shows = original;
   }
 };
-const quarterRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  quarterRender.call(this);
+Dashboard.prototype.renderQuarterControls = function () {
   const nav = this.contentEl.querySelector(".al-nav");
   if (!nav) return;
   const selectEl = nav.createEl("select", { attr: { "aria-label": "季度" } });
@@ -476,9 +474,7 @@ AniLink.prototype.armIdleShutdown = async function () {
   if (!this.downloaderStartedByAniLink || Number(this.state.settings.idleMinutes || 10) <= 0) return;
   await this.runScheduler(["-Once", "-ManageRunning"]);
 };
-const tidyRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  tidyRender.call(this);
+Dashboard.prototype.tidyDashboard = function () {
   const root = this.contentEl,
     tools = root.querySelector(".al-top>.al-actions"),
     footer = root.querySelector(".al-footer");
@@ -557,10 +553,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   this.alignWorkspace?.();
   this.fitInformation?.();
 };
-const alignedRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  const scroll = this.contentEl.querySelector(".al-cards")?.scrollTop || 0;
-  alignedRender.call(this);
+Dashboard.prototype.alignDashboard = function (scroll) {
   const root = this.contentEl;
   root.querySelector(".al-cards").scrollTop = scroll;
   this.alignWorkspace = () => {
@@ -903,9 +896,7 @@ Dashboard.prototype.renderCards = function (cards) {
     });
   }
 };
-const finalToolbar = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  finalToolbar.call(this);
+Dashboard.prototype.bindRefreshAction = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");
   const refresh = [...bar.children].find(
     (b) => b.textContent === "刷新整个插件",
@@ -940,21 +931,10 @@ Dashboard.prototype.renderDetail = function (el, show) {
     state.remove();
   }
 };
-const defaultsRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
+Dashboard.prototype.applyShelfDefaults = function () {
+};
+Dashboard.prototype.bindShelfDefaults = function () {
   const settings = this.p.state.settings;
-  if (!this.shelfDefaultsApplied) {
-    this.shelfDefaultsApplied = true;
-    const now = new Date();
-    this.seasonFilter =
-      settings.shelfQuarterDefault === "current"
-        ? `${now.getFullYear()}-${Math.ceil((now.getMonth() + 1) / 3)}`
-        : settings.shelfQuarterDefault === "last"
-          ? settings.lastShelfQuarter || ""
-          : "";
-    this.sortMode = settings.shelfSort || "ready";
-  }
-  defaultsRender.call(this);
   const root = this.contentEl;
   const season = root.querySelector('select[aria-label="季度"]');
   if (season)
@@ -1049,9 +1029,7 @@ AniLink.prototype.onload = async function () {
   };
 };
 
-const fittedInformationRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  fittedInformationRender.call(this);
+Dashboard.prototype.fitInformation = function () {
   const root = this.contentEl;
   this.fitInformation = () => {
     if (Platform.isMobile) return;
@@ -1584,9 +1562,7 @@ AniLink.prototype.settingsModal = function () {
     );
   }).open();
 };
-const connectionToolbarRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  connectionToolbarRender.call(this);
+Dashboard.prototype.bindConnections = function () {
   const toolbar = this.contentEl.querySelector(".al-top>.al-actions");
   if (!toolbar) return;
   const connection = [...toolbar.children].find(
@@ -1737,9 +1713,7 @@ AniLink.prototype.websiteLogin = function (service) {
   }, 2500);
   this.register(() => window.clearInterval(timer));
 };
-const orderedToolbar = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  orderedToolbar.call(this);
+Dashboard.prototype.orderToolbar = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");
   if (!bar) return;
   const order = this.p.state.settings.toolbarOrder || [
@@ -1923,9 +1897,7 @@ AniLink.prototype.ensureDownloader = async function ({ allowStart = true } = {})
 // Keep the dashboard's existing desktop layout, but expose a true master/detail
 // flow for phones.  The class is intentionally state-driven rather than based
 // on window width so rotating a device never loses the current selection.
-const responsiveDashboardRender = Dashboard.prototype.render;
-Dashboard.prototype.render = function () {
-  responsiveDashboardRender.call(this);
+Dashboard.prototype.adaptDashboard = function () {
   const root = this.contentEl;
   root.querySelectorAll(".al-mobile-back").forEach((back) => back.remove());
   const compact = Platform?.isMobile || root.clientWidth <= 620;
