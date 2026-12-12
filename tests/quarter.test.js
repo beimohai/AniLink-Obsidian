@@ -1629,10 +1629,63 @@ test("real queue path reads the feed once, refreshes rules and queues only unwat
   s.subscription = { feed:"https://example.test/rss", enabled:true, singleTitles:titles.slice(0,1), verifiedSubject:s.id };
   p.state.shows = [s];
   let reads = 0;
-  p.readFeed = async () => { reads++; return titles.map(title => ({ title, url:"https://example.test/item" })); };
+  p.readFeed = async () => { reads++; return titles.map((title,i) => ({ title, url:"https://example.test/item/"+i })); };
   p.downloadRelease = async (_,row,allowStart,id) => { sent.push([id,allowStart]); };
   p.qb = () => ({ setRule: async () => sent.push("rule"), call: async name => sent.push(name) });
   assert.equal(await p.refreshRssSubscriptions(),0);
   assert.equal(reads,1);
   assert.deepEqual(sent,[[101,false],[102,false],"rule","rss/refreshItem"]);
+});
+
+test("persistent file indexes restore distinct pack episodes after task and feed removal", () => {
+  const s = fixture(), hash = "a".repeat(40);
+  C.rememberMedia(s,{hash,index:1,size:20},101,true);
+  C.rememberMedia(s,{hash,index:0,size:10},100,true);
+  const restored = JSON.parse(JSON.stringify(s));
+  const files = C.mergeFiles(restored,[{hash,save_path:"C:/video"}],[[{index:1,name:"a.mp4",size:20},{index:0,name:"z.mp4",size:10}]],{});
+  assert.deepEqual(files.map(f => [f.index,f.episodeId]),[[0,100],[1,101]]);
+  assert.equal(restored.unmatched.length,0);
+});
+test("gap checks skip watched, offline, skipped, future, filtered and conflicting episodes", () => {
+  const s=fixture();
+  s.subscription={enabled:true,feed:"https://example.test/rss",quality:"1080p",start:1,end:12};
+  s.episodes[0].watched=true;
+  s.episodes[1].skipBackfill=true;
+  s.episodes[2].files=[{localExists:false,unavailable:true}];
+  s.episodes[3].airdate="2099-01-01";
+  const rows=s.episodes.slice(0,8).map((e,i)=>({title:"Show - 0"+(i+1)+" ["+(i===4?"720p":"1080p")+"]",url:"https://example.test/"+(i===6?5:i)}));
+  assert.deepEqual(C.missingReleases(s,rows).map(x=>x.ep.id),[107]);
+  assert.ok(C.subscriptionHealth(s,rows,false).messages.includes("下载器未连接"));
+  assert.ok(C.subscriptionHealth(s,rows,true).messages.includes("待补 8"));
+});
+test("an expired RSS feed can recover a recorded release without guessing video names",()=>{
+  const s=fixture(),hash="c".repeat(40);
+  C.rememberRelease(s,[hash],101,false);
+  const files=C.mergeFiles(s,[{hash,save_path:"C:/video"}],[[{index:0,name:"random.mkv"}]],{});
+  assert.equal(files[0].episodeId,101);
+});
+
+test("verified OVA and movie parts map to the exact episode and skip packs",()=>{
+  const s=fixture();
+  s.subscription.verifiedSubject=s.id;
+  assert.equal(C.resolveEpisode(s,"Series OVA 02").id,101);
+  assert.equal(C.resolveEpisode(s,"Series Movie 03").id,102);
+  assert.equal(C.resolveEpisode(s,"Series OVA 01-04"),null);
+  assert.equal(C.resolveEpisode(s,"Series Movie 02 PV"),null);
+});
+test("deep local scan restores a lost binding by unique recorded file identity", async t=>{
+  const path=require("node:path");
+  const root=fs.mkdtempSync(path.join(require("node:os").tmpdir(),"anilink-repair-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const dir=path.join(root,"a","b","c","d");
+  fs.mkdirSync(dir,{recursive:true});
+  const file=path.join(dir,"no-number.mkv");
+  fs.writeFileSync(file,"video");
+  const s=fixture(),p=plugin(harness().http);
+  p.state.shows=[s];p.libraryDirectories=async()=>[root];
+  C.rememberMedia(s,{hash:"f".repeat(40),index:7,localIdentity:C.localMediaIdentity(fs.statSync(file))},103,true);
+  await Object.getPrototypeOf(p).scanLocalVideos.call(p);
+  assert.equal(s.episodes[3].files[0].path,file);
+  assert.equal(s.episodes[3].files[0].index,7);
+  assert.equal(s.unmatched.length,0);
 });

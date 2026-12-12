@@ -85,6 +85,9 @@ AniLink.prototype.subscriptionsManager = function () {
     m.modalEl.addClass("al-source-modal");
     const list = el.createDiv("al-results");
     const shows = this.state.shows.filter((s) => s.subscription?.feed);
+    const connected = this.qb().call("app/version").then(() => true, () => false);
+    m.modalEl.addClass("al-health-modal");
+    const snapshot = connected.then(ok => ok ? this.qb().call("rss/items?withData=true").catch(() => null) : null);
     if (!shows.length) list.createEl("p", { text: "暂无订阅" });
     for (const s of shows) {
       const row = list.createDiv("al-group-row"),
@@ -97,11 +100,36 @@ AniLink.prototype.subscriptionsManager = function () {
       const status = info.createEl("p", { cls: "al-muted" });
       const showUpdate = () => status.setText((s.subscription.enabled ? "自动下载" : "已暂停") + " · 最近更新 " + (s.subscription.rssUpdatedAt ? C.formatDate(s.subscription.rssUpdatedAt, this.state.settings.dateFormat) : "暂无记录"));
       showUpdate();
-      this.readFeed(s.subscription.feed).then((rows) => {
+      const summary = info.createDiv("al-health-summary");
+      summary.setText("正在检查…");
+      let live = false;
+      const display = (rows, online, cached) => {
+        if (!summary.isConnected) return;
+        const health = C.subscriptionHealth(s,rows,online);
+        if (cached && live) return;
+        if (!cached) live = true;
+        if (cached) health.messages.unshift("qB 缓存 · 正在核对在线来源");
+        summary.empty();
+        summary.createDiv({ text: health.stats });
+        summary.createDiv({ cls: health.messages.length ? "al-health-warning" : "al-health-ok", text: health.messages.join(" · ") || "订阅正常" });
         s.subscription.rssUpdatedAt = Math.max(0, ...rows.map((item) => Date.parse(item.date)).filter(Number.isFinite));
         if (status.isConnected) showUpdate();
-      }).catch((error) => C.record(this.state, `${s.title} · RSS 更新日期读取失败：${error.message}`));
+      };
+      const fallback = snapshot.then(feeds => this.cachedArticles(s,feeds)).catch(() => []);
+      Promise.all([fallback,connected]).then(([rows,online]) => {
+        if (rows.length) display(rows,online,true);
+      }).catch(() => {});
+      Promise.all([this.readFeed(s.subscription.feed),connected]).then(([rows,online]) => display(rows,online,false))
+        .catch(async error => {
+          const cached = await fallback;
+          if (!summary.isConnected) return;
+          if (cached.length && summary.lastElementChild)
+            summary.lastElementChild.setText(summary.lastElementChild.textContent.replace("正在核对在线来源","在线读取失败"));
+          else summary.setText("RSS 检查失败 · " + error.message);
+          summary.addClass("al-health-warning");
+        });
       const actions = row.createDiv("al-actions");
+      if (s.unmatched?.length) button(actions, "绑定视频", () => { m.close(); this.mappingModal(s); });
       button(actions, "更换", () => {
         m.close();
         this.subscriptionModal(s);
@@ -305,6 +333,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   const byIdentity = new Map();
   for (const show of this.state.shows) {
     for (const episode of show.episodes) for (const file of episode.files || []) {
+      C.rememberMedia(show, file, episode.id);
       if (!file.path || file.remotePath) continue;
       const key = C.mediaPathKey(file.path);
       if (byPath.has(key)) byPath.get(key).push(file);
@@ -328,8 +357,17 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   for (const s of shows) {
     if (s.status === 0) continue;
     const pending = new Map();
+    const history = new Map();
+    for (const [coordinate, record] of Object.entries(s.torrentBindings || {})) {
+      if (!record.identity) continue;
+      history.set(record.identity, history.has(record.identity) ? null : { coordinate, record });
+    }
     const directories = await this.libraryDirectories(s);
+    const visited = new Set();
     const walk = async (dir, depth) => {
+      const folder = C.mediaPathKey(dir);
+      if (visited.has(folder)) return;
+      visited.add(folder);
       let entries;
       try {
         entries = await fs.readdir(dir, { withFileTypes: true });
@@ -338,7 +376,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
       }
       for (const item of entries) {
         const full = path.join(dir, item.name);
-        if (item.isDirectory() && depth < 2) {
+        if (item.isDirectory() && depth < 12) {
           await walk(full, depth + 1);
           continue;
         }
@@ -364,6 +402,19 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
           byPath.set(key, [...existing, file]);
           continue;
         }
+        const prior = identity && history.get(identity);
+        if (prior && !original && !existing.length) {
+          const [hash, index] = prior.coordinate.split(":");
+          const episode = s.episodes.find(ep => ep.id === prior.record.id);
+          if (episode && !allFiles(s).some(f => f.hash === hash && f.index === Number(index))) {
+            const restored = { hash, index: Number(index), name: item.name, path: full, size: st.size,
+              progress: 1, localExists: true, localOnly: true, localIdentity: identity, episodeId: episode.id };
+            episode.files.push(restored);
+            byPath.set(key,[restored]);
+            byIdentity.set(identity,[restored]);
+            continue;
+          }
+        }
         pending.set(key, {
           name: item.name,
           path: full,
@@ -382,6 +433,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     for (const episode of s.episodes) for (const file of episode.files || []) {
       if (file.remotePath || !file.path || !file.localOnly || file.progress !== 1) continue;
       const stat = await inspect(file.path);
+      file.unavailable = !stat && !(await inspect(path.dirname(file.path)))?.isDirectory();
       file.localExists = !!stat?.isFile() && (!file.localIdentity || file.localIdentity === C.localMediaIdentity(stat));
       if (file.localExists) file.localIdentity ||= C.localMediaIdentity(stat);
     }
@@ -806,6 +858,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
           if (file.taskTitle && !show.blockedTitles.includes(file.taskTitle))
             show.blockedTitles.push(file.taskTitle);
         }
+        if (files.length) episode.skipBackfill = true;
         episode.files = (episode.files || []).filter((f) => !files.includes(f));
         await this.removeEmptyDownloadFolders(show, files);
         delete episode.danmaku;

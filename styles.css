@@ -3348,3 +3348,48 @@ body.is-mobile .mod-settings .al-plugin-settings.al-settings-v2 .al-sync-interva
     align-self: center;
   }
 }
+
+/* Shared desktop and mobile surfaces */
+.al-root .al-card, .al-root .al-episode-tile, .al-source-modal .al-group-row,
+.al-version-modal .al-version-card, .al-mapping-group {
+  border-radius: var(--radius-m);
+  transition: border-color .12s, background-color .12s;
+}
+.al-root .al-card.al-selected, .al-root .al-episode-tile.is-current {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+.al-root .al-episode-tile.is-ready:not(.is-current) {
+  background: color-mix(in srgb, var(--color-green) 10%, var(--background-primary));
+  border-color: color-mix(in srgb, var(--color-green) 40%, transparent);
+}
+.al-root .al-episode-tile.is-missing span, .al-health-warning { color: var(--text-warning); }
+.al-health-ok { color: var(--color-green); }
+.al-root .al-actions button, .al-source-modal button, .al-version-modal button { border-radius: var(--radius-s); }
+.al-root .al-actions button:focus-visible, .al-root .al-card:focus-visible, .al-root .al-episode-tile:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
+}
+.al-root .al-specials summary { padding-block: 6px; color: var(--text-muted); cursor: pointer; }
+.al-root .al-episode-summary, .al-health-summary, .al-group-date, .al-group-episode { font-variant-numeric: tabular-nums; }
+.modal.al-health-modal, .modal.al-mapping-modal { width: min(760px, 94vw); }
+.al-health-modal .al-results, .al-mapping-modal .modal-content { container-type: inline-size; }
+.al-health-modal .al-results .al-rss-manager-row {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 16px;
+  align-items: center; padding: 14px; border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary); margin-bottom: 10px;
+}
+.al-health-modal .al-rss-manager-row strong, .al-mapping-group label { white-space: normal; overflow-wrap: anywhere; }
+.al-health-modal .al-rss-manager-row p { margin: 4px 0; font-size: var(--font-ui-small); }
+.al-health-summary { font-size: var(--font-ui-small); line-height: 1.65; margin-top: 8px; }
+.al-health-modal .al-rss-manager-row > .al-actions > button:nth-child(n) { grid-area: auto; margin: 0; }
+.al-mapping-group { border: 1px solid var(--background-modifier-border); padding: 14px; margin-bottom: 12px; }
+.al-mapping-group .al-field { display: grid; grid-template-columns: minmax(0,1fr) 42%; gap: 12px; align-items: center; margin-block: 10px; }
+.al-mapping-group select { width: 100%; min-width: 0; }
+@container (max-width: 490px) {
+  .al-health-modal .al-results .al-rss-manager-row, .al-mapping-group .al-field { grid-template-columns: minmax(0,1fr); gap: 6px; }
+  .al-health-modal .al-rss-manager-row > .al-actions { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .al-root .al-card, .al-root .al-episode-tile { transition: none; }
+}

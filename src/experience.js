@@ -61,6 +61,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
       },
       "al-episode-tile" +
         (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") +
+        (!downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
         (downloaded && !e.watched ? " is-ready" : "") +
         (e.watched ? " is-watched" : "") +
         (e.id === selected?.id ? " is-current" : ""),
@@ -76,7 +77,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
           ? "待看"
           : e.files?.length
             ? e.files.every((f) => f.localExists === false)
-              ? "文件缺失"
+              ? e.files.some(f => f.unavailable) ? "目录离线" : "文件缺失"
               : e.files.every((f) => f.downloadState === "stalledDL")
                 ? "下载停滞"
                 : "下载中"
@@ -110,6 +111,14 @@ Dashboard.prototype.renderDetail = function (el, s) {
     ),
     airState = C.episodeAirState(e.airdate, today),
       future = airState === "future";
+  if (!Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
+    button(actions, "重新检查文件", () => p.run(async () => {
+      await p.scanLocalVideos([s]);
+      await p.persist();
+      p.redraw();
+      new Notice(e.files.some(f => f.localExists && f.progress === 1) ? "已恢复绑定" : "未找到相同文件，请检查目录或手动绑定");
+    }));
+  }
   if (files.length)
     button(actions, "播放", () => p.pickFile(s, e, files), "mod-cta");
   else if (!future)
@@ -141,7 +150,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     );
     button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
   }
-  if (!e.watched && !e.files?.length && airState === "past" &&
+  if (!e.watched && !e.files?.some(f => f.localExists !== false) && airState !== "future" &&
       (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length)))
     button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };

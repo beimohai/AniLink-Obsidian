@@ -717,6 +717,7 @@ class AniLink extends Plugin {
       const read = () => ({
         customized: true,
         profile: sub.profile,
+        specialTitles: feed.value.trim() === sub.feed ? sub.specialTitles : undefined,
         verifiedSubject: feed.value.trim() === sub.feed ? sub.verifiedSubject : undefined,
         singleTargets: feed.value.trim() === sub.feed ? sub.singleTargets : undefined,
         singleTitles: feed.value.trim() === sub.feed ? sub.singleTitles : undefined,
@@ -848,11 +849,34 @@ class AniLink extends Plugin {
           ]),
         ),
       };
-      const rows = (s.unmatched || []).map((file) => ({
-        key: mediaFileKey(file),
-        identity: file.localIdentity,
-        input: select(el, file.remotePath || file.path || file.name, "", choices),
-      }));
+      m.modalEl.addClass("al-mapping-modal");
+      const groups = new Map();
+      for (const file of s.unmatched || []) {
+        const key = file.hash || "";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(file);
+      }
+      const rows = [];
+      for (const [hash, files] of groups) {
+        const box = el.createDiv("al-mapping-group");
+        box.createEl("strong", { text: hash ? "任务 " + hash.slice(0,10) + " · " + files.length + " 个视频" : "本地视频" });
+        const entries = files.sort((a,b) => a.index - b.index).map(file => ({
+          key: mediaFileKey(file), identity: file.localIdentity,
+          input: select(box, hash ? "#" + file.index + " · " + file.name : file.remotePath || file.path || file.name, "", choices),
+        }));
+        rows.push(...entries);
+        if (hash && entries.length > 1) {
+          button(box, "从首行起按文件索引连排", () => {
+            const start = s.episodes.find(e => e.id === Number(entries[0].input.value));
+            if (!start) return new Notice("请先选择第一行对应的分集");
+            const seq = s.episodes.filter(e => e.type === start.type && e.sort >= start.sort).sort((a,b) => a.sort - b.sort);
+            if (seq.length < entries.length || entries.some((_,i) => seq[i].sort !== start.sort + i))
+              return new Notice("连续分集不足，请逐项选择");
+            entries.forEach((entry,i) => { entry.input.value = String(seq[i].id); });
+          });
+          box.createEl("p", { cls: "al-muted", text: "连排只预填选择。请核对顺序、特典及不同版本后再保存。" });
+        }
+      }
       let remote, remoteEpisode;
       const catalog = settings.remoteEnabled && this.remoteMedia;
       if (catalog) {
@@ -933,6 +957,8 @@ class AniLink extends Plugin {
               const identity = checked.get(file)?.actual;
               if (identity) file.localIdentity = identity;
               file.episodeId = episode.id;
+              C.rememberMedia(s, file, episode.id, true);
+              delete episode.skipBackfill;
               episode.files.push(file);
             }
             await this.persist();

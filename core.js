@@ -271,10 +271,15 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
   ];
   // A verified one-shot feed may also contain bonus clips with identical tags.
   const single = sub.singleTitles;
+  const extras = !single && sub.specialTitles?.length ? sub.specialTitles : [];
+  if (show.episodes) for (const title of extras) {
+    const ep = singleTarget(show,{ title });
+    if (!ep || ep.watched || ep.skipBackfill) excludes.push("^" + esc(title) + "$");
+  }
   if (single?.length && show.episodes) {
     for (const title of single) {
       const target = singleBinding(show, sub, title);
-      if (!target || target.watched || start > 1) excludes.push(`^${esc(title)}$`);
+      if (!target || target.watched || target.skipBackfill || start > 1) excludes.push(`^${esc(title)}$`);
     }
   }
   const profile = sub.profile;
@@ -306,7 +311,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
         !show.episodes?.some(
           (e) =>
             e.type === 0 &&
-            e.watched &&
+            (e.watched || e.skipBackfill) &&
             (sub.numbering === "local" ? e.ep || e.sort : e.sort) === n,
         ),
     )
@@ -324,7 +329,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
         return `(?=.*${pattern})`;
       }).join("") +
       (legacyTitles.length ? `(?:${required.map((w) => `(?=.*${w})`).join("")}|(?=^(?:${legacyTitles.map(esc).join("|")})$))` : required.map((w) => `(?=.*${w})`).join("")) +
-      (single?.length ? `(?=^(?:${single.map(esc).join("|")})$)` : requireEpisode ? `(?=.*${episode})` : "") + ".*",
+      (single?.length ? `(?=^(?:${single.map(esc).join("|")})$)` : requireEpisode ? (extras.length ? `(?:(?=.*${episode})|(?=^(?:${extras.map(esc).join("|")})$))` : `(?=.*${episode})`) : "") + ".*",
     mustNotContain: excludes.join("|"),
     episodeFilter: "",
     smartFilter: false,
@@ -342,7 +347,7 @@ function previewMatch(title, sub, requireEpisode = true) {
   return (
     new RegExp(rule.mustContain, "i").test(title) &&
     !new RegExp(rule.mustNotContain, "i").test(title) &&
-    (!requireEpisode || (sub.singleTitles?.length ? Number(sub.start || 1) === 1 : (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999))))
+    (!requireEpisode || sub.specialTitles?.includes(title) || (sub.singleTitles?.length ? Number(sub.start || 1) === 1 : (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999))))
   );
 }
 /** @param {string} file @param {AniLinkData.Settings} settings */
@@ -842,7 +847,8 @@ class QBittorrent {
 /** @param {AniLinkData.Show} show */
 function singleMain(show) {
   const eps = show.episodes?.filter(e => e.type === 0);
-  return show.total === 1 && eps?.length === 1 ? eps[0] : null;
+  const standalone = /[剧劇][场場]版|映画|\b(?:movie|ova|oad)\b/i.test(show.title || "");
+  return (show.total === 1 || (!show.total && standalone)) && eps?.length === 1 ? eps[0] : null;
 }
 // Only call during subject-verified source selection. Never infer from local files.
 /** @param {AniLinkData.Show} show @param {AniLinkData.Article} article */
@@ -864,7 +870,7 @@ function singleTarget(show, article) {
   const main = singleMain(show);
   const explicit = rssEpisodeId(show, article);
   const specials = show.episodes.filter(e => e.type === 1);
-  if (explicit !== undefined) return [main, ...specials].find(e => e?.id === explicit) || null;
+  if (explicit !== undefined) return show.episodes.find(e => (e.type === 0 || e.type === 1) && e.id === explicit) || null;
   const clean = value => String(value || "").normalize("NFKC").toLowerCase().replace(/[\s「」【】\[\]·!！]/g, "");
   const text = clean(article.title);
   const matches = specials.filter(e => clean(e.title).length >= 3 && text.includes(clean(e.title)));
@@ -884,14 +890,19 @@ function singleBinding(show, sub, title) {
 }
 /** @param {AniLinkData.Show} show @param {string} title @param {string | null} [numbering] */
 function resolveEpisode(show, title, numbering = show.subscription?.numbering) {
-  if (show.id && show.subscription?.verifiedSubject === show.id && !show.subscription.singleTitles?.length) {
+  if (show.id && (show.subscription?.verifiedSubject === show.id || /^https:\/\/mikanani\.me\/RSS\/Bangumi\?/i.test(show.subscription?.feed || "")) && !show.subscription.singleTitles?.length) {
     const special = singleTarget(show, { title });
     if (special?.type === 1) return special;
     if (/\bSP[ ._-]*\d+/i.test(title)) return null;
   }
   if (show.subscription?.singleTitles?.length)
     return show.subscription.singleTitles.includes(title) ? singleBinding(show, show.subscription, title) : null;
-  const number = parseEpisode(title);
+  let number = parseEpisode(title);
+  if (number === null && show.id && show.subscription?.verifiedSubject === show.id) {
+    const part = String(title).match(/\b(?:OVA|OAD|MOVIE|FILM|PART)[ ._-]*0*(\d{1,2})\b|第\s*(\d{1,2})\s*(?:章|部|幕)/i);
+    if (part && !episodeRange.test(title) && !/合集|全集|预告|預告|特典|\b(?:batch|PV|trailer)\b/i.test(title))
+      number = Number(part[1] || part[2]);
+  }
   if (number === null) return null;
   const eps = show.episodes
     .filter((e) => e.type === 0)
@@ -1131,7 +1142,13 @@ function mergeFiles(show, torrents, fileLists, settings) {
     for (const f of videos) {
       const bound = old.get(task.hash.toLowerCase() + ":" + f.index);
       const previous = bound?.file;
-      const ep = episodes.get(bound?.episodeId) || importedEpisode;
+      const key = task.hash.toLowerCase();
+      const record = show.torrentBindings?.[key + ":" + f.index];
+      const release = show.releaseBindings?.[key];
+      const known = record && (!record.size || !f.size || record.size === f.size) && episodes.get(record.id);
+      const recovered = !tags.length && !task.rssEpisodeId && (videos.length === 1 || release?.single) && episodes.get(release?.id);
+      const ep = episodes.get(bound?.episodeId) || (record?.manual && known) ||
+        (known && importedEpisode && known !== importedEpisode ? null : importedEpisode || known || recovered);
       result.push({
         ...previous,
         hash: task.hash,
@@ -1206,7 +1223,92 @@ function formatDate(value, format = "yyyy/mm/dd") {
   return Object.hasOwn(formats, format) ? formats[format] : formats["yyyy/mm/dd"];
 }
 
+// Persist stable torrent coordinates independently of the active media list.
+function rememberMedia(show, file, id, manual = false) {
+  if (!id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(file.hash || "") ||
+      !Number.isInteger(file.index) || file.index < 0) return;
+  const history = show.torrentBindings ||= {};
+  const key = file.hash.toLowerCase() + ":" + file.index;
+  if (history[key]?.manual && !manual) {
+    if (history[key].id === id && file.localIdentity) history[key].identity = file.localIdentity;
+    return;
+  }
+  history[key] = { id, size: file.size || 0, manual, identity: file.localIdentity || history[key]?.identity };
+}
+function rememberRelease(show, hashes, id, single) {
+  for (const hash of hashes) {
+    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash)) continue;
+    const key = hash.toLowerCase();
+    const history = show.releaseBindings ||= {};
+    const old = history[key];
+    history[key] = old && old.id !== id ? { id: null } : { id, single };
+  }
+}
+function releaseEpisode(show, row) {
+  const explicit = rssEpisodeId(show, row);
+  if (explicit !== undefined) return explicit;
+  return resolveEpisode(show, row.title)?.id;
+}
+function missingReleases(show, rows) {
+  const sub = show.subscription;
+  const candidates = new Map(), rejected = new Set();
+  const today = japanBroadcastDate();
+  const episodes = new Map(show.episodes.map(e => [e.id,e]));
+  const seen = new Map();
+  for (const article of rows) {
+    const id = releaseEpisode(show, article);
+    const ep = episodes.get(id);
+    if (!ep || ep.watched || ep.type > 1 || episodeAirState(ep.airdate,today) === "future") continue;
+    if (ep.type === 1 && !sub.singleTitles?.length && !/^https:\/\/mikanani\.me\/RSS\/Bangumi\?/i.test(sub.feed) && sub.verifiedSubject !== show.id && rssEpisodeId(show,article) !== id) continue;
+    const n = sub.singleTitles?.length ? 1 : sub.numbering === "absolute" ? ep.sort : ep.ep || ep.sort;
+    if (ep.type === 0 && (n < Number(sub.start || 1) || n > Number(sub.end || 999))) continue;
+    const key = rssTorrentHash(article.url) || article.url;
+    if (key && seen.has(key) && seen.get(key) !== id) rejected.add(key);
+    if (key) seen.set(key,id);
+    if (show.releaseBindings?.[key] && show.releaseBindings[key].id !== id) continue;
+    if (!key || show.blockedTitles?.includes(article.title) || ep.skipBackfill ||
+        ep.files?.some(f => f.localExists !== false || f.remotePath || f.unavailable || f.progress < 1) ||
+        show.unmatched?.some(f => f.hash && f.hash.toLowerCase() === key) ||
+        !previewMatch(article.title,sub,false)) continue;
+    const prev = candidates.get(id);
+    if (!prev || module.exports.revisionNumber(article.title) > module.exports.revisionNumber(prev.article.title))
+      candidates.set(id,{ep,article,key});
+  }
+  return [...candidates.values()].filter(item => !rejected.has(item.key));
+}
+function subscriptionHealth(show, rows, connected) {
+  const messages = [];
+  const episodes = show.episodes.filter(e => !e.watched);
+  const files = episodes.flatMap(e => e.files || []);
+  const normal = show.episodes.filter(e => e.type === 0);
+  const latest = list => Math.max(0,...list.map(e => Number(e.ep || e.sort) || 0)) || "—";
+  const published = new Set(rows.map(row => releaseEpisode(show,row)).filter(Boolean));
+  const gaps = missingReleases(show,rows);
+  const ready = ep => ep.files?.some(f => f.localExists !== false && f.progress === 1);
+  const today = japanBroadcastDate();
+  const aired = normal.filter(e => episodeAirState(e.airdate,today) === "past");
+  if (!show.subscription.enabled) messages.push("已暂停");
+  else if (!connected) messages.push("下载器未连接");
+  if (show.ruleError || show.rssError) messages.push("订阅规则异常");
+  if (!rows.length) messages.push("RSS 暂无资源");
+  else if (!published.size) messages.push("无法确认分集");
+  if (show.unmatched?.length) messages.push(show.unmatched.length + " 个视频待绑定");
+  if (files.some(f => f.downloadState === "stalledDL" && f.progress < 1)) messages.push("下载停滞");
+  if (files.some(f => f.localExists === false)) messages.push("文件缺失或目录不可访问");
+  if (gaps.length) messages.push("待补 " + gaps.map(({ep}) => ep.type ? "SP " + ep.sort : ep.ep || ep.sort).join("、"));
+  const waiting = aired.filter(e => !e.watched && !e.files?.length && !e.skipBackfill && !published.has(e.id));
+  if (waiting.length) messages.push(waiting.length + " 集未见发布");
+  const filtered = episodes.filter(e => published.has(e.id) && !e.files?.length && !e.skipBackfill && !gaps.some(g => g.ep === e));
+  if (filtered.length) messages.push(filtered.length + " 集不符合条件或映射冲突");
+  const main = singleMain(show);
+  const stats = main ? "正片 " + (ready(main) ? "已下载" : main.watched ? "已看" : "未下载") +
+    " · SP 已发布 " + show.episodes.filter(e => e.type === 1 && published.has(e.id)).length :
+    "已播至 " + latest(aired) + " · RSS 至 " + latest(normal.filter(e => published.has(e.id))) +
+    " · 本地至 " + latest(normal.filter(ready));
+  return { stats, messages };
+}
 module.exports = {
+  subscriptionHealth, rememberMedia, rememberRelease, releaseEpisode, missingReleases,
   DEFAULT_BILI_UPLOADERS,
   biliUploaderIds,
   migrateBiliUploaders,

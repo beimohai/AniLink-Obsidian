@@ -314,10 +314,15 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
   ];
   // A verified one-shot feed may also contain bonus clips with identical tags.
   const single = sub.singleTitles;
+  const extras = !single && sub.specialTitles?.length ? sub.specialTitles : [];
+  if (show.episodes) for (const title of extras) {
+    const ep = singleTarget(show,{ title });
+    if (!ep || ep.watched || ep.skipBackfill) excludes.push("^" + esc(title) + "$");
+  }
   if (single?.length && show.episodes) {
     for (const title of single) {
       const target = singleBinding(show, sub, title);
-      if (!target || target.watched || start > 1) excludes.push(`^${esc(title)}$`);
+      if (!target || target.watched || target.skipBackfill || start > 1) excludes.push(`^${esc(title)}$`);
     }
   }
   const profile = sub.profile;
@@ -349,7 +354,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
         !show.episodes?.some(
           (e) =>
             e.type === 0 &&
-            e.watched &&
+            (e.watched || e.skipBackfill) &&
             (sub.numbering === "local" ? e.ep || e.sort : e.sort) === n,
         ),
     )
@@ -367,7 +372,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
         return `(?=.*${pattern})`;
       }).join("") +
       (legacyTitles.length ? `(?:${required.map((w) => `(?=.*${w})`).join("")}|(?=^(?:${legacyTitles.map(esc).join("|")})$))` : required.map((w) => `(?=.*${w})`).join("")) +
-      (single?.length ? `(?=^(?:${single.map(esc).join("|")})$)` : requireEpisode ? `(?=.*${episode})` : "") + ".*",
+      (single?.length ? `(?=^(?:${single.map(esc).join("|")})$)` : requireEpisode ? (extras.length ? `(?:(?=.*${episode})|(?=^(?:${extras.map(esc).join("|")})$))` : `(?=.*${episode})`) : "") + ".*",
     mustNotContain: excludes.join("|"),
     episodeFilter: "",
     smartFilter: false,
@@ -385,7 +390,7 @@ function previewMatch(title, sub, requireEpisode = true) {
   return (
     new RegExp(rule.mustContain, "i").test(title) &&
     !new RegExp(rule.mustNotContain, "i").test(title) &&
-    (!requireEpisode || (sub.singleTitles?.length ? Number(sub.start || 1) === 1 : (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999))))
+    (!requireEpisode || sub.specialTitles?.includes(title) || (sub.singleTitles?.length ? Number(sub.start || 1) === 1 : (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999))))
   );
 }
 /** @param {string} file @param {AniLinkData.Settings} settings */
@@ -885,7 +890,8 @@ class QBittorrent {
 /** @param {AniLinkData.Show} show */
 function singleMain(show) {
   const eps = show.episodes?.filter(e => e.type === 0);
-  return show.total === 1 && eps?.length === 1 ? eps[0] : null;
+  const standalone = /[剧劇][场場]版|映画|\b(?:movie|ova|oad)\b/i.test(show.title || "");
+  return (show.total === 1 || (!show.total && standalone)) && eps?.length === 1 ? eps[0] : null;
 }
 // Only call during subject-verified source selection. Never infer from local files.
 /** @param {AniLinkData.Show} show @param {AniLinkData.Article} article */
@@ -907,7 +913,7 @@ function singleTarget(show, article) {
   const main = singleMain(show);
   const explicit = rssEpisodeId(show, article);
   const specials = show.episodes.filter(e => e.type === 1);
-  if (explicit !== undefined) return [main, ...specials].find(e => e?.id === explicit) || null;
+  if (explicit !== undefined) return show.episodes.find(e => (e.type === 0 || e.type === 1) && e.id === explicit) || null;
   const clean = value => String(value || "").normalize("NFKC").toLowerCase().replace(/[\s「」【】\[\]·!！]/g, "");
   const text = clean(article.title);
   const matches = specials.filter(e => clean(e.title).length >= 3 && text.includes(clean(e.title)));
@@ -927,14 +933,19 @@ function singleBinding(show, sub, title) {
 }
 /** @param {AniLinkData.Show} show @param {string} title @param {string | null} [numbering] */
 function resolveEpisode(show, title, numbering = show.subscription?.numbering) {
-  if (show.id && show.subscription?.verifiedSubject === show.id && !show.subscription.singleTitles?.length) {
+  if (show.id && (show.subscription?.verifiedSubject === show.id || /^https:\/\/mikanani\.me\/RSS\/Bangumi\?/i.test(show.subscription?.feed || "")) && !show.subscription.singleTitles?.length) {
     const special = singleTarget(show, { title });
     if (special?.type === 1) return special;
     if (/\bSP[ ._-]*\d+/i.test(title)) return null;
   }
   if (show.subscription?.singleTitles?.length)
     return show.subscription.singleTitles.includes(title) ? singleBinding(show, show.subscription, title) : null;
-  const number = parseEpisode(title);
+  let number = parseEpisode(title);
+  if (number === null && show.id && show.subscription?.verifiedSubject === show.id) {
+    const part = String(title).match(/\b(?:OVA|OAD|MOVIE|FILM|PART)[ ._-]*0*(\d{1,2})\b|第\s*(\d{1,2})\s*(?:章|部|幕)/i);
+    if (part && !episodeRange.test(title) && !/合集|全集|预告|預告|特典|\b(?:batch|PV|trailer)\b/i.test(title))
+      number = Number(part[1] || part[2]);
+  }
   if (number === null) return null;
   const eps = show.episodes
     .filter((e) => e.type === 0)
@@ -1174,7 +1185,13 @@ function mergeFiles(show, torrents, fileLists, settings) {
     for (const f of videos) {
       const bound = old.get(task.hash.toLowerCase() + ":" + f.index);
       const previous = bound?.file;
-      const ep = episodes.get(bound?.episodeId) || importedEpisode;
+      const key = task.hash.toLowerCase();
+      const record = show.torrentBindings?.[key + ":" + f.index];
+      const release = show.releaseBindings?.[key];
+      const known = record && (!record.size || !f.size || record.size === f.size) && episodes.get(record.id);
+      const recovered = !tags.length && !task.rssEpisodeId && (videos.length === 1 || release?.single) && episodes.get(release?.id);
+      const ep = episodes.get(bound?.episodeId) || (record?.manual && known) ||
+        (known && importedEpisode && known !== importedEpisode ? null : importedEpisode || known || recovered);
       result.push({
         ...previous,
         hash: task.hash,
@@ -1249,7 +1266,92 @@ function formatDate(value, format = "yyyy/mm/dd") {
   return Object.hasOwn(formats, format) ? formats[format] : formats["yyyy/mm/dd"];
 }
 
+// Persist stable torrent coordinates independently of the active media list.
+function rememberMedia(show, file, id, manual = false) {
+  if (!id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(file.hash || "") ||
+      !Number.isInteger(file.index) || file.index < 0) return;
+  const history = show.torrentBindings ||= {};
+  const key = file.hash.toLowerCase() + ":" + file.index;
+  if (history[key]?.manual && !manual) {
+    if (history[key].id === id && file.localIdentity) history[key].identity = file.localIdentity;
+    return;
+  }
+  history[key] = { id, size: file.size || 0, manual, identity: file.localIdentity || history[key]?.identity };
+}
+function rememberRelease(show, hashes, id, single) {
+  for (const hash of hashes) {
+    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash)) continue;
+    const key = hash.toLowerCase();
+    const history = show.releaseBindings ||= {};
+    const old = history[key];
+    history[key] = old && old.id !== id ? { id: null } : { id, single };
+  }
+}
+function releaseEpisode(show, row) {
+  const explicit = rssEpisodeId(show, row);
+  if (explicit !== undefined) return explicit;
+  return resolveEpisode(show, row.title)?.id;
+}
+function missingReleases(show, rows) {
+  const sub = show.subscription;
+  const candidates = new Map(), rejected = new Set();
+  const today = japanBroadcastDate();
+  const episodes = new Map(show.episodes.map(e => [e.id,e]));
+  const seen = new Map();
+  for (const article of rows) {
+    const id = releaseEpisode(show, article);
+    const ep = episodes.get(id);
+    if (!ep || ep.watched || ep.type > 1 || episodeAirState(ep.airdate,today) === "future") continue;
+    if (ep.type === 1 && !sub.singleTitles?.length && !/^https:\/\/mikanani\.me\/RSS\/Bangumi\?/i.test(sub.feed) && sub.verifiedSubject !== show.id && rssEpisodeId(show,article) !== id) continue;
+    const n = sub.singleTitles?.length ? 1 : sub.numbering === "absolute" ? ep.sort : ep.ep || ep.sort;
+    if (ep.type === 0 && (n < Number(sub.start || 1) || n > Number(sub.end || 999))) continue;
+    const key = rssTorrentHash(article.url) || article.url;
+    if (key && seen.has(key) && seen.get(key) !== id) rejected.add(key);
+    if (key) seen.set(key,id);
+    if (show.releaseBindings?.[key] && show.releaseBindings[key].id !== id) continue;
+    if (!key || show.blockedTitles?.includes(article.title) || ep.skipBackfill ||
+        ep.files?.some(f => f.localExists !== false || f.remotePath || f.unavailable || f.progress < 1) ||
+        show.unmatched?.some(f => f.hash && f.hash.toLowerCase() === key) ||
+        !previewMatch(article.title,sub,false)) continue;
+    const prev = candidates.get(id);
+    if (!prev || module.exports.revisionNumber(article.title) > module.exports.revisionNumber(prev.article.title))
+      candidates.set(id,{ep,article,key});
+  }
+  return [...candidates.values()].filter(item => !rejected.has(item.key));
+}
+function subscriptionHealth(show, rows, connected) {
+  const messages = [];
+  const episodes = show.episodes.filter(e => !e.watched);
+  const files = episodes.flatMap(e => e.files || []);
+  const normal = show.episodes.filter(e => e.type === 0);
+  const latest = list => Math.max(0,...list.map(e => Number(e.ep || e.sort) || 0)) || "—";
+  const published = new Set(rows.map(row => releaseEpisode(show,row)).filter(Boolean));
+  const gaps = missingReleases(show,rows);
+  const ready = ep => ep.files?.some(f => f.localExists !== false && f.progress === 1);
+  const today = japanBroadcastDate();
+  const aired = normal.filter(e => episodeAirState(e.airdate,today) === "past");
+  if (!show.subscription.enabled) messages.push("已暂停");
+  else if (!connected) messages.push("下载器未连接");
+  if (show.ruleError || show.rssError) messages.push("订阅规则异常");
+  if (!rows.length) messages.push("RSS 暂无资源");
+  else if (!published.size) messages.push("无法确认分集");
+  if (show.unmatched?.length) messages.push(show.unmatched.length + " 个视频待绑定");
+  if (files.some(f => f.downloadState === "stalledDL" && f.progress < 1)) messages.push("下载停滞");
+  if (files.some(f => f.localExists === false)) messages.push("文件缺失或目录不可访问");
+  if (gaps.length) messages.push("待补 " + gaps.map(({ep}) => ep.type ? "SP " + ep.sort : ep.ep || ep.sort).join("、"));
+  const waiting = aired.filter(e => !e.watched && !e.files?.length && !e.skipBackfill && !published.has(e.id));
+  if (waiting.length) messages.push(waiting.length + " 集未见发布");
+  const filtered = episodes.filter(e => published.has(e.id) && !e.files?.length && !e.skipBackfill && !gaps.some(g => g.ep === e));
+  if (filtered.length) messages.push(filtered.length + " 集不符合条件或映射冲突");
+  const main = singleMain(show);
+  const stats = main ? "正片 " + (ready(main) ? "已下载" : main.watched ? "已看" : "未下载") +
+    " · SP 已发布 " + show.episodes.filter(e => e.type === 1 && published.has(e.id)).length :
+    "已播至 " + latest(aired) + " · RSS 至 " + latest(normal.filter(e => published.has(e.id))) +
+    " · 本地至 " + latest(normal.filter(ready));
+  return { stats, messages };
+}
 module.exports = {
+  subscriptionHealth, rememberMedia, rememberRelease, releaseEpisode, missingReleases,
   DEFAULT_BILI_UPLOADERS,
   biliUploaderIds,
   migrateBiliUploaders,
@@ -1992,6 +2094,7 @@ class AniLink extends Plugin {
       const read = () => ({
         customized: true,
         profile: sub.profile,
+        specialTitles: feed.value.trim() === sub.feed ? sub.specialTitles : undefined,
         verifiedSubject: feed.value.trim() === sub.feed ? sub.verifiedSubject : undefined,
         singleTargets: feed.value.trim() === sub.feed ? sub.singleTargets : undefined,
         singleTitles: feed.value.trim() === sub.feed ? sub.singleTitles : undefined,
@@ -2123,11 +2226,34 @@ class AniLink extends Plugin {
           ]),
         ),
       };
-      const rows = (s.unmatched || []).map((file) => ({
-        key: mediaFileKey(file),
-        identity: file.localIdentity,
-        input: select(el, file.remotePath || file.path || file.name, "", choices),
-      }));
+      m.modalEl.addClass("al-mapping-modal");
+      const groups = new Map();
+      for (const file of s.unmatched || []) {
+        const key = file.hash || "";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(file);
+      }
+      const rows = [];
+      for (const [hash, files] of groups) {
+        const box = el.createDiv("al-mapping-group");
+        box.createEl("strong", { text: hash ? "任务 " + hash.slice(0,10) + " · " + files.length + " 个视频" : "本地视频" });
+        const entries = files.sort((a,b) => a.index - b.index).map(file => ({
+          key: mediaFileKey(file), identity: file.localIdentity,
+          input: select(box, hash ? "#" + file.index + " · " + file.name : file.remotePath || file.path || file.name, "", choices),
+        }));
+        rows.push(...entries);
+        if (hash && entries.length > 1) {
+          button(box, "从首行起按文件索引连排", () => {
+            const start = s.episodes.find(e => e.id === Number(entries[0].input.value));
+            if (!start) return new Notice("请先选择第一行对应的分集");
+            const seq = s.episodes.filter(e => e.type === start.type && e.sort >= start.sort).sort((a,b) => a.sort - b.sort);
+            if (seq.length < entries.length || entries.some((_,i) => seq[i].sort !== start.sort + i))
+              return new Notice("连续分集不足，请逐项选择");
+            entries.forEach((entry,i) => { entry.input.value = String(seq[i].id); });
+          });
+          box.createEl("p", { cls: "al-muted", text: "连排只预填选择。请核对顺序、特典及不同版本后再保存。" });
+        }
+      }
       let remote, remoteEpisode;
       const catalog = settings.remoteEnabled && this.remoteMedia;
       if (catalog) {
@@ -2208,6 +2334,8 @@ class AniLink extends Plugin {
               const identity = checked.get(file)?.actual;
               if (identity) file.localIdentity = identity;
               file.episodeId = episode.id;
+              C.rememberMedia(s, file, episode.id, true);
+              delete episode.skipBackfill;
               episode.files.push(file);
             }
             await this.persist();
@@ -2753,6 +2881,7 @@ AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
     Object.assign(show.subscription, { enabled: false, feed: "", group: "" });
     delete show.subscription.sourceGroup;
     delete show.subscription.profile;
+    delete show.subscription.specialTitles;
     delete show.subscription.singleTitles;
     delete show.subscription.singleTargets;
     delete show.subscription.verifiedSubject;
@@ -2859,10 +2988,12 @@ AniLink.prototype.subscriptionModal = function (s) {
                       text: single ? "该字幕组暂无可对应的正片或 SP。" : "该字幕组暂无资源，稍后重试。",
                     });
                   for (const profile of profiles) {
-                    const targets = single ? profile.rows.map(row => {
-                      const ep = C.singleTarget(s, row);
-                      return { title: row.title, id: ep.id, label: ep.type === 0 ? "正片" : "SP " + ep.sort };
-                    }) : [];
+                    const targets = profile.rows.flatMap(row => {
+                      const ep = C.singleTarget(s, row) || (C.parseEpisode(row.title) === null &&
+                        C.resolveEpisode({ ...s, subscription: { verifiedSubject: s.id } },row.title));
+                      return ep ? [{ title: row.title, id: ep.id, label: ep.type === 0 ? (single ? "正片" : "正片 " + ep.sort) : "SP " + ep.sort }] : [];
+                    });
+                    const specialOnly = !single && targets.length === profile.rows.length;
                     const box = versions.createDiv("al-version-card");
                     const info = box.createDiv("al-version-info");
                     const latest = profile.rows
@@ -2892,12 +3023,12 @@ AniLink.prototype.subscriptionModal = function (s) {
                       ),
                     ].sort((a, b) => a - b);
                     info.createEl("p", {
-                      text: single ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
+                      text: single || specialOnly ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
                         ? `${C.episodeRanges(episodes)}集 · RSS 共 ${profile.rows.length} 个资源 · Bangumi 共 ${s.total || "待确认"} 集`
                         : `RSS 共 ${profile.rows.length} 个资源 · 已识别 0 集 · Bangumi 共 ${s.total || "待确认"} 集`,
                       cls: "al-muted",
                     });
-                    if (single) for (const row of targets) info.createEl("p", { text: row.label + " · " + row.title, cls: "al-muted" });
+                    for (const row of targets) info.createEl("p", { text: row.label + " · " + row.title, cls: "al-muted" });
                     button(
                       box,
                       "订阅",
@@ -2926,7 +3057,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                             /S\d+E\d+/i.test(a.title),
                           );
                           if (
-                            !single && (!sample.length ||
+                            !single && !specialOnly && (!sample.length ||
                             (absolute &&
                               local &&
                               eps[0].sort !== 1 &&
@@ -2937,13 +3068,14 @@ AniLink.prototype.subscriptionModal = function (s) {
                               "资源编号存在歧义，自动下载未启用。需要来源提供明确季数或连续编号。",
                             );
                           const numbering =
-                            single || typed || !absolute ? "local" : "absolute";
+                            single || specialOnly || typed || !absolute ? "local" : "absolute";
                           const sub = {
                             ...s.subscription,
                             feed: group.feed,
                             verifiedSubject: s.id,
-                            singleTargets: single ? targets.map(({ title, id }) => ({ title, id })) : undefined,
-                            singleTitles: single ? profile.rows.map(row => row.title) : undefined,
+                            specialTitles: single ? undefined : targets.filter(t => t.label.startsWith("SP ")).map(t => t.title),
+                            singleTargets: single || specialOnly ? targets.map(({ title, id }) => ({ title, id })) : undefined,
+                            singleTitles: single || specialOnly ? profile.rows.map(row => row.title) : undefined,
                             keyword: "",
                             group: "",
                             quality:
@@ -2972,7 +3104,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                             profile: profile.tags,
                             sourceGroup: group.name,
                           };
-                          if (!single && !sub.quality && !sub.language)
+                          if (!single && !specialOnly && !sub.quality && !sub.language)
                             throw Error(
                               "此版本缺少可用于筛选的画质或语言，请使用高级 RSS 配置",
                             );
@@ -3266,6 +3398,22 @@ AniLink.prototype.webPanel = function (title, url) {
 AniLink.prototype.fankuModal = function (s) {
   return this.run(() => this.openFanku(s));
 };
+AniLink.prototype.cachedArticles = async function (show, feeds) {
+  const name = C.feedPath(show), url = show.subscription.feed;
+  const live = feeds?.[name];
+  if (live?.url === url && live.articles?.length)
+    return live.articles.map(row => ({ ...row, url: row.torrentURL || row.url }));
+  const { qbExe, qbProfile, qbUrl } = this.state.settings;
+  if (!qbExe || !["localhost","127.0.0.1","[::1]"].includes(new URL(qbUrl).hostname)) return [];
+  const root = path.join(qbProfile || path.join(path.dirname(qbExe),"profile"),"qBittorrent");
+  const config = JSON.parse(await fs.readFile(path.join(root,"config","rss","feeds.json"),"utf8"));
+  const feed = config[name];
+  if (!feed || feed.url !== url) return [];
+  const uid = String(feed.uid).replace(/[{}-]/g,"");
+  if (!/^[a-f0-9]{32}$/i.test(uid)) return [];
+  const data = JSON.parse(await fs.readFile(path.join(root,"data","rss","articles",uid+".json"),"utf8"));
+  return Object.values(data).filter(row => row.title).map(row => ({title:row.title,date:row.date,id:row.id,link:row.link,url:row.torrentURL}));
+};
 AniLink.prototype.readFeed = function (url) {
   this.feedRequests ||= new Map();
   if (!this.feedRequests.has(url))
@@ -3352,10 +3500,7 @@ AniLink.prototype.rssReleaseHashes = async function (article) {
   return pending;
 };
 function subscriptionEpisodeId(show, article) {
-  const explicit = C.rssEpisodeId(show, article);
-  if (explicit !== undefined) return explicit;
-  // Resolve release metadata only. The task must still match its torrent hash.
-  return C.resolveEpisode(show, article.title)?.id;
+  return C.releaseEpisode(show, article);
 }
 AniLink.prototype.rssFileBindings = async function (show, cached) {
   const feedUrl = show.subscription.feed;
@@ -3435,7 +3580,8 @@ AniLink.prototype.readDownloadFiles = async function () {
       const boundIndexes = new Set(allFiles(show)
         .filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index));
       const identified = { ...task };
-      if (show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
+      const mapped = videos.every(file => show.torrentBindings?.[task.hash.toLowerCase() + ":" + file.index]?.id);
+      if (!mapped && show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
           (!hasEpisodeTag || (videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG)))) {
         feeds ||= qb.call("rss/items?withData=true").catch(() => null);
         if (!rssBindings.has(task.category)) {
@@ -3454,6 +3600,7 @@ AniLink.prototype.readDownloadFiles = async function () {
           identified.rssSingleEpisode = singleEpisode;
         }
       }
+      if (identified.rssEpisodeId) C.rememberRelease(show, torrentTaskHashes(task), identified.rssEpisodeId, !!identified.rssSingleEpisode);
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
       for (const file of files) {
         if (file.progress !== 1) { file.localExists = undefined; continue; }
@@ -3481,6 +3628,7 @@ AniLink.prototype.readDownloadFiles = async function () {
           if (!show.unmatched.includes(file)) show.unmatched.push(file);
         }
       }
+      for (const file of files) C.rememberMedia(show, file, file.episodeId);
       if (canClear && files.length && files.every((file) => file.episodeId && file.localExists)) {
         completed.push(task.hash);
         imported.push(...files);
@@ -3531,6 +3679,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
     if (tags.some((value) => value !== tag)) throw Error("此资源已绑定到其他分集");
     if (tags.includes(tag)) throw Error("此资源已在下载队列");
     await qb.call("torrents/addTags", { hashes: existing.hash, tags: taskTags });
+    C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
     await this.syncDownloadFiles();
     await this.persist();
     new Notice("此资源已在下载队列，已记录本集绑定");
@@ -3593,6 +3742,8 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
       result.failure_count === 0;
   } catch  { /* Best-effort optional operation; retain the existing state on failure. */ }
   if (!accepted) throw Error("下载器拒绝种子：" + response.text.slice(0, 100));
+  C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
+  if (allowStart) delete ep.skipBackfill;
   C.record(this.state, `${s.title}：已开始下载本季第 ${ep.ep || ep.sort} 集`);
   await this.persist();
   if (allowStart) await this.refresh(false);
@@ -4122,6 +4273,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
       },
       "al-episode-tile" +
         (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") +
+        (!downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
         (downloaded && !e.watched ? " is-ready" : "") +
         (e.watched ? " is-watched" : "") +
         (e.id === selected?.id ? " is-current" : ""),
@@ -4137,7 +4289,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
           ? "待看"
           : e.files?.length
             ? e.files.every((f) => f.localExists === false)
-              ? "文件缺失"
+              ? e.files.some(f => f.unavailable) ? "目录离线" : "文件缺失"
               : e.files.every((f) => f.downloadState === "stalledDL")
                 ? "下载停滞"
                 : "下载中"
@@ -4171,6 +4323,14 @@ Dashboard.prototype.renderDetail = function (el, s) {
     ),
     airState = C.episodeAirState(e.airdate, today),
       future = airState === "future";
+  if (!Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
+    button(actions, "重新检查文件", () => p.run(async () => {
+      await p.scanLocalVideos([s]);
+      await p.persist();
+      p.redraw();
+      new Notice(e.files.some(f => f.localExists && f.progress === 1) ? "已恢复绑定" : "未找到相同文件，请检查目录或手动绑定");
+    }));
+  }
   if (files.length)
     button(actions, "播放", () => p.pickFile(s, e, files), "mod-cta");
   else if (!future)
@@ -4202,7 +4362,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     );
     button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
   }
-  if (!e.watched && !e.files?.length && airState === "past" &&
+  if (!e.watched && !e.files?.some(f => f.localExists !== false) && airState !== "future" &&
       (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length)))
     button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };
@@ -5614,6 +5774,9 @@ AniLink.prototype.subscriptionsManager = function () {
     m.modalEl.addClass("al-source-modal");
     const list = el.createDiv("al-results");
     const shows = this.state.shows.filter((s) => s.subscription?.feed);
+    const connected = this.qb().call("app/version").then(() => true, () => false);
+    m.modalEl.addClass("al-health-modal");
+    const snapshot = connected.then(ok => ok ? this.qb().call("rss/items?withData=true").catch(() => null) : null);
     if (!shows.length) list.createEl("p", { text: "暂无订阅" });
     for (const s of shows) {
       const row = list.createDiv("al-group-row"),
@@ -5626,11 +5789,36 @@ AniLink.prototype.subscriptionsManager = function () {
       const status = info.createEl("p", { cls: "al-muted" });
       const showUpdate = () => status.setText((s.subscription.enabled ? "自动下载" : "已暂停") + " · 最近更新 " + (s.subscription.rssUpdatedAt ? C.formatDate(s.subscription.rssUpdatedAt, this.state.settings.dateFormat) : "暂无记录"));
       showUpdate();
-      this.readFeed(s.subscription.feed).then((rows) => {
+      const summary = info.createDiv("al-health-summary");
+      summary.setText("正在检查…");
+      let live = false;
+      const display = (rows, online, cached) => {
+        if (!summary.isConnected) return;
+        const health = C.subscriptionHealth(s,rows,online);
+        if (cached && live) return;
+        if (!cached) live = true;
+        if (cached) health.messages.unshift("qB 缓存 · 正在核对在线来源");
+        summary.empty();
+        summary.createDiv({ text: health.stats });
+        summary.createDiv({ cls: health.messages.length ? "al-health-warning" : "al-health-ok", text: health.messages.join(" · ") || "订阅正常" });
         s.subscription.rssUpdatedAt = Math.max(0, ...rows.map((item) => Date.parse(item.date)).filter(Number.isFinite));
         if (status.isConnected) showUpdate();
-      }).catch((error) => C.record(this.state, `${s.title} · RSS 更新日期读取失败：${error.message}`));
+      };
+      const fallback = snapshot.then(feeds => this.cachedArticles(s,feeds)).catch(() => []);
+      Promise.all([fallback,connected]).then(([rows,online]) => {
+        if (rows.length) display(rows,online,true);
+      }).catch(() => {});
+      Promise.all([this.readFeed(s.subscription.feed),connected]).then(([rows,online]) => display(rows,online,false))
+        .catch(async error => {
+          const cached = await fallback;
+          if (!summary.isConnected) return;
+          if (cached.length && summary.lastElementChild)
+            summary.lastElementChild.setText(summary.lastElementChild.textContent.replace("正在核对在线来源","在线读取失败"));
+          else summary.setText("RSS 检查失败 · " + error.message);
+          summary.addClass("al-health-warning");
+        });
       const actions = row.createDiv("al-actions");
+      if (s.unmatched?.length) button(actions, "绑定视频", () => { m.close(); this.mappingModal(s); });
       button(actions, "更换", () => {
         m.close();
         this.subscriptionModal(s);
@@ -5834,6 +6022,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   const byIdentity = new Map();
   for (const show of this.state.shows) {
     for (const episode of show.episodes) for (const file of episode.files || []) {
+      C.rememberMedia(show, file, episode.id);
       if (!file.path || file.remotePath) continue;
       const key = C.mediaPathKey(file.path);
       if (byPath.has(key)) byPath.get(key).push(file);
@@ -5857,8 +6046,17 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   for (const s of shows) {
     if (s.status === 0) continue;
     const pending = new Map();
+    const history = new Map();
+    for (const [coordinate, record] of Object.entries(s.torrentBindings || {})) {
+      if (!record.identity) continue;
+      history.set(record.identity, history.has(record.identity) ? null : { coordinate, record });
+    }
     const directories = await this.libraryDirectories(s);
+    const visited = new Set();
     const walk = async (dir, depth) => {
+      const folder = C.mediaPathKey(dir);
+      if (visited.has(folder)) return;
+      visited.add(folder);
       let entries;
       try {
         entries = await fs.readdir(dir, { withFileTypes: true });
@@ -5867,7 +6065,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
       }
       for (const item of entries) {
         const full = path.join(dir, item.name);
-        if (item.isDirectory() && depth < 2) {
+        if (item.isDirectory() && depth < 12) {
           await walk(full, depth + 1);
           continue;
         }
@@ -5893,6 +6091,19 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
           byPath.set(key, [...existing, file]);
           continue;
         }
+        const prior = identity && history.get(identity);
+        if (prior && !original && !existing.length) {
+          const [hash, index] = prior.coordinate.split(":");
+          const episode = s.episodes.find(ep => ep.id === prior.record.id);
+          if (episode && !allFiles(s).some(f => f.hash === hash && f.index === Number(index))) {
+            const restored = { hash, index: Number(index), name: item.name, path: full, size: st.size,
+              progress: 1, localExists: true, localOnly: true, localIdentity: identity, episodeId: episode.id };
+            episode.files.push(restored);
+            byPath.set(key,[restored]);
+            byIdentity.set(identity,[restored]);
+            continue;
+          }
+        }
         pending.set(key, {
           name: item.name,
           path: full,
@@ -5911,6 +6122,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     for (const episode of s.episodes) for (const file of episode.files || []) {
       if (file.remotePath || !file.path || !file.localOnly || file.progress !== 1) continue;
       const stat = await inspect(file.path);
+      file.unavailable = !stat && !(await inspect(path.dirname(file.path)))?.isDirectory();
       file.localExists = !!stat?.isFile() && (!file.localIdentity || file.localIdentity === C.localMediaIdentity(stat));
       if (file.localExists) file.localIdentity ||= C.localMediaIdentity(stat);
     }
@@ -6335,6 +6547,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
           if (file.taskTitle && !show.blockedTitles.includes(file.taskTitle))
             show.blockedTitles.push(file.taskTitle);
         }
+        if (files.length) episode.skipBackfill = true;
         episode.files = (episode.files || []).filter((f) => !files.includes(f));
         await this.removeEmptyDownloadFolders(show, files);
         delete episode.danmaku;
@@ -8227,7 +8440,7 @@ AniLink.prototype.refreshActiveFeeds = async function () {
         try { await this.queueTaggedRssEpisodes(show); }
         catch (error) {
           errors++;
-          C.record(this.state, show.title + " · RSS 读取失败：" + error.message);
+          C.record(this.state, show.title + " · RSS 检查失败：" + error.message);
         }
         if (!show.subscription.enabled || this.disposed) continue;
         await this.qb().setRule(show);
@@ -8244,14 +8457,28 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
   this.taggedRssQueue.add(show.id);
   try {
     const sub = show.subscription;
-    const rows = await this.readFeed(sub.feed);
+    const rows = await this.readFeed(sub.feed).catch(async error => {
+      const feeds = await this.qb().call("rss/items?withData=true").catch(() => null);
+      const live = feeds?.[C.feedPath(show)];
+      if (live?.url !== sub.feed || !live.articles?.length) throw error;
+      C.record(this.state, show.title + " · 在线读取失败，使用下载器中的订阅记录");
+      return live.articles.map(row => ({...row,url:row.torrentURL || row.url}));
+    });
     if (sub !== show.subscription || !sub.enabled || this.disposed) return;
-    if (sub.singleTitles?.length && C.singleMain(show)) {
+    if (sub.verifiedSubject === show.id && !sub.singleTitles?.length) {
+      const titles = new Set(sub.specialTitles || []);
+      for (const row of rows) if (C.singleTarget(show,row)?.type === 1 && C.previewMatch(row.title,sub,false)) titles.add(row.title);
+      sub.specialTitles = [...titles];
+    }
+    if (sub.singleTitles?.length) {
       // Keep earlier releases for hash recovery when they age out of the feed.
       const titles = new Set(sub.singleTitles);
       for (const row of rows) {
-        const target = C.singleTarget(show, row);
-        if (!titles.has(row.title) && target &&
+        const target = C.singleTarget(show, row) || (!C.singleMain(show) && C.parseEpisode(row.title) === null &&
+          C.resolveEpisode({ ...show, subscription: { verifiedSubject: show.id } }, row.title));
+        const sameKind = C.singleMain(show) || sub.singleTargets?.some(t =>
+          show.episodes.some(e => e.id === t.id && e.type === target?.type));
+        if (!titles.has(row.title) && target && sameKind &&
             C.previewMatch(row.title, { ...sub, singleTitles: [row.title] })) {
           titles.add(row.title);
           (sub.singleTargets ||= []).push({ title: row.title, id: target.id });
@@ -8260,23 +8487,18 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
-    const queued = new Set();
-    for (const article of [...rows].sort((a,b) => C.revisionNumber(b.title) - C.revisionNumber(a.title))) {
+    const gaps = C.missingReleases(show, rows);
+    let failed = 0;
+    for (const { ep, article } of gaps) {
       if (!sub.enabled || sub !== show.subscription || this.disposed) break;
-      if (show.blockedTitles?.includes(article.title)) continue;
-      const id = subscriptionEpisodeId(show, article);
-      const episode = id && show.episodes.find((item) => item.id === id && (item.type === 0 || (item.type === 1 && (sub.singleTitles?.length || sub.verifiedSubject === show.id || C.rssEpisodeId(show, article) === id))));
-      if (!article.url || !episode || episode.watched || episode.files?.some((file) => file.localExists !== false) ||
-          queued.has(id) || !C.previewMatch(article.title, sub, false)) continue;
-      const number = sub.singleTitles?.length ? 1 : sub.numbering === "absolute" ? episode.sort : episode.ep || episode.sort;
-      if (episode.type === 0 && (number < Number(sub.start || 1) || number > Number(sub.end || 999))) continue;
       try {
-        await this.downloadRelease(show, article, false, id);
-        queued.add(id);
+        await this.downloadRelease(show, article, false, ep.id);
       } catch (error) {
-        C.record(this.state, `${show.title} · RSS 入队失败：${error.message}`);
+        failed++;
+        C.record(this.state, show.title + " · RSS 入队失败：" + error.message);
       }
     }
+    if (failed) throw Error(failed + " 个分集入队失败");
   } finally {
     this.taggedRssQueue.delete(show.id);
   }

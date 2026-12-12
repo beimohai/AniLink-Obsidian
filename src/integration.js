@@ -424,6 +424,7 @@ AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
     Object.assign(show.subscription, { enabled: false, feed: "", group: "" });
     delete show.subscription.sourceGroup;
     delete show.subscription.profile;
+    delete show.subscription.specialTitles;
     delete show.subscription.singleTitles;
     delete show.subscription.singleTargets;
     delete show.subscription.verifiedSubject;
@@ -530,10 +531,12 @@ AniLink.prototype.subscriptionModal = function (s) {
                       text: single ? "该字幕组暂无可对应的正片或 SP。" : "该字幕组暂无资源，稍后重试。",
                     });
                   for (const profile of profiles) {
-                    const targets = single ? profile.rows.map(row => {
-                      const ep = C.singleTarget(s, row);
-                      return { title: row.title, id: ep.id, label: ep.type === 0 ? "正片" : "SP " + ep.sort };
-                    }) : [];
+                    const targets = profile.rows.flatMap(row => {
+                      const ep = C.singleTarget(s, row) || (C.parseEpisode(row.title) === null &&
+                        C.resolveEpisode({ ...s, subscription: { verifiedSubject: s.id } },row.title));
+                      return ep ? [{ title: row.title, id: ep.id, label: ep.type === 0 ? (single ? "正片" : "正片 " + ep.sort) : "SP " + ep.sort }] : [];
+                    });
+                    const specialOnly = !single && targets.length === profile.rows.length;
                     const box = versions.createDiv("al-version-card");
                     const info = box.createDiv("al-version-info");
                     const latest = profile.rows
@@ -563,12 +566,12 @@ AniLink.prototype.subscriptionModal = function (s) {
                       ),
                     ].sort((a, b) => a - b);
                     info.createEl("p", {
-                      text: single ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
+                      text: single || specialOnly ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
                         ? `${C.episodeRanges(episodes)}集 · RSS 共 ${profile.rows.length} 个资源 · Bangumi 共 ${s.total || "待确认"} 集`
                         : `RSS 共 ${profile.rows.length} 个资源 · 已识别 0 集 · Bangumi 共 ${s.total || "待确认"} 集`,
                       cls: "al-muted",
                     });
-                    if (single) for (const row of targets) info.createEl("p", { text: row.label + " · " + row.title, cls: "al-muted" });
+                    for (const row of targets) info.createEl("p", { text: row.label + " · " + row.title, cls: "al-muted" });
                     button(
                       box,
                       "订阅",
@@ -597,7 +600,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                             /S\d+E\d+/i.test(a.title),
                           );
                           if (
-                            !single && (!sample.length ||
+                            !single && !specialOnly && (!sample.length ||
                             (absolute &&
                               local &&
                               eps[0].sort !== 1 &&
@@ -608,13 +611,14 @@ AniLink.prototype.subscriptionModal = function (s) {
                               "资源编号存在歧义，自动下载未启用。需要来源提供明确季数或连续编号。",
                             );
                           const numbering =
-                            single || typed || !absolute ? "local" : "absolute";
+                            single || specialOnly || typed || !absolute ? "local" : "absolute";
                           const sub = {
                             ...s.subscription,
                             feed: group.feed,
                             verifiedSubject: s.id,
-                            singleTargets: single ? targets.map(({ title, id }) => ({ title, id })) : undefined,
-                            singleTitles: single ? profile.rows.map(row => row.title) : undefined,
+                            specialTitles: single ? undefined : targets.filter(t => t.label.startsWith("SP ")).map(t => t.title),
+                            singleTargets: single || specialOnly ? targets.map(({ title, id }) => ({ title, id })) : undefined,
+                            singleTitles: single || specialOnly ? profile.rows.map(row => row.title) : undefined,
                             keyword: "",
                             group: "",
                             quality:
@@ -643,7 +647,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                             profile: profile.tags,
                             sourceGroup: group.name,
                           };
-                          if (!single && !sub.quality && !sub.language)
+                          if (!single && !specialOnly && !sub.quality && !sub.language)
                             throw Error(
                               "此版本缺少可用于筛选的画质或语言，请使用高级 RSS 配置",
                             );

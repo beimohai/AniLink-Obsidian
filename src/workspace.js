@@ -145,6 +145,22 @@ AniLink.prototype.webPanel = function (title, url) {
 AniLink.prototype.fankuModal = function (s) {
   return this.run(() => this.openFanku(s));
 };
+AniLink.prototype.cachedArticles = async function (show, feeds) {
+  const name = C.feedPath(show), url = show.subscription.feed;
+  const live = feeds?.[name];
+  if (live?.url === url && live.articles?.length)
+    return live.articles.map(row => ({ ...row, url: row.torrentURL || row.url }));
+  const { qbExe, qbProfile, qbUrl } = this.state.settings;
+  if (!qbExe || !["localhost","127.0.0.1","[::1]"].includes(new URL(qbUrl).hostname)) return [];
+  const root = path.join(qbProfile || path.join(path.dirname(qbExe),"profile"),"qBittorrent");
+  const config = JSON.parse(await fs.readFile(path.join(root,"config","rss","feeds.json"),"utf8"));
+  const feed = config[name];
+  if (!feed || feed.url !== url) return [];
+  const uid = String(feed.uid).replace(/[{}-]/g,"");
+  if (!/^[a-f0-9]{32}$/i.test(uid)) return [];
+  const data = JSON.parse(await fs.readFile(path.join(root,"data","rss","articles",uid+".json"),"utf8"));
+  return Object.values(data).filter(row => row.title).map(row => ({title:row.title,date:row.date,id:row.id,link:row.link,url:row.torrentURL}));
+};
 AniLink.prototype.readFeed = function (url) {
   this.feedRequests ||= new Map();
   if (!this.feedRequests.has(url))
@@ -231,10 +247,7 @@ AniLink.prototype.rssReleaseHashes = async function (article) {
   return pending;
 };
 function subscriptionEpisodeId(show, article) {
-  const explicit = C.rssEpisodeId(show, article);
-  if (explicit !== undefined) return explicit;
-  // Resolve release metadata only. The task must still match its torrent hash.
-  return C.resolveEpisode(show, article.title)?.id;
+  return C.releaseEpisode(show, article);
 }
 AniLink.prototype.rssFileBindings = async function (show, cached) {
   const feedUrl = show.subscription.feed;
@@ -314,7 +327,8 @@ AniLink.prototype.readDownloadFiles = async function () {
       const boundIndexes = new Set(allFiles(show)
         .filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index));
       const identified = { ...task };
-      if (show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
+      const mapped = videos.every(file => show.torrentBindings?.[task.hash.toLowerCase() + ":" + file.index]?.id);
+      if (!mapped && show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
           (!hasEpisodeTag || (videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG)))) {
         feeds ||= qb.call("rss/items?withData=true").catch(() => null);
         if (!rssBindings.has(task.category)) {
@@ -333,6 +347,7 @@ AniLink.prototype.readDownloadFiles = async function () {
           identified.rssSingleEpisode = singleEpisode;
         }
       }
+      if (identified.rssEpisodeId) C.rememberRelease(show, torrentTaskHashes(task), identified.rssEpisodeId, !!identified.rssSingleEpisode);
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
       for (const file of files) {
         if (file.progress !== 1) { file.localExists = undefined; continue; }
@@ -360,6 +375,7 @@ AniLink.prototype.readDownloadFiles = async function () {
           if (!show.unmatched.includes(file)) show.unmatched.push(file);
         }
       }
+      for (const file of files) C.rememberMedia(show, file, file.episodeId);
       if (canClear && files.length && files.every((file) => file.episodeId && file.localExists)) {
         completed.push(task.hash);
         imported.push(...files);
@@ -410,6 +426,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
     if (tags.some((value) => value !== tag)) throw Error("此资源已绑定到其他分集");
     if (tags.includes(tag)) throw Error("此资源已在下载队列");
     await qb.call("torrents/addTags", { hashes: existing.hash, tags: taskTags });
+    C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
     await this.syncDownloadFiles();
     await this.persist();
     new Notice("此资源已在下载队列，已记录本集绑定");
@@ -472,6 +489,8 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
       result.failure_count === 0;
   } catch  { /* Best-effort optional operation; retain the existing state on failure. */ }
   if (!accepted) throw Error("下载器拒绝种子：" + response.text.slice(0, 100));
+  C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
+  if (allowStart) delete ep.skipBackfill;
   C.record(this.state, `${s.title}：已开始下载本季第 ${ep.ep || ep.sort} 集`);
   await this.persist();
   if (allowStart) await this.refresh(false);

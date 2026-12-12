@@ -92,7 +92,7 @@ AniLink.prototype.refreshActiveFeeds = async function () {
         try { await this.queueTaggedRssEpisodes(show); }
         catch (error) {
           errors++;
-          C.record(this.state, show.title + " · RSS 读取失败：" + error.message);
+          C.record(this.state, show.title + " · RSS 检查失败：" + error.message);
         }
         if (!show.subscription.enabled || this.disposed) continue;
         await this.qb().setRule(show);
@@ -109,14 +109,28 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
   this.taggedRssQueue.add(show.id);
   try {
     const sub = show.subscription;
-    const rows = await this.readFeed(sub.feed);
+    const rows = await this.readFeed(sub.feed).catch(async error => {
+      const feeds = await this.qb().call("rss/items?withData=true").catch(() => null);
+      const live = feeds?.[C.feedPath(show)];
+      if (live?.url !== sub.feed || !live.articles?.length) throw error;
+      C.record(this.state, show.title + " · 在线读取失败，使用下载器中的订阅记录");
+      return live.articles.map(row => ({...row,url:row.torrentURL || row.url}));
+    });
     if (sub !== show.subscription || !sub.enabled || this.disposed) return;
-    if (sub.singleTitles?.length && C.singleMain(show)) {
+    if (sub.verifiedSubject === show.id && !sub.singleTitles?.length) {
+      const titles = new Set(sub.specialTitles || []);
+      for (const row of rows) if (C.singleTarget(show,row)?.type === 1 && C.previewMatch(row.title,sub,false)) titles.add(row.title);
+      sub.specialTitles = [...titles];
+    }
+    if (sub.singleTitles?.length) {
       // Keep earlier releases for hash recovery when they age out of the feed.
       const titles = new Set(sub.singleTitles);
       for (const row of rows) {
-        const target = C.singleTarget(show, row);
-        if (!titles.has(row.title) && target &&
+        const target = C.singleTarget(show, row) || (!C.singleMain(show) && C.parseEpisode(row.title) === null &&
+          C.resolveEpisode({ ...show, subscription: { verifiedSubject: show.id } }, row.title));
+        const sameKind = C.singleMain(show) || sub.singleTargets?.some(t =>
+          show.episodes.some(e => e.id === t.id && e.type === target?.type));
+        if (!titles.has(row.title) && target && sameKind &&
             C.previewMatch(row.title, { ...sub, singleTitles: [row.title] })) {
           titles.add(row.title);
           (sub.singleTargets ||= []).push({ title: row.title, id: target.id });
@@ -125,23 +139,18 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
-    const queued = new Set();
-    for (const article of [...rows].sort((a,b) => C.revisionNumber(b.title) - C.revisionNumber(a.title))) {
+    const gaps = C.missingReleases(show, rows);
+    let failed = 0;
+    for (const { ep, article } of gaps) {
       if (!sub.enabled || sub !== show.subscription || this.disposed) break;
-      if (show.blockedTitles?.includes(article.title)) continue;
-      const id = subscriptionEpisodeId(show, article);
-      const episode = id && show.episodes.find((item) => item.id === id && (item.type === 0 || (item.type === 1 && (sub.singleTitles?.length || sub.verifiedSubject === show.id || C.rssEpisodeId(show, article) === id))));
-      if (!article.url || !episode || episode.watched || episode.files?.some((file) => file.localExists !== false) ||
-          queued.has(id) || !C.previewMatch(article.title, sub, false)) continue;
-      const number = sub.singleTitles?.length ? 1 : sub.numbering === "absolute" ? episode.sort : episode.ep || episode.sort;
-      if (episode.type === 0 && (number < Number(sub.start || 1) || number > Number(sub.end || 999))) continue;
       try {
-        await this.downloadRelease(show, article, false, id);
-        queued.add(id);
+        await this.downloadRelease(show, article, false, ep.id);
       } catch (error) {
-        C.record(this.state, `${show.title} · RSS 入队失败：${error.message}`);
+        failed++;
+        C.record(this.state, show.title + " · RSS 入队失败：" + error.message);
       }
     }
+    if (failed) throw Error(failed + " 个分集入队失败");
   } finally {
     this.taggedRssQueue.delete(show.id);
   }
