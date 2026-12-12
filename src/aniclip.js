@@ -8,7 +8,7 @@ AniLink.prototype.officialCuts = async function (show, episode, sourceCid) {
   try {
     if (!this.aniclipCache.has(quarter)) this.aniclipCache.set(quarter, await this.http.json("https://aniclip.xrzyun.eu.org/timeline/" + quarter + ".json"));
     const document = this.aniclipCache.get(quarter);
-    const names = [show.title, show.name, ...(show.title === "异世界舅舅" ? ["奇幻世界舅舅"] : [])];
+    const names = C.biliNames(show);
     const entry = Object.values(document.data?.[quarter] || {}).find((item) => item && names.includes(item.title));
     const seconds = (value) => String(value || "").split(":").reduce((total, part) => total * 60 + Number(part), 0);
     const cuts = [];

@@ -85,11 +85,9 @@ Cleanup deletes actual files. Configure a dedicated directory and review cleanup
 
 ## Storage and synchronization
 
-Complete plugin data lives in `.obsidian/plugins/anilink/data.json` inside the vault. It includes shelf entries, progress, reviews, subscriptions, connection settings, credentials and queued tasks. Copy this file with the plugin folder to move your setup. Configure your synchronization tool to include community plugin settings or this file explicitly.
+Shelf entries, progress, reviews, subscriptions and pending updates live in `.obsidian/plugins/anilink/data.json`. Keep it private because feed URLs and media paths can contain personal information.
 
-Older per-vault files under `%LOCALAPPDATA%/AniLink/` migrate automatically on upgrade and remain available for recovery. Local device identity and connection overrides stay outside the vault. Existing devices prefer their saved downloader, player, media-path and remote-service settings; new devices initially use the complete snapshot. Bangumi account settings remain in the shared data file.
-
-Credentials in `data.json` are unencrypted. Use private synchronization storage and keep this file out of public repositories. Media files remain in the configured download directory. Website cookies are stored by Electron and can require another login on a different machine. Check executable and media paths after moving devices.
+The first save migrates Bangumi tokens, downloader passwords and connection settings to local device storage. Windows uses `%LOCALAPPDATA%/AniLink/`. Mobile uses Obsidian local storage. Local settings remain unencrypted. Other devices may require credentials again.
 
 Field-level progress records merge independently across devices. Configure your own synchronization tool to include plugin data, and keep the complete data file in private storage.
 

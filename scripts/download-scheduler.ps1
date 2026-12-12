@@ -15,12 +15,17 @@ try {
  do {
   try {
    $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-   $document = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
-   $settings = if ($document.state) { $document.state.settings } else { $document.settings }
-   if (-not $settings) { throw 'AniLink settings document is missing.' }
    if ($config.deviceSettingsFile -and (Test-Path -LiteralPath $config.deviceSettingsFile)) {
-    $device = Get-Content -LiteralPath $config.deviceSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($entry in $device.settings.PSObject.Properties) { $settings | Add-Member -MemberType NoteProperty -Name $entry.Name -Value $entry.Value -Force }
+    $settings = (Get-Content -LiteralPath $config.deviceSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json).settings
+   } else { $settings = $null }
+   if (-not $settings.qbUrl) {
+    $document = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $legacy = if ($document.state) { $document.state.settings } else { $document.settings }
+    if (-not $legacy) { throw 'AniLink settings document is missing.' }
+    if ($settings) {
+     foreach ($entry in $settings.PSObject.Properties) { $legacy | Add-Member -MemberType NoteProperty -Name $entry.Name -Value $entry.Value -Force }
+    }
+    $settings = $legacy
    }
    $mode = if ($Once) { 'once' } else { $settings.downloadMode }
    if ($mode -eq 'off' -or -not $mode) { break }
@@ -49,18 +54,7 @@ try {
       $refreshed = $true
      }
     $tasks = Invoke-RestMethod -Uri "$root/api/v2/torrents/info" -WebSession $qbSession -TimeoutSec 20
-    if ($settings.clearCompletedTasks) {
-     # AniLink imports its own tasks before clearing them, including when Obsidian was closed.
-     $completed = @($tasks | Where-Object {
-      $_.category -notmatch '^AniLink-\d+$' -and
-      $_.state -notmatch 'checking|moving|allocating' -and
-      ($_.progress -ge 1 -or ($_.state -eq 'missingFiles' -and $_.completion_on -gt 0))
-     })
-     if ($completed.Count) {
-      $hashes = ($completed | ForEach-Object { $_.hash }) -join '|'
-      Invoke-WebRequest -Uri "$root/api/v2/torrents/delete" -Method Post -Body @{hashes=$hashes;deleteFiles='false'} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null
-     }
-    }
+    # Only the plugin can verify bindings and safely retire its own completed tasks.
     # Missing, errored and stopped tasks cannot make download progress.
     $pending = @($tasks | Where-Object {
      $_.state -match 'checking|moving|allocating' -or

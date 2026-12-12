@@ -224,6 +224,12 @@ AniLink.prototype.rssReleaseHashes = async function (article) {
   this.rssMetainfo.set(url, pending);
   return pending;
 };
+function subscriptionEpisodeId(show, article) {
+  const explicit = C.rssEpisodeId(show, article);
+  if (explicit !== undefined) return explicit;
+  // Resolve release metadata only. The task must still match its torrent hash.
+  return C.resolveEpisode(show, article.title)?.id;
+}
 AniLink.prototype.rssFileBindings = async function (show, cached) {
   const feedUrl = show.subscription.feed;
   const matches = new Map();
@@ -235,11 +241,13 @@ AniLink.prototype.rssFileBindings = async function (show, cached) {
     this.rssBindingFeedCache.set(feedUrl, reading);
   }
   for (const article of [...rows, ...await reading.articles]) {
-    const episodeId = C.rssEpisodeId(show, article);
+    const episodeId = subscriptionEpisodeId(show, article);
     if (!episodeId) continue;
+    const singleEpisode = C.isSingleRelease(show, article.title, episodeId);
     for (const hash of await this.rssReleaseHashes(article)) {
-      if (!matches.has(hash)) matches.set(hash, new Set());
-      matches.get(hash).add(episodeId);
+      if (!matches.has(hash)) matches.set(hash, new Map());
+      const episodes = matches.get(hash);
+      episodes.set(episodeId, singleEpisode || episodes.get(episodeId) === true);
     }
   }
   return matches;
@@ -268,16 +276,8 @@ AniLink.prototype.readDownloadFiles = async function () {
   if (!Array.isArray(tasks) || this.disposed) return;
 
   const active = new Set(tasks.map((task) => task.hash));
-  const needsRss = new Set(tasks.flatMap((task) => {
-    const show = shows.get(task.category);
-    const hasEpisodeTag = (task.tags || "").split(",").some((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag.trim()));
-    return show?.subscription.feed && !hasEpisodeTag && !allFiles(show).some(
-      (file) => file.hash === task.hash && file.episodeId,
-    ) ? [task.category] : [];
-  }));
-  const feeds = needsRss.size ? await qb.call("rss/items?withData=true").catch(() => null) : null;
-  const rssBindings = new Map(await Promise.all([...needsRss].map(async (category) =>
-    [category, await this.rssFileBindings(shows.get(category), feeds?.[category])])));
+  const rssBindings = new Map();
+  let feeds;
   const completed = [];
   const imported = [];
   for (const show of shows.values()) {
@@ -294,10 +294,7 @@ AniLink.prototype.readDownloadFiles = async function () {
     const show = shows.get(task.category);
     const canClear = settings.clearCompletedTasks && !/checking|moving|allocating/i.test(task.state) &&
       (task.progress >= 1 || (task.state === "missingFiles" && task.completion_on > 0));
-    if (!show) {
-      if (canClear && !/^AniLink-\d+$/.test(task.category || "")) completed.push(task.hash);
-      continue;
-    }
+    if (!show) continue;
     try {
       if (!task.save_path || !C.isLocalPath(C.localPath(task.save_path, settings))) continue;
       const list = await qb.files(task.hash);
@@ -305,9 +302,31 @@ AniLink.prototype.readDownloadFiles = async function () {
       const unsafePath = list.some((file) => typeof file.name !== "string" || !file.name ||
         /^(?:[\\/]|[A-Za-z]:)/.test(file.name) || file.name.split(/[\\/]/).includes(".."));
       if (unsafePath) continue;
-      const candidates = new Set(torrentTaskHashes(task).flatMap((hash) =>
-        [...(rssBindings.get(task.category)?.get(hash) || [])]));
-      const identified = { ...task, rssEpisodeId: candidates.size === 1 ? candidates.values().next().value : undefined };
+      const videos = list.filter((file) => C.VIDEO.test(file.name));
+      const tags = (task.tags || "").split(",").map((tag) => tag.trim());
+      const hasEpisodeTag = tags.some((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
+      const boundIndexes = new Set(allFiles(show)
+        .filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index));
+      const identified = { ...task };
+      if (show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
+          (!hasEpisodeTag || (videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG)))) {
+        feeds ||= qb.call("rss/items?withData=true").catch(() => null);
+        if (!rssBindings.has(task.category)) {
+          rssBindings.set(task.category, this.rssFileBindings(show, (await feeds)?.[task.category]));
+        }
+        const releases = await rssBindings.get(task.category);
+        const candidates = new Map();
+        for (const hash of torrentTaskHashes(task)) {
+          for (const [id, singleEpisode] of releases.get(hash) || []) {
+            candidates.set(id, singleEpisode || candidates.get(id) === true);
+          }
+        }
+        if (candidates.size === 1) {
+          const [[id, singleEpisode]] = candidates;
+          identified.rssEpisodeId = id;
+          identified.rssSingleEpisode = singleEpisode;
+        }
+      }
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
       for (const file of files) {
         if (file.progress !== 1) { file.localExists = undefined; continue; }
@@ -369,6 +388,9 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   if (!hashes.length) throw Error("种子缺少有效的下载哈希");
   await this.ensureDownloader({ allowStart });
   const tag = C.episodeDownloadTag(s.id, ep.id);
+  const taskTags = C.isSingleRelease(s, article.title, ep.id)
+    ? `${tag},${C.SINGLE_EPISODE_TASK_TAG}`
+    : tag;
   const qb = this.qb();
   const saved = allFiles(s).filter((file) => file.hash && hashes.includes(file.hash.toLowerCase()));
   if (saved.some((file) => file.episodeId && file.episodeId !== ep.id)) throw Error("此资源已绑定到其他分集");
@@ -381,7 +403,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
     const tags = (existing.tags || "").split(",").map((value) => value.trim()).filter((value) => /^AniLink-\d+-Episode-\d+$/.test(value));
     if (tags.some((value) => value !== tag)) throw Error("此资源已绑定到其他分集");
     if (tags.includes(tag)) throw Error("此资源已在下载队列");
-    await qb.call("torrents/addTags", { hashes: existing.hash, tags: tag });
+    await qb.call("torrents/addTags", { hashes: existing.hash, tags: taskTags });
     await this.syncDownloadFiles();
     await this.persist();
     new Notice("此资源已在下载队列，已记录本集绑定");
@@ -402,9 +424,9 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   for (const [k, v] of Object.entries({
     savepath: folder,
     category: C.feedPath(s),
-    tags: tag,
-    paused: "false",
-    stopped: "false",
+    tags: taskTags,
+    paused: String(!allowStart && !!s.subscription.addPaused),
+    stopped: String(!allowStart && !!s.subscription.addPaused),
     ...(magnet ? { urls: url.href } : {}),
   }))
     chunks.push(
@@ -446,7 +468,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   if (!accepted) throw Error("下载器拒绝种子：" + response.text.slice(0, 100));
   C.record(this.state, `${s.title}：已开始下载本季第 ${ep.ep || ep.sort} 集`);
   await this.persist();
-  await this.refresh(false);
+  if (allowStart) await this.refresh(false);
   return folder;
 };
 AniLink.prototype.downloadEpisode = async function (s, e) {
@@ -456,14 +478,16 @@ AniLink.prototype.downloadEpisode = async function (s, e) {
   }
   const releases = (await this.readFeed(s.subscription.feed)).filter((article) => {
     const explicit = C.rssEpisodeId(s, article);
+    const target = subscriptionEpisodeId(s, article);
+    if ((s.subscription.singleTitles?.length || e.type === 1 || s.episodes.some(ep => ep.type === 1 && ep.id === target)) && target !== e.id) return false;
     return article.url && (explicit === undefined || explicit === e.id) &&
-      C.previewMatch(article.title, s.subscription, !explicit);
+      C.previewMatch(article.title, s.subscription, !explicit && e.type !== 1);
   });
   const suggested = releases.filter((article) =>
     (C.rssEpisodeId(s, article) || C.resolveEpisode(s, article.title)?.id) === e.id);
   if (!releases.length)
     throw Error("选定版本暂无这一集，可在订阅中更换字幕组或版本");
-  new Panel(this, `下载本季第 ${e.ep || e.sort} 集`, (el, m) => {
+  new Panel(this, e.type === 1 ? `下载 SP ${e.sort}` : `下载本季第 ${e.ep || e.sort} 集`, (el, m) => {
     el.createEl("p", { text: "保存到 " + this.state.settings.downloadRoot });
     const addRelease = (parent, row) =>
       button(parent, row.title, () =>

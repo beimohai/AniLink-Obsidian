@@ -46,7 +46,7 @@ ConvertTo-Json -InputObject @($global:anilinkTestRequests) -Compress
     const requests = JSON.parse(result.stdout.trim());
     assert.equal(requests.find((request) => request.uri.endsWith("/auth/login")).username, "local-device");
     assert.deepEqual(requests.filter((request) => request.uri.endsWith("/rss/refreshItem")).map((request) => request.itemPath), ["AniLink-42"]);
-    assert.deepEqual(requests.filter((request) => request.uri.endsWith("/torrents/delete")).map(({ hashes, deleteFiles }) => [hashes, deleteFiles]), [["other", "false"]]);
+    assert.deepEqual(requests.filter((request) => request.uri.endsWith("/torrents/delete")).map(({ hashes, deleteFiles }) => [hashes, deleteFiles]), []);
     assert.ok(requests.some((request) => request.uri.endsWith("/app/shutdown")));
     const status = JSON.parse(fs.readFileSync(path.join(root, "scheduler-status.json"), "utf8").replace(/^\uFEFF/, ""));
     assert.equal(status.state, "idle-exit");

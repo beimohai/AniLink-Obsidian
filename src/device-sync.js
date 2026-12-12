@@ -7,6 +7,13 @@ AniLink.prototype.onload = async function () {
   this.legacyDeviceFile = path.join(localFolder, id + ".json");
   this.deviceIdentityFile = path.join(localFolder, id + ".device.json");
   this.deviceFile = path.join(base, this.manifest.dir, "data.json");
+  const writeIdentity = async settings => {
+    const temp = this.deviceIdentityFile + "." + crypto.randomBytes(8).toString("hex") + ".tmp";
+    try {
+      await fs.writeFile(temp, JSON.stringify({ deviceId: this.deviceId, settings }), { encoding: "utf8", mode: 0o600 });
+      await fs.rename(temp, this.deviceIdentityFile);
+    } finally { await fs.unlink(temp).catch(() => {}); }
+  };
   this.records = {};
   this.deviceBaseline = {};
   this.rawLoadData = this.loadData.bind(this);
@@ -25,7 +32,7 @@ AniLink.prototype.onload = async function () {
     this.deviceLocalSettings = identity?.settings;
     this.deviceLocalSettingsJSON = JSON.stringify(this.deviceLocalSettings);
     await fs.mkdir(localFolder, { recursive: true });
-    await fs.writeFile(this.deviceIdentityFile, JSON.stringify({ deviceId: this.deviceId, settings: this.deviceLocalSettings }), "utf8");
+    if (!identity?.deviceId) await writeIdentity(this.deviceLocalSettings);
     if (saved?.storage === "vault" && (!saved.state || !Array.isArray(saved.state.shows)))
       throw Error("AniLink 库内数据格式无效，已停止加载以免覆盖数据");
     const document = saved?.storage === "vault" ? saved : local;
@@ -40,13 +47,15 @@ AniLink.prototype.onload = async function () {
   this.saveData = async (data) => {
     const settings = DeviceModel.localSettings(data.settings);
     const settingsJSON = JSON.stringify(settings);
-    if (settingsJSON !== this.deviceLocalSettingsJSON) {
-      await fs.writeFile(this.deviceIdentityFile, JSON.stringify({ deviceId: this.deviceId, settings }), "utf8");
+    if (settingsJSON !== this.deviceLocalSettingsJSON || !this.deviceLocalSettings) {
+      await writeIdentity(settings);
+      this.deviceLocalSettings = settings;
       this.deviceLocalSettingsJSON = settingsJSON;
     }
     const after = DeviceModel.project(data);
     this.records = DeviceModel.capture(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
-    await this.rawSaveData({ version: 3, storage: "vault", records: this.records, state: data });
+    const vaultSettings = DeviceModel.vaultSettings(data.settings);
+    await this.rawSaveData({ version: 3, storage: "vault", records: this.records, state: { ...data, settings: vaultSettings } });
     this.deviceBaseline = after;
   };
   await deviceOnload.call(this);

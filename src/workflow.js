@@ -132,19 +132,19 @@ AniLink.prototype.markThrough = async function (s, target) {
   const completed = this.completeWatchedShow(s, target);
   for (const leaf of this.app?.workspace?.getLeavesOfType(VIEW) || []) {
     if (leaf.view.selected !== s.id) continue;
-    const next = s.episodes.filter((episode) => episode.type === 0 && episode.sort > target.sort && !episode.watched).sort((a, b) => a.sort - b.sort)[0];
+    const next = C.nextEpisode(s, target);
     if (next) leaf.view.episodeFocus = next.id;
     leaf.view.render();
   }
-  this.notify("progress", `已看到第 ${target.ep || target.sort} 集`);
+  this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
-  if (completed) await this.pauseCompletedSubscription(s);
+  if ((completed || (target.type === 1 && s.status === 2)) && !C.hasPendingSpecials(s)) await this.pauseCompletedSubscription(s);
   this.background("Bangumi 推送", () => this.sync());
   const cleanupMode = this.state.settings.cleanupMode ||
     (this.state.settings.cleanupAfterWatch === false ? "none" : "watched");
-  if (completed || cleanupMode !== "none")
-    this.queueWatchedCleanup(s, completed ? s.episodes : cleanupMode === "current" ? [target] : affected, completed);
-  C.record(this.state, `${s.title}：已看到第 ${target.ep || target.sort} 集`);
+  if (cleanupMode !== "none")
+    this.queueWatchedCleanup(s, cleanupMode === "current" ? [target] : s.episodes.filter(e => e.watched), completed);
+  C.record(this.state, `${s.title}：已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
 };
 AniLink.prototype.queueWatchedCleanup = function (show, episodes, completed = false) {
@@ -188,6 +188,40 @@ AniLink.prototype.removeEmptyShowFolder = async function (show) {
     if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
   }
 };
+AniLink.prototype.removeEmptyDownloadFolders = async function (show, files) {
+  const folders = new Set(files.filter((file) => !file.remotePath && C.isLocalPath(file.path))
+    .map((file) => path.dirname(path.resolve(file.path))));
+  if (!folders.size) return;
+  const downloadRoot = this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime");
+  const roots = [...await this.libraryDirectories(show), await this.showFolder(show, downloadRoot),
+    show.subscription?.savePath].filter((root) => root && C.isLocalPath(root))
+    .map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
+  const inside = (root, child) => {
+    const relative = path.relative(root, child);
+    return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+  };
+  for (let folder of folders) {
+    const root = roots.find((candidate) => C.mediaPathKey(candidate) === C.mediaPathKey(folder) || inside(candidate, folder));
+    if (!root || !inside(root, folder)) continue;
+    const realRoot = await fs.realpath(root).catch(() => null);
+    if (!realRoot) continue;
+    while (inside(root, folder)) {
+      try {
+        const [realFolder, stat] = await Promise.all([fs.realpath(folder), fs.lstat(folder)]);
+        if (!stat.isDirectory() ||
+            C.mediaPathKey(realFolder) !== C.mediaPathKey(path.resolve(realRoot, path.relative(root, folder)))) break;
+        await fs.rmdir(folder);
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          if (!["ENOTEMPTY", "EEXIST"].includes(error.code))
+            C.record(this.state, `${show.title} · 空目录清理失败：${error.message}`);
+          break;
+        }
+      }
+      folder = path.dirname(folder);
+    }
+  }
+};
 AniLink.prototype.localDanmakuTarget = async function (file) {
   if (process.platform === "win32" && this.localPlayerName() === "弹弹play")
     return file.path + ".anilink.xml";
@@ -206,7 +240,8 @@ async function pairedDanmakuPaths(file) {
   return paths;
 }
 AniLink.prototype.cleanupWatched = async function (s, episodes, completed = false) {
-  const watched = (episode) => episode.watched || completed;
+  if (this.state.settings.cleanupMode === "none") return;
+  const watched = (episode) => episode.watched && episodes.includes(episode);
   for (const episode of episodes.filter(watched)) {
     for (const file of [...(episode.files || [])]) {
       if (file.progress !== 1 || file.localExists === false || (file.hash && !file.localOnly)) continue;
@@ -214,12 +249,14 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
         const stat = await fs.stat(file.path).catch(() => null);
         if (C.localMediaIdentity(stat) !== file.localIdentity) continue;
       }
+      if (!watched(episode)) continue;
       if (file.remotePath) await this.deleteRemoteMedia(file);
       for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean)) {
         try { await fs.unlink(target); }
         catch (error) { if (error.code !== "ENOENT") throw error; }
       }
       episode.files = episode.files.filter((item) => item !== file);
+      await this.removeEmptyDownloadFolders(s, [file]);
       await this.persist();
     }
     // Remove the binding only after every local/remote file belonging to this
@@ -296,6 +333,7 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
           s.blockedTitles.push(f.taskTitle);
       await this.persist();
       if (s.subscription.feed) await qb.setRule(s);
+      if (group.some(f => !episodes.some(e => e.id === f.episodeId && watched(e)))) continue;
       if (this.state.settings.deleteTorrentWithFiles !== false) {
         await qb.delete(hash);
       } else {
@@ -316,11 +354,13 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
         }
         e.files = (e.files || []).filter((f) => f.hash !== hash);
       }
+      await this.removeEmptyDownloadFolders(s, group);
     } catch (e) {
       if (/HTTP 404/.test(e.message)) {
         const remaining = await qb.call("torrents/info?hashes=" + encodeURIComponent(hash));
         if (Array.isArray(remaining) && remaining.length === 0) {
           const roots = this.libraryRoots();
+          const removed = [];
           for (const media of group) {
             const root = roots.find((candidate) => {
               const relative = path.relative(candidate, path.resolve(media.path));
@@ -342,7 +382,9 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
             }
             if (media.taskTitle && !s.blockedTitles.includes(media.taskTitle)) s.blockedTitles.push(media.taskTitle);
             if (owner) { owner.files = owner.files.filter((file) => file !== media); if (!owner.files.length) delete owner.danmaku; }
+            removed.push(media);
           }
+          await this.removeEmptyDownloadFolders(s, removed);
           if (s.subscription.feed) await qb.setRule(s);
           C.record(this.state, `${s.title} · 已清理下载任务移除后遗留的视频与弹幕`);
           await this.persist();
@@ -519,16 +561,13 @@ AniLink.prototype.danmakuModal = function (s) {
     button(el, "保存并下载弹幕", () => this.run(() => save(true)), "mod-cta");
   }).open();
 };
-const refreshMapped = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  await refreshMapped.call(this, manual);
+AniLink.prototype.refreshMappedDanmaku = async function () {
   for (const s of this.state.shows.filter((s) =>
     s.episodes.some((e) => e.danmaku?.cid),
   )) {
     const r = await this.downloadMappedDanmaku(s);
     for (const error of r.errors) C.record(this.state, error);
   }
-  await this.persist();
 };
 AniLink.prototype.checkConnections = async function () {
   for (const [key, fn] of [

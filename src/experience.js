@@ -9,7 +9,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     .filter((e) => e.type === 0)
     .sort((a, b) => a.sort - b.sort);
   const watched = normal.filter((e) => e.watched).length,
-    ready = normal.filter(
+    ready = s.episodes.filter(
       (e) =>
         !e.watched &&
         e.files?.some((f) => f.progress === 1 && f.localExists !== false),
@@ -29,7 +29,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   const grid = body.createDiv("al-episode-grid");
   const selected =
     s.episodes.find((e) => e.id === this.episodeFocus) ||
-    normal.find(
+    s.episodes.find(
       (e) =>
         !e.watched &&
         e.files?.some((f) => f.progress === 1 && f.localExists !== false),
@@ -40,6 +40,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   let spGrid;
   if (special.length) {
     const details = body.createEl("details", { cls: "al-specials" });
+    details.open = special.includes(selected) || special.some(e => !e.watched && e.files?.some(f => f.progress === 1 && f.localExists !== false));
     details.createEl("summary", { text: `特别篇（${special.length}）` });
     spGrid = details.createDiv("al-episode-grid");
   }
@@ -76,7 +77,9 @@ Dashboard.prototype.renderDetail = function (el, s) {
           : e.files?.length
             ? e.files.every((f) => f.localExists === false)
               ? "文件缺失"
-              : "下载中"
+              : e.files.every((f) => f.downloadState === "stalledDL")
+                ? "下载停滞"
+                : "下载中"
             : unbroadcast
               ? "未播"
                 : airState === "unknown"
@@ -138,7 +141,8 @@ Dashboard.prototype.renderDetail = function (el, s) {
     );
     button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
   }
-  if (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length))
+  if (!e.watched && !e.files?.length && airState === "past" &&
+      (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length)))
     button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };
 // Use stable subject IDs, not titles, for card metadata (different seasons can share titles).

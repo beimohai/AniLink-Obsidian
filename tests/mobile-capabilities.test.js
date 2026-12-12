@@ -91,7 +91,7 @@ test('mobile refuses a damaged vault document without saving over it', async () 
   assert.equal(plugin.saved, undefined);
 });
 
-test('mobile WebDAV configuration survives a desktop snapshot while shared account settings update', async () => {
+test('mobile WebDAV configuration survives a desktop snapshot without importing another device token', async () => {
   const { plugin } = mobileFixture({ remoteEnabled: true, remoteAddress: 'https://phone.example/dav', remotePassword: 'phone' });
   await plugin.onload();
   await plugin.persist();
@@ -104,7 +104,7 @@ test('mobile WebDAV configuration survives a desktop snapshot while shared accou
   assert.equal(next.state.settings.remoteEnabled, true);
   assert.equal(next.state.settings.remoteAddress, 'https://phone.example/dav');
   assert.equal(next.state.settings.remotePassword, 'phone');
-  assert.equal(next.state.settings.bgmToken, 'shared');
+  assert.equal(next.state.settings.bgmToken, '');
 });
 
 test('mobile remote refresh remains available without a Bangumi token', async () => {

@@ -13,9 +13,10 @@ test("RSS auto refresh refreshes only active AniLink feeds", async () => {
   const p = new AniLink();
   p.state = { shows: [{ id: 1, subscription: { enabled: true, feed: "https://example.test/feed" } }, { id: 2, subscription: { enabled: false, feed: "https://example.test/paused" } }] };
   const calls = [];
+  p.queueTaggedRssEpisodes = async (show) => calls.push(["tagged", show.id]);
   p.qb = () => ({ call: async (endpoint, params) => calls.push([endpoint, params.itemPath]), setRule: async (show) => calls.push(["setRule", show.id]) });
   await p.refreshRssSubscriptions();
-  assert.deepEqual(calls, [["rss/refreshItem", "AniLink-1"], ["setRule", 1]]);
+  assert.deepEqual(calls, [["tagged", 1], ["setRule", 1], ["rss/refreshItem", "AniLink-1"]]);
 });
 
 test("opening the downloader waits for Web UI and refreshes subscriptions even with polling disabled", async () => {

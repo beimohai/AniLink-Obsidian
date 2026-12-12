@@ -88,7 +88,8 @@ test("legacy full state migrates into plugin data without deleting recovery sour
   );
   await f.p.onload();
   assert.equal(f.get().storage, "vault");
-  assert.deepEqual(f.get().state, original);
+  assert.deepEqual(f.get().state, { ...original, settings: M.vaultSettings(original.settings) });
+  assert.equal(f.p.state.settings.bgmToken, original.settings.bgmToken);
   assert.ok(Object.keys(f.get().records).length > 0);
   assert.ok(await fs.stat(f.oldFile));
 });
@@ -127,7 +128,9 @@ test("desktop connection settings survive another device's complete snapshot", a
   await next.onload();
   assert.equal(next.state.settings.qbExe, initial.settings.qbExe);
   assert.equal(next.state.settings.qbPassword, initial.settings.qbPassword);
-  assert.equal(next.state.settings.bgmToken, incoming.settings.bgmToken);
+  assert.equal(next.state.settings.bgmToken, initial.settings.bgmToken);
+  assert.ok(!JSON.stringify(f.get()).includes('device-one'));
+  assert.ok(!JSON.stringify(f.get()).includes('fixture-token'));
   assert.ok(!Object.values(f.get().records).some((record) => JSON.stringify(record.value).includes('device-one')));
 });
 test("invalid vault data stops loading and preserves the original document", async (t) => {

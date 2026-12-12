@@ -52,6 +52,7 @@ class MobileAniLink extends AniLink {
     }
     const after = DeviceModel.project(state);
     const records = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
+    state.settings = DeviceModel.vaultSettings(state.settings);
     const document = { version: 3, storage: "vault", records, state };
     await this.saveData(document);
     this.document = document;
@@ -163,7 +164,7 @@ class MobileAniLink extends AniLink {
     this.completeWatchedShow(show, target);
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) {
       if (leaf.view.selected !== show.id) continue;
-      leaf.view.episodeFocus = show.episodes.filter((episode) => episode.type === 0 && episode.sort > target.sort && !episode.watched).sort((a, b) => a.sort - b.sort)[0]?.id || target.id;
+      leaf.view.episodeFocus = C.nextEpisode(show, target)?.id || target.id;
       leaf.view.render();
     }
     this.redraw();
@@ -357,7 +358,7 @@ class MobileDashboard extends Dashboard {
     el.querySelectorAll(".al-section-subscription,.al-inline-subscription,.al-subscription-strip").forEach((node) => node.remove());
     const normal = show.episodes.filter((episode) => episode.type === 0).sort((a, b) => a.sort - b.sort);
     const selected = show.episodes.find((episode) => episode.id === this.episodeFocus)
-      || normal.find((episode) => !episode.watched && this.p.state.settings.remoteEnabled && episode.files?.some((file) => file.remotePath && file.localExists !== false))
+      || show.episodes.find((episode) => !episode.watched && this.p.state.settings.remoteEnabled && episode.files?.some((file) => file.remotePath && file.localExists !== false))
       || normal.find((episode) => !episode.watched) || normal.at(-1);
     const remoteFiles = (selected?.files || []).filter((file) => file.remotePath && file.localExists !== false);
     if (!this.p.state.settings.remoteEnabled) {
@@ -371,7 +372,7 @@ class MobileDashboard extends Dashboard {
       }
     }
     for (const label of el.querySelectorAll(".al-episode-tile span"))
-      if (["未下载", "文件缺失", "下载中"].includes(label.textContent)) label.textContent = "未看";
+      if (["未下载", "文件缺失", "下载中", "下载停滞"].includes(label.textContent)) label.textContent = "未看";
     if (!show.progressAt && !show.mobileLoading && this.p.state.settings.bgmToken) {
       show.mobileLoading = true;
       this.p.background("读取分集 " + show.id, async () => {

@@ -46,6 +46,7 @@ if (Platform.isDesktop) {
 const C = /** @type {typeof import("./core")} */ ((()=>{const module={exports:{}};
 // Standalone Node tests have no window; the Obsidian bundle uses its SDK Platform.
 const VIDEO = /\.(mkv|mp4|avi|webm|mov|m4v|ts)$/i;
+const SINGLE_EPISODE_TASK_TAG = "AniLink-SingleEpisode";
 const TYPED_EPISODE = "\\bS\\d{1,2}E(\\d{1,3})(?!\\d)";
 const TYPED_RANGE = "(?:E\\d|\\s*[-~～]\\s*(?:(?:S\\d{1,2})?E\\d|\\d{1,3}(?=v\\d|\\b))|.*\\bS\\d{1,2}E\\d)";
 const EPISODE_RANGE = "(?:^|[^\\d])\\d{1,3}\\s*[-~～]\\s*\\d{1,3}(?!\\d)";
@@ -301,7 +302,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
   const words = [sub.keyword, sub.group, sub.quality, legacyTitles.length || languages[sub.profile?.language] ? "" : sub.language]
     .filter((x) => x?.trim())
     .map((x) => x.trim());
-  if (!words.length)
+  if (!words.length && !sub.singleTitles?.length)
     throw Error("至少填写一个番剧关键词或字幕组，避免下载整个 RSS");
   const excludes = [
     "合集",
@@ -311,6 +312,14 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
     `^(?!.*${TYPED_EPISODE}).*(?:^|[^A-Za-z\\d])\\d{1,3}\\s*[-~～]\\s*\\d{1,3}(?!\\d)`,
     TYPED_EPISODE + TYPED_RANGE,
   ];
+  // A verified one-shot feed may also contain bonus clips with identical tags.
+  const single = sub.singleTitles;
+  if (single?.length && show.episodes) {
+    for (const title of single) {
+      const target = singleBinding(show, sub, title);
+      if (!target || target.watched || start > 1) excludes.push(`^${esc(title)}$`);
+    }
+  }
   const profile = sub.profile;
   const required = [];
   if (profile) {
@@ -318,7 +327,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
     if (["简中", "繁中"].includes(profile.language)) {
       excludes.push(languages.简繁);
     }
-    if (profile.codec) required.push(/^(HEVC|H[. ]?265|X265)$/i.test(profile.codec) ? "(?:HEVC|H[. ]?265|X265)" : /^(AVC|H[. ]?264|X264)$/i.test(profile.codec) ? "(?:AVC|H[. ]?264|X264)" : esc(profile.codec));
+    if (profile.codec && profile.codec !== "未标注") required.push(/^(HEVC|H[. ]?265|X265)$/i.test(profile.codec) ? "(?:HEVC|H[. ]?265|X265)" : /^(AVC|H[. ]?264|X264)$/i.test(profile.codec) ? "(?:AVC|H[. ]?264|X264)" : esc(profile.codec));
     const subtitles = { 内封: "[内內]封", 内嵌: "[内內]嵌", 外挂: "外[挂掛]", 无字幕: NO_SUBTITLE };
     if (subtitles[profile.subtitle]) required.push(subtitles[profile.subtitle]);
   }
@@ -358,7 +367,7 @@ function buildRule(show, sub = show.subscription, requireEpisode = true) {
         return `(?=.*${pattern})`;
       }).join("") +
       (legacyTitles.length ? `(?:${required.map((w) => `(?=.*${w})`).join("")}|(?=^(?:${legacyTitles.map(esc).join("|")})$))` : required.map((w) => `(?=.*${w})`).join("")) +
-      (requireEpisode ? `(?=.*${episode})` : "") + ".*",
+      (single?.length ? `(?=^(?:${single.map(esc).join("|")})$)` : requireEpisode ? `(?=.*${episode})` : "") + ".*",
     mustNotContain: excludes.join("|"),
     episodeFilter: "",
     smartFilter: false,
@@ -376,7 +385,7 @@ function previewMatch(title, sub, requireEpisode = true) {
   return (
     new RegExp(rule.mustContain, "i").test(title) &&
     !new RegExp(rule.mustNotContain, "i").test(title) &&
-    (!requireEpisode || (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999)))
+    (!requireEpisode || (sub.singleTitles?.length ? Number(sub.start || 1) === 1 : (number !== null && number >= Number(sub.start || 1) && number <= Number(sub.end || 999))))
   );
 }
 /** @param {string} file @param {AniLinkData.Settings} settings */
@@ -544,6 +553,7 @@ function queueJob(state, job) {
   if (found) {
     found.payload = { ...found.payload, ...job.payload };
     found.error = "";
+    found.attempts = 0;
     found.updated = Date.now();
     found.revision = (found.revision || 0) + 1;
     return found;
@@ -686,7 +696,11 @@ class Bangumi {
       return await this.http.json(this.baseUrl + endpoint, method, body, headers);
     } catch (error) {
       const readOnly = method === "GET" || (method === "POST" && endpoint.startsWith("/v0/search/subjects?"));
-      if (!readOnly || !["https://api.bgm.lat", "https://api.bangumi.lat"].includes(this.baseUrl)) throw error;
+      // Only retry an explicit missing mirror route for idempotent collection updates.
+      const missingRoute = /HTTP 404\b/.test(error.message) &&
+        ((method === "POST" && /^\/v0\/users\/-\/collections\/\d+$/.test(endpoint)) ||
+         (method === "PUT" && /^\/v0\/users\/-\/collections\/-\/episodes\/\d+$/.test(endpoint)));
+      if ((!readOnly && !missingRoute) || !["https://api.bgm.lat", "https://api.bangumi.lat"].includes(this.baseUrl)) throw error;
       return this.http.json("https://api.bgm.tv" + endpoint, method, body, headers);
     }
   }
@@ -868,8 +882,58 @@ class QBittorrent {
     return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
   }
 }
+/** @param {AniLinkData.Show} show */
+function singleMain(show) {
+  const eps = show.episodes?.filter(e => e.type === 0);
+  return show.total === 1 && eps?.length === 1 ? eps[0] : null;
+}
+// Only call during subject-verified source selection. Never infer from local files.
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article} article */
+function singleFeature(show, article) {
+  const main = singleMain(show);
+  if (!main) return false;
+  const explicit = rssEpisodeId(show, article);
+  if (explicit !== undefined) return explicit === main.id;
+  const title = article.title;
+  if (/特典|花絮|预告|預告|予告|映像特典|舞台|礼仪|禮儀|マナー|访谈|訪談|采访|採訪|幕后|幕後|宣传|宣傳|先导|先導|片段|合集|全集|\b(?:PV|CM|NCOP|NCED|OP|ED|SP|OVAExtra|bonus|extras?|trailer|teaser|sample|batch|complete)\d*\b/i.test(title) || episodeRange.test(title)) return false;
+  if (show.episodes.some(e => e.type !== 0 && e.title?.length >= 2 && title.includes(e.title))) return false;
+  const n = parseEpisode(title);
+  if (n !== null) return n === 1;
+  return /[剧劇][场場]版|映画|正片|本編|特别篇|特別篇|特别編|特別編|\b(?:movie|film|OVA|OAD|ONA|special)\b/i.test(title)
+    || [show.title, show.name].some(name => name?.length >= 4 && title.toLowerCase().includes(name.toLowerCase()));
+}
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article} article */
+function singleTarget(show, article) {
+  const main = singleMain(show);
+  const explicit = rssEpisodeId(show, article);
+  const specials = show.episodes.filter(e => e.type === 1);
+  if (explicit !== undefined) return [main, ...specials].find(e => e?.id === explicit) || null;
+  const clean = value => String(value || "").normalize("NFKC").toLowerCase().replace(/[\s「」【】\[\]·!！]/g, "");
+  const text = clean(article.title);
+  const matches = specials.filter(e => clean(e.title).length >= 3 && text.includes(clean(e.title)));
+  const numbers = [...article.title.matchAll(/\bSP[ ._-]*0*(\d{1,3})\b/gi)];
+  if (numbers.length > 1 || /\bSP\s*\d+\s*[-~～]\s*\d+|合集|全集|\b(?:batch|trailer|PV\d*)\b/i.test(article.title)) return null;
+  if (numbers.length) {
+    const numbered = specials.filter(e => e.sort === Number(numbers[0][1]));
+    return numbered.length === 1 && matches.every(e => e === numbered[0]) ? numbered[0] : null;
+  }
+  if (matches.length) return matches.length === 1 ? matches[0] : null;
+  return main && singleFeature(show, article) ? main : null;
+}
+/** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub @param {string} title */
+function singleBinding(show, sub, title) {
+  const id = sub.singleTargets?.find(row => row.title === title)?.id;
+  return singleTarget(show, { title, bangumiEpisodeId: id });
+}
 /** @param {AniLinkData.Show} show @param {string} title @param {string | null} [numbering] */
 function resolveEpisode(show, title, numbering = show.subscription?.numbering) {
+  if (show.id && show.subscription?.verifiedSubject === show.id && !show.subscription.singleTitles?.length) {
+    const special = singleTarget(show, { title });
+    if (special?.type === 1) return special;
+    if (/\bSP[ ._-]*\d+/i.test(title)) return null;
+  }
+  if (show.subscription?.singleTitles?.length)
+    return show.subscription.singleTitles.includes(title) ? singleBinding(show, show.subscription, title) : null;
   const number = parseEpisode(title);
   if (number === null) return null;
   const eps = show.episodes
@@ -1099,13 +1163,14 @@ function mergeFiles(show, torrents, fileLists, settings) {
   for (let i = 0; i < torrents.length; i++) {
     const task = torrents[i];
     const videos = fileLists[i].filter((file) => VIDEO.test(file.name));
-    const tags = [...new Set((task.tags || "").split(",").map((tag) => tag.trim()))]
-      .filter((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
+    const taskTags = [...new Set((task.tags || "").split(",").map((tag) => tag.trim()))];
+    const tags = taskTags.filter((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
     const tagged = tags.length === 1 && /^AniLink-(\d+)-Episode-(\d+)$/.exec(tags[0]);
-    const importedEpisode = videos.length === 1
-      ? tags.length === 0 ? episodes.get(task.rssEpisodeId) :
-        tagged && Number(tagged[1]) === show.id ? episodes.get(Number(tagged[2])) : null
-      : null;
+    const identifiedEpisode = tags.length === 0 ? episodes.get(task.rssEpisodeId)
+      : tagged && Number(tagged[1]) === show.id ? episodes.get(Number(tagged[2])) : null;
+    const singleEpisode = (tagged && taskTags.includes(SINGLE_EPISODE_TASK_TAG)) ||
+      (task.rssSingleEpisode && identifiedEpisode?.id === task.rssEpisodeId);
+    const importedEpisode = videos.length === 1 || singleEpisode ? identifiedEpisode : null;
     for (const f of videos) {
       const bound = old.get(task.hash.toLowerCase() + ":" + f.index);
       const previous = bound?.file;
@@ -1116,6 +1181,7 @@ function mergeFiles(show, torrents, fileLists, settings) {
         index: f.index,
         name: f.name,
         taskTitle: task.name,
+        downloadState: task.state,
         completedAt:
           previous?.completedAt ||
           (f.progress === 1
@@ -1206,7 +1272,19 @@ module.exports = {
   biliTitleMatches,
   biliPageEpisode,
   biliMatchingPages,
-  resolveEpisode,
+  isSingleRelease: (show, title, id) => resolveEpisode(show, title)?.id === id &&
+    !/(?:正片|本編|movie|剧场版|劇場版|第\s*\d+\s*[话話集]).*?[+＋&＆].*?(?:SP|特典|花絮|预告|預告|PV)|\b(?:extras?|bonus)\b/i.test(title),
+  revisionNumber: title => {
+    const text = String(title || "");
+    return Number(text.match(/(?:^|[^a-z])v(\d{1,2})(?!\d)/i)?.[1] || (/修[正訂订]|重制版|重製版|补丁版|補丁版/.test(text) ? 2 : 1));
+  },
+  nextEpisode: (show, target) => {
+    const remaining = show.episodes.filter(e => !e.watched && [0,1].includes(e.type)).sort((a,b) => a.sort - b.sort);
+    return remaining.find(e => e.type === target.type && e.sort > target.sort) ||
+      remaining.find(e => e.type === 1 && e.files?.some(f => f.progress === 1 && f.localExists !== false));
+  },
+  hasPendingSpecials: show => show.episodes.some(e => e.type === 1 && !e.watched),
+  singleMain, singleFeature, singleTarget, resolveEpisode,
   episodeDownloadTag,
   rssTorrentHash,
   rssEpisodeId,
@@ -1233,6 +1311,7 @@ module.exports = {
   Bangumi,
   QBittorrent,
   mergeFiles,
+  SINGLE_EPISODE_TASK_TAG,
 };
 
 return module.exports;})());
@@ -1774,14 +1853,8 @@ class AniLink extends Plugin {
   async refreshAndReopen() {
     return this.run(async () => {
       await this.refresh(true);
-      const leaves = [...this.app.workspace.getLeavesOfType(VIEW)];
-      for (const leaf of leaves) {
-        if (leaf.isDeferred) continue;
-        const drafts = leaf.view.reviewDrafts;
-        await leaf.setViewState({ type: "empty" });
-        await leaf.setViewState({ type: VIEW, active: true });
-        leaf.view.reviewDrafts = drafts;
-      }
+      const leaves = this.app.workspace.getLeavesOfType(VIEW);
+      this.redraw();
       if (!leaves.length) await this.open();
     });
   }
@@ -1833,11 +1906,9 @@ class AniLink extends Plugin {
       );
     }).open();
   }
-  async refresh(manual) {
+  async refreshAccount() {
     this.lastPoll = Date.now();
     await this.sync();
-    await this.persist();
-    if (manual) this.notify("refresh", "AniLink 刷新完成");
   }
   async markWatched(s, e, value) {
     s.localRevision = (s.localRevision || 0) + 1;
@@ -1904,6 +1975,9 @@ class AniLink extends Plugin {
       const read = () => ({
         customized: true,
         profile: sub.profile,
+        verifiedSubject: feed.value.trim() === sub.feed ? sub.verifiedSubject : undefined,
+        singleTargets: feed.value.trim() === sub.feed ? sub.singleTargets : undefined,
+        singleTitles: feed.value.trim() === sub.feed ? sub.singleTitles : undefined,
         addPaused: paused.value === "1",
         ignoreDays: Math.max(0, Number(ignoreDays.value) || 0),
         revisionPolicy: revisions.value === "default" ? undefined : revisions.value,
@@ -2224,7 +2298,7 @@ class AniLink extends Plugin {
             cid: x.cid,
             title: x.long_title || x.title,
           }))
-          .filter((x) => Number.isFinite(x.sort) && x.cid);
+          .filter((x) => x.cid && (Number.isFinite(x.sort) || x.title));
   }
 }
 class Connections extends PluginSettingTab {
@@ -2264,6 +2338,13 @@ AniLink.prototype.removeShow = function (s) {
 };
 AniLink.prototype.updateEpisodes = async function (s) {
   if (s.demo) return;
+  this.metadataRequests ||= new Map();
+  if (this.metadataRequests.has(s.id)) return this.metadataRequests.get(s.id);
+  const pending = this.loadEpisodeMetadata(s).finally(() => this.metadataRequests.delete(s.id));
+  this.metadataRequests.set(s.id, pending);
+  return pending;
+};
+AniLink.prototype.loadEpisodeMetadata = async function (s) {
   const [subject, rows] = await Promise.all([
     this.bgm().call(`/v0/subjects/${s.id}`),
     this.bgm().episodes(s.id),
@@ -2314,8 +2395,7 @@ AniLink.prototype.ensureBangumiAliases = function (show) {
     await this.persist();
   }).catch((error) => C.record(this.state, show.title + " · 保存 Bangumi 别名失败：" + error.message));
 };
-const baseRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
+AniLink.prototype.refreshMetadata = async function () {
   const canceled = this.state.shows.filter((s) => s.cancelRemotePending);
   if (canceled.length && this.state.settings.bgmToken)
     try {
@@ -2351,9 +2431,7 @@ AniLink.prototype.refresh = async function (manual) {
       s.metadataAttempt = Date.now() - 5 * 3600000;
     }
   }
-  await baseRefresh.call(this, manual);
-  await this.persist();
-  this.redraw();
+  await this.refreshAccount();
 };
 AniLink.prototype.addWish = async function (subject) {
   const existing = this.state.shows.find((s) => s.id === Number(subject.id));
@@ -2658,6 +2736,9 @@ AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
     Object.assign(show.subscription, { enabled: false, feed: "", group: "" });
     delete show.subscription.sourceGroup;
     delete show.subscription.profile;
+    delete show.subscription.singleTitles;
+    delete show.subscription.singleTargets;
+    delete show.subscription.verifiedSubject;
     delete show.subscription.backendId;
     await this.persist();
     onRemoved?.();
@@ -2686,20 +2767,63 @@ AniLink.prototype.subscriptionModal = function (s) {
       try {
         const sources = await this.findSources(s, query.value.trim());
         if (current !== gen) return;
-        output.empty();
         if (!sources.length) {
+          output.empty();
           output.createEl("p", {
             text: "暂无来源，试试其他译名。",
           });
           return;
         }
-        for (const source of sources)
-          for (const group of source.groups.filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group))) {
+        const groups = sources.flatMap((source) => source.groups)
+          .filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group));
+        const single = C.singleMain(s);
+        const ranked = [];
+        const episodesById = new Map(s.episodes.map((episode) => [episode.id, episode]));
+        for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
+          ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
+            const articles = await this.readFeed(group.feed).catch(() => null);
+            const kinds = new Set();
+            let number = 0;
+            let date = Infinity;
+            for (const article of articles || []) {
+              const explicit = C.rssEpisodeId(s, article);
+              const episode = single ? C.singleTarget(s, article) : explicit === undefined
+                ? C.resolveEpisode(s, article.title, null)
+                : episodesById.get(explicit);
+              if (!episode || (!single && episode.type !== 0)) continue;
+              if (single) kinds.add(episode.type === 0 ? "正片" : "SP");
+              const episodeNumber = single ? 1 : episode.ep || episode.sort;
+              const published = Date.parse(article.date);
+              if (episodeNumber > number) {
+                number = episodeNumber;
+                date = Infinity;
+              }
+              if (episodeNumber === number && Number.isFinite(published))
+                date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
+            }
+            return { group, articles, number, date, label: [...kinds].sort().reverse().join("+") };
+          })));
+        }
+        if (current !== gen) return;
+        output.empty();
+        if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
+        ranked.sort((a, b) => b.number - a.number || a.date - b.date);
+        for (const { group, articles: cachedArticles, number, date, label } of ranked) {
             const row = output.createDiv("al-result al-group-row");
             row.createEl("strong", { text: group.name });
+            row.createSpan({
+              cls: "al-group-episode",
+              text: number && single ? label : number ? `第 ${number} 集` : "—",
+              attr: { title: number ? "最新集数" : cachedArticles ? "暂无可识别集数" : "更新信息暂不可用" },
+            });
+            row.createSpan({
+              cls: "al-group-date",
+              text: Number.isFinite(date) ? C.formatDate(date, this.state.settings.dateFormat) : "—",
+              attr: { title: "更新日期" },
+            });
             button(row, "选择", () =>
               this.run(async () => {
-                const articles = await this.readFeed(group.feed);
+                const articles = cachedArticles ?? await this.readFeed(group.feed);
                 new Panel(this, `${group.name} · 选择版本`, (body, modal) => {
                   modal.modalEl.addClass("al-version-modal");
                   const enabled = select(body, "下载", "1", {
@@ -2708,15 +2832,20 @@ AniLink.prototype.subscriptionModal = function (s) {
                   });
                   const versions = body.createDiv("al-version-list");
                   const filtered = articles.filter((a) => {
+                    if (single && !C.singleTarget(s, a)) return false;
                     const search = s.sourceSearch || {};
                     return !(search.exclude && search.exclude.split(/[\s|]+/).some((word) => word.trim() && a.title.includes(word.trim())));
                   });
                   const profiles = C.releaseProfiles(filtered).filter((profile) => C.matchesSourceSearch(profile.tags, s.sourceSearch || {}));
                   if (!profiles.length)
                     body.createEl("p", {
-                      text: "该字幕组暂无资源，稍后重试。",
+                      text: single ? "该字幕组暂无可对应的正片或 SP。" : "该字幕组暂无资源，稍后重试。",
                     });
                   for (const profile of profiles) {
+                    const targets = single ? profile.rows.map(row => {
+                      const ep = C.singleTarget(s, row);
+                      return { title: row.title, id: ep.id, label: ep.type === 0 ? "正片" : "SP " + ep.sort };
+                    }) : [];
                     const box = versions.createDiv("al-version-card");
                     const info = box.createDiv("al-version-info");
                     const latest = profile.rows
@@ -2746,11 +2875,12 @@ AniLink.prototype.subscriptionModal = function (s) {
                       ),
                     ].sort((a, b) => a - b);
                     info.createEl("p", {
-                      text: episodes.length
+                      text: single ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
                         ? `${C.episodeRanges(episodes)}集 · RSS 共 ${profile.rows.length} 个资源 · Bangumi 共 ${s.total || "待确认"} 集`
                         : `RSS 共 ${profile.rows.length} 个资源 · 已识别 0 集 · Bangumi 共 ${s.total || "待确认"} 集`,
                       cls: "al-muted",
                     });
+                    if (single) for (const row of targets) info.createEl("p", { text: row.label + " · " + row.title, cls: "al-muted" });
                     button(
                       box,
                       "订阅",
@@ -2779,21 +2909,24 @@ AniLink.prototype.subscriptionModal = function (s) {
                             /S\d+E\d+/i.test(a.title),
                           );
                           if (
-                            !sample.length ||
+                            !single && (!sample.length ||
                             (absolute &&
                               local &&
                               eps[0].sort !== 1 &&
                               !typed) ||
-                            (!absolute && !local)
+                            (!absolute && !local))
                           )
                             throw Error(
                               "资源编号存在歧义，自动下载未启用。需要来源提供明确季数或连续编号。",
                             );
                           const numbering =
-                            typed || !absolute ? "local" : "absolute";
+                            single || typed || !absolute ? "local" : "absolute";
                           const sub = {
                             ...s.subscription,
                             feed: group.feed,
+                            verifiedSubject: s.id,
+                            singleTargets: single ? targets.map(({ title, id }) => ({ title, id })) : undefined,
+                            singleTitles: single ? profile.rows.map(row => row.title) : undefined,
                             keyword: "",
                             group: "",
                             quality:
@@ -2822,7 +2955,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                             profile: profile.tags,
                             sourceGroup: group.name,
                           };
-                          if (!sub.quality && !sub.language)
+                          if (!single && !sub.quality && !sub.language)
                             throw Error(
                               "此版本缺少可用于筛选的画质或语言，请使用高级 RSS 配置",
                             );
@@ -3195,6 +3328,12 @@ AniLink.prototype.rssReleaseHashes = async function (article) {
   this.rssMetainfo.set(url, pending);
   return pending;
 };
+function subscriptionEpisodeId(show, article) {
+  const explicit = C.rssEpisodeId(show, article);
+  if (explicit !== undefined) return explicit;
+  // Resolve release metadata only. The task must still match its torrent hash.
+  return C.resolveEpisode(show, article.title)?.id;
+}
 AniLink.prototype.rssFileBindings = async function (show, cached) {
   const feedUrl = show.subscription.feed;
   const matches = new Map();
@@ -3206,11 +3345,13 @@ AniLink.prototype.rssFileBindings = async function (show, cached) {
     this.rssBindingFeedCache.set(feedUrl, reading);
   }
   for (const article of [...rows, ...await reading.articles]) {
-    const episodeId = C.rssEpisodeId(show, article);
+    const episodeId = subscriptionEpisodeId(show, article);
     if (!episodeId) continue;
+    const singleEpisode = C.isSingleRelease(show, article.title, episodeId);
     for (const hash of await this.rssReleaseHashes(article)) {
-      if (!matches.has(hash)) matches.set(hash, new Set());
-      matches.get(hash).add(episodeId);
+      if (!matches.has(hash)) matches.set(hash, new Map());
+      const episodes = matches.get(hash);
+      episodes.set(episodeId, singleEpisode || episodes.get(episodeId) === true);
     }
   }
   return matches;
@@ -3239,16 +3380,8 @@ AniLink.prototype.readDownloadFiles = async function () {
   if (!Array.isArray(tasks) || this.disposed) return;
 
   const active = new Set(tasks.map((task) => task.hash));
-  const needsRss = new Set(tasks.flatMap((task) => {
-    const show = shows.get(task.category);
-    const hasEpisodeTag = (task.tags || "").split(",").some((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag.trim()));
-    return show?.subscription.feed && !hasEpisodeTag && !allFiles(show).some(
-      (file) => file.hash === task.hash && file.episodeId,
-    ) ? [task.category] : [];
-  }));
-  const feeds = needsRss.size ? await qb.call("rss/items?withData=true").catch(() => null) : null;
-  const rssBindings = new Map(await Promise.all([...needsRss].map(async (category) =>
-    [category, await this.rssFileBindings(shows.get(category), feeds?.[category])])));
+  const rssBindings = new Map();
+  let feeds;
   const completed = [];
   const imported = [];
   for (const show of shows.values()) {
@@ -3265,10 +3398,7 @@ AniLink.prototype.readDownloadFiles = async function () {
     const show = shows.get(task.category);
     const canClear = settings.clearCompletedTasks && !/checking|moving|allocating/i.test(task.state) &&
       (task.progress >= 1 || (task.state === "missingFiles" && task.completion_on > 0));
-    if (!show) {
-      if (canClear && !/^AniLink-\d+$/.test(task.category || "")) completed.push(task.hash);
-      continue;
-    }
+    if (!show) continue;
     try {
       if (!task.save_path || !C.isLocalPath(C.localPath(task.save_path, settings))) continue;
       const list = await qb.files(task.hash);
@@ -3276,9 +3406,31 @@ AniLink.prototype.readDownloadFiles = async function () {
       const unsafePath = list.some((file) => typeof file.name !== "string" || !file.name ||
         /^(?:[\\/]|[A-Za-z]:)/.test(file.name) || file.name.split(/[\\/]/).includes(".."));
       if (unsafePath) continue;
-      const candidates = new Set(torrentTaskHashes(task).flatMap((hash) =>
-        [...(rssBindings.get(task.category)?.get(hash) || [])]));
-      const identified = { ...task, rssEpisodeId: candidates.size === 1 ? candidates.values().next().value : undefined };
+      const videos = list.filter((file) => C.VIDEO.test(file.name));
+      const tags = (task.tags || "").split(",").map((tag) => tag.trim());
+      const hasEpisodeTag = tags.some((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
+      const boundIndexes = new Set(allFiles(show)
+        .filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index));
+      const identified = { ...task };
+      if (show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
+          (!hasEpisodeTag || (videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG)))) {
+        feeds ||= qb.call("rss/items?withData=true").catch(() => null);
+        if (!rssBindings.has(task.category)) {
+          rssBindings.set(task.category, this.rssFileBindings(show, (await feeds)?.[task.category]));
+        }
+        const releases = await rssBindings.get(task.category);
+        const candidates = new Map();
+        for (const hash of torrentTaskHashes(task)) {
+          for (const [id, singleEpisode] of releases.get(hash) || []) {
+            candidates.set(id, singleEpisode || candidates.get(id) === true);
+          }
+        }
+        if (candidates.size === 1) {
+          const [[id, singleEpisode]] = candidates;
+          identified.rssEpisodeId = id;
+          identified.rssSingleEpisode = singleEpisode;
+        }
+      }
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
       for (const file of files) {
         if (file.progress !== 1) { file.localExists = undefined; continue; }
@@ -3340,6 +3492,9 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   if (!hashes.length) throw Error("种子缺少有效的下载哈希");
   await this.ensureDownloader({ allowStart });
   const tag = C.episodeDownloadTag(s.id, ep.id);
+  const taskTags = C.isSingleRelease(s, article.title, ep.id)
+    ? `${tag},${C.SINGLE_EPISODE_TASK_TAG}`
+    : tag;
   const qb = this.qb();
   const saved = allFiles(s).filter((file) => file.hash && hashes.includes(file.hash.toLowerCase()));
   if (saved.some((file) => file.episodeId && file.episodeId !== ep.id)) throw Error("此资源已绑定到其他分集");
@@ -3352,7 +3507,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
     const tags = (existing.tags || "").split(",").map((value) => value.trim()).filter((value) => /^AniLink-\d+-Episode-\d+$/.test(value));
     if (tags.some((value) => value !== tag)) throw Error("此资源已绑定到其他分集");
     if (tags.includes(tag)) throw Error("此资源已在下载队列");
-    await qb.call("torrents/addTags", { hashes: existing.hash, tags: tag });
+    await qb.call("torrents/addTags", { hashes: existing.hash, tags: taskTags });
     await this.syncDownloadFiles();
     await this.persist();
     new Notice("此资源已在下载队列，已记录本集绑定");
@@ -3373,9 +3528,9 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   for (const [k, v] of Object.entries({
     savepath: folder,
     category: C.feedPath(s),
-    tags: tag,
-    paused: "false",
-    stopped: "false",
+    tags: taskTags,
+    paused: String(!allowStart && !!s.subscription.addPaused),
+    stopped: String(!allowStart && !!s.subscription.addPaused),
     ...(magnet ? { urls: url.href } : {}),
   }))
     chunks.push(
@@ -3417,7 +3572,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   if (!accepted) throw Error("下载器拒绝种子：" + response.text.slice(0, 100));
   C.record(this.state, `${s.title}：已开始下载本季第 ${ep.ep || ep.sort} 集`);
   await this.persist();
-  await this.refresh(false);
+  if (allowStart) await this.refresh(false);
   return folder;
 };
 AniLink.prototype.downloadEpisode = async function (s, e) {
@@ -3427,14 +3582,16 @@ AniLink.prototype.downloadEpisode = async function (s, e) {
   }
   const releases = (await this.readFeed(s.subscription.feed)).filter((article) => {
     const explicit = C.rssEpisodeId(s, article);
+    const target = subscriptionEpisodeId(s, article);
+    if ((s.subscription.singleTitles?.length || e.type === 1 || s.episodes.some(ep => ep.type === 1 && ep.id === target)) && target !== e.id) return false;
     return article.url && (explicit === undefined || explicit === e.id) &&
-      C.previewMatch(article.title, s.subscription, !explicit);
+      C.previewMatch(article.title, s.subscription, !explicit && e.type !== 1);
   });
   const suggested = releases.filter((article) =>
     (C.rssEpisodeId(s, article) || C.resolveEpisode(s, article.title)?.id) === e.id);
   if (!releases.length)
     throw Error("选定版本暂无这一集，可在订阅中更换字幕组或版本");
-  new Panel(this, `下载本季第 ${e.ep || e.sort} 集`, (el, m) => {
+  new Panel(this, e.type === 1 ? `下载 SP ${e.sort}` : `下载本季第 ${e.ep || e.sort} 集`, (el, m) => {
     el.createEl("p", { text: "保存到 " + this.state.settings.downloadRoot });
     const addRelease = (parent, row) =>
       button(parent, row.title, () =>
@@ -3643,36 +3800,24 @@ AniLink.prototype.backendModal = function () {
         new Notice("默认后端已保存");
       }),
     );
-    const result = el.createDiv();
-    button(
-      el,
-      "检测本机并导入连接",
-      () =>
-        this.run(async () => {
-          const connection = JSON.parse(
-            await fs.readFile(
-              "D:\\Application\\AniLink-services\\connection.json",
-              "utf8",
-            ),
-          );
-          const credentials = { ...connection };
-          delete credentials.defaultBackend;
-          Object.assign(this.state.settings, credentials);
-          await this.persist();
-          result.empty();
-          for (const [label, client] of [
-            ["ANI-RSS", this.ani()],
-            ["AutoBangumi", this.ab()],
-          ])
-            try {
-              await client.list();
-              result.createEl("p", { text: `${label} 已连接` });
-            } catch (e) {
-              result.createEl("p", { text: e.message });
-            }
-        }),
-      "mod-cta",
-    );
+    for (const [label, urlKey, tokenKey, fallback, connect] of [
+      ["ANI-RSS", "aniUrl", "aniKey", "http://127.0.0.1:7789", () => this.ani()],
+      ["AutoBangumi", "abUrl", "abToken", "http://127.0.0.1:7892", () => this.ab()],
+    ]) {
+      el.createEl("h3", { text: label });
+      const url = field(el, "服务地址", this.state.settings[urlKey] || fallback);
+      const token = field(el, label === "ANI-RSS" ? "API Key" : "API Token", this.state.settings[tokenKey], "password");
+      button(el, "保存并测试连接", () => this.run(async () => {
+        const address = new URL(url.value.trim() || fallback);
+        if (!["http:", "https:"].includes(address.protocol) || address.username || address.password || address.search || address.hash)
+          throw Error("请输入不含账号、查询参数或片段的 HTTP(S) 服务地址");
+        this.state.settings[urlKey] = C.baseUrl(address.href);
+        this.state.settings[tokenKey] = token.value.trim();
+        await this.persist();
+        await connect().list();
+        new Notice(label + " 连接正常");
+      }));
+    }
     button(el, "内嵌 ANI-RSS 完整管理页面", () =>
       this.webPanel(
         "ANI-RSS",
@@ -3684,22 +3829,6 @@ AniLink.prototype.backendModal = function () {
         "AutoBangumi",
         this.state.settings.abUrl || "http://127.0.0.1:7892",
       ),
-    );
-    button(el, "本机后台登录信息", () =>
-      this.run(async () => {
-        const c = JSON.parse(
-          await fs.readFile(
-            "D:\\Application\\AniLink-services\\credentials.json",
-            "utf8",
-          ),
-        );
-        new Panel(this, "本机后台账号", (body) => {
-          for (const [name, value] of Object.entries(c)) {
-            field(body, name + " 用户名", value.username);
-            field(body, name + " 密码", value.password, "password");
-          }
-        }).open();
-      }),
     );
     for (const s of this.state.shows.filter((s) => s.subscription.feed)) {
       const row = el.createDiv("al-result");
@@ -3919,7 +4048,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     .filter((e) => e.type === 0)
     .sort((a, b) => a.sort - b.sort);
   const watched = normal.filter((e) => e.watched).length,
-    ready = normal.filter(
+    ready = s.episodes.filter(
       (e) =>
         !e.watched &&
         e.files?.some((f) => f.progress === 1 && f.localExists !== false),
@@ -3939,7 +4068,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   const grid = body.createDiv("al-episode-grid");
   const selected =
     s.episodes.find((e) => e.id === this.episodeFocus) ||
-    normal.find(
+    s.episodes.find(
       (e) =>
         !e.watched &&
         e.files?.some((f) => f.progress === 1 && f.localExists !== false),
@@ -3950,6 +4079,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   let spGrid;
   if (special.length) {
     const details = body.createEl("details", { cls: "al-specials" });
+    details.open = special.includes(selected) || special.some(e => !e.watched && e.files?.some(f => f.progress === 1 && f.localExists !== false));
     details.createEl("summary", { text: `特别篇（${special.length}）` });
     spGrid = details.createDiv("al-episode-grid");
   }
@@ -3986,7 +4116,9 @@ Dashboard.prototype.renderDetail = function (el, s) {
           : e.files?.length
             ? e.files.every((f) => f.localExists === false)
               ? "文件缺失"
-              : "下载中"
+              : e.files.every((f) => f.downloadState === "stalledDL")
+                ? "下载停滞"
+                : "下载中"
             : unbroadcast
               ? "未播"
                 : airState === "unknown"
@@ -4048,7 +4180,8 @@ Dashboard.prototype.renderDetail = function (el, s) {
     );
     button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
   }
-  if (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length))
+  if (!e.watched && !e.files?.length && airState === "past" &&
+      (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length)))
     button(actions, "绑定未识别文件", () => p.mappingModal(s));
 };
 // Use stable subject IDs, not titles, for card metadata (different seasons can share titles).
@@ -4105,11 +4238,14 @@ AniLink.prototype.sync = function () {
   if (this.syncPromise) return this.syncPromise;
   this.syncPromise = (async () => {
     if (!this.state.settings.bgmToken) return;
+    const failed = new Set();
+    let failure = "";
     for (let pass = 0; pass < 5; pass++) {
-      const jobs = [...this.state.queue];
+      const jobs = this.state.queue.filter(job => !failed.has(job.showId));
       if (!jobs.length) break;
       for (const job of jobs) {
         if (this.disposed && !this.exitSyncRunning) return;
+        if (failed.has(job.showId) || !this.state.queue.includes(job)) continue;
         const version = job.revision,
           snapshot = JSON.parse(JSON.stringify(job));
         const subject = this.state.shows.find((s) => s.id === job.showId);
@@ -4139,8 +4275,11 @@ AniLink.prototype.sync = function () {
             };
           }
           this.state.lastPush = Date.now();
-          this.state.syncError = "";
+          this.state.syncError = failure;
         } catch (e) {
+          if (job.revision !== version) continue;
+          failed.add(job.showId);
+          failure = e.message;
           job.attempts++;
           job.error = e.message;
           window.clearTimeout(this.pushRetryTimer);
@@ -4155,7 +4294,7 @@ AniLink.prototype.sync = function () {
           this.register(() => window.clearTimeout(this.pushRetryTimer));
           this.state.syncError = e.message;
           await this.persist();
-          return;
+          continue;
         }
         await this.persist();
       }
@@ -4181,7 +4320,7 @@ AniLink.prototype.changeStatus = async function (s, status) {
   await this.persist();
   this.redraw();
   this.background("Bangumi 推送", () => this.sync());
-  if ([2, 4, 5].includes(status)) await this.pauseCompletedSubscription(s);
+  if ([4, 5].includes(status) || (status === 2 && !C.hasPendingSpecials(s))) await this.pauseCompletedSubscription(s);
 };
 AniLink.prototype.pauseCompletedSubscription = async function (s) {
   if (s.subscription.enabled) {
@@ -4276,8 +4415,7 @@ AniLink.prototype.resolveConflict = async function (s, remote) {
   await this.sync();
   this.redraw();
 };
-const controlRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
+AniLink.prototype.refreshMedia = async function () {
   const beforeReady = new Set(
     this.state.shows.flatMap((s) =>
       readyEpisodes(s).flatMap((e) =>
@@ -4285,7 +4423,8 @@ AniLink.prototype.refresh = async function (manual) {
       ),
     ),
   );
-  await controlRefresh.call(this, manual);
+  await this.syncDownloadFiles();
+  await this.scanLocalVideos();
   for (const s of this.state.shows) {
     for (const e of s.episodes)
       for (const f of e.files || []) {
@@ -4318,8 +4457,6 @@ AniLink.prototype.refresh = async function (manual) {
         ...new Set([...s.notifiedDownloads, ...fresh.map((f) => String(f.id))]),
       ].slice(-1000);
     }
-  await this.persist();
-  this.redraw();
 };
 const removeLocal = AniLink.prototype.removeShow;
 AniLink.prototype.removeShow = function (s) {
@@ -4570,19 +4707,19 @@ AniLink.prototype.markThrough = async function (s, target) {
   const completed = this.completeWatchedShow(s, target);
   for (const leaf of this.app?.workspace?.getLeavesOfType(VIEW) || []) {
     if (leaf.view.selected !== s.id) continue;
-    const next = s.episodes.filter((episode) => episode.type === 0 && episode.sort > target.sort && !episode.watched).sort((a, b) => a.sort - b.sort)[0];
+    const next = C.nextEpisode(s, target);
     if (next) leaf.view.episodeFocus = next.id;
     leaf.view.render();
   }
-  this.notify("progress", `已看到第 ${target.ep || target.sort} 集`);
+  this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
-  if (completed) await this.pauseCompletedSubscription(s);
+  if ((completed || (target.type === 1 && s.status === 2)) && !C.hasPendingSpecials(s)) await this.pauseCompletedSubscription(s);
   this.background("Bangumi 推送", () => this.sync());
   const cleanupMode = this.state.settings.cleanupMode ||
     (this.state.settings.cleanupAfterWatch === false ? "none" : "watched");
-  if (completed || cleanupMode !== "none")
-    this.queueWatchedCleanup(s, completed ? s.episodes : cleanupMode === "current" ? [target] : affected, completed);
-  C.record(this.state, `${s.title}：已看到第 ${target.ep || target.sort} 集`);
+  if (cleanupMode !== "none")
+    this.queueWatchedCleanup(s, cleanupMode === "current" ? [target] : s.episodes.filter(e => e.watched), completed);
+  C.record(this.state, `${s.title}：已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
 };
 AniLink.prototype.queueWatchedCleanup = function (show, episodes, completed = false) {
@@ -4626,6 +4763,40 @@ AniLink.prototype.removeEmptyShowFolder = async function (show) {
     if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
   }
 };
+AniLink.prototype.removeEmptyDownloadFolders = async function (show, files) {
+  const folders = new Set(files.filter((file) => !file.remotePath && C.isLocalPath(file.path))
+    .map((file) => path.dirname(path.resolve(file.path))));
+  if (!folders.size) return;
+  const downloadRoot = this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime");
+  const roots = [...await this.libraryDirectories(show), await this.showFolder(show, downloadRoot),
+    show.subscription?.savePath].filter((root) => root && C.isLocalPath(root))
+    .map((root) => path.resolve(root)).sort((a, b) => b.length - a.length);
+  const inside = (root, child) => {
+    const relative = path.relative(root, child);
+    return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+  };
+  for (let folder of folders) {
+    const root = roots.find((candidate) => C.mediaPathKey(candidate) === C.mediaPathKey(folder) || inside(candidate, folder));
+    if (!root || !inside(root, folder)) continue;
+    const realRoot = await fs.realpath(root).catch(() => null);
+    if (!realRoot) continue;
+    while (inside(root, folder)) {
+      try {
+        const [realFolder, stat] = await Promise.all([fs.realpath(folder), fs.lstat(folder)]);
+        if (!stat.isDirectory() ||
+            C.mediaPathKey(realFolder) !== C.mediaPathKey(path.resolve(realRoot, path.relative(root, folder)))) break;
+        await fs.rmdir(folder);
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          if (!["ENOTEMPTY", "EEXIST"].includes(error.code))
+            C.record(this.state, `${show.title} · 空目录清理失败：${error.message}`);
+          break;
+        }
+      }
+      folder = path.dirname(folder);
+    }
+  }
+};
 AniLink.prototype.localDanmakuTarget = async function (file) {
   if (process.platform === "win32" && this.localPlayerName() === "弹弹play")
     return file.path + ".anilink.xml";
@@ -4644,7 +4815,8 @@ async function pairedDanmakuPaths(file) {
   return paths;
 }
 AniLink.prototype.cleanupWatched = async function (s, episodes, completed = false) {
-  const watched = (episode) => episode.watched || completed;
+  if (this.state.settings.cleanupMode === "none") return;
+  const watched = (episode) => episode.watched && episodes.includes(episode);
   for (const episode of episodes.filter(watched)) {
     for (const file of [...(episode.files || [])]) {
       if (file.progress !== 1 || file.localExists === false || (file.hash && !file.localOnly)) continue;
@@ -4652,12 +4824,14 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
         const stat = await fs.stat(file.path).catch(() => null);
         if (C.localMediaIdentity(stat) !== file.localIdentity) continue;
       }
+      if (!watched(episode)) continue;
       if (file.remotePath) await this.deleteRemoteMedia(file);
       for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean)) {
         try { await fs.unlink(target); }
         catch (error) { if (error.code !== "ENOENT") throw error; }
       }
       episode.files = episode.files.filter((item) => item !== file);
+      await this.removeEmptyDownloadFolders(s, [file]);
       await this.persist();
     }
     // Remove the binding only after every local/remote file belonging to this
@@ -4734,6 +4908,7 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
           s.blockedTitles.push(f.taskTitle);
       await this.persist();
       if (s.subscription.feed) await qb.setRule(s);
+      if (group.some(f => !episodes.some(e => e.id === f.episodeId && watched(e)))) continue;
       if (this.state.settings.deleteTorrentWithFiles !== false) {
         await qb.delete(hash);
       } else {
@@ -4754,11 +4929,13 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
         }
         e.files = (e.files || []).filter((f) => f.hash !== hash);
       }
+      await this.removeEmptyDownloadFolders(s, group);
     } catch (e) {
       if (/HTTP 404/.test(e.message)) {
         const remaining = await qb.call("torrents/info?hashes=" + encodeURIComponent(hash));
         if (Array.isArray(remaining) && remaining.length === 0) {
           const roots = this.libraryRoots();
+          const removed = [];
           for (const media of group) {
             const root = roots.find((candidate) => {
               const relative = path.relative(candidate, path.resolve(media.path));
@@ -4780,7 +4957,9 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
             }
             if (media.taskTitle && !s.blockedTitles.includes(media.taskTitle)) s.blockedTitles.push(media.taskTitle);
             if (owner) { owner.files = owner.files.filter((file) => file !== media); if (!owner.files.length) delete owner.danmaku; }
+            removed.push(media);
           }
+          await this.removeEmptyDownloadFolders(s, removed);
           if (s.subscription.feed) await qb.setRule(s);
           C.record(this.state, `${s.title} · 已清理下载任务移除后遗留的视频与弹幕`);
           await this.persist();
@@ -4957,16 +5136,13 @@ AniLink.prototype.danmakuModal = function (s) {
     button(el, "保存并下载弹幕", () => this.run(() => save(true)), "mod-cta");
   }).open();
 };
-const refreshMapped = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  await refreshMapped.call(this, manual);
+AniLink.prototype.refreshMappedDanmaku = async function () {
   for (const s of this.state.shows.filter((s) =>
     s.episodes.some((e) => e.danmaku?.cid),
   )) {
     const r = await this.downloadMappedDanmaku(s);
     for (const error of r.errors) C.record(this.state, error);
   }
-  await this.persist();
 };
 AniLink.prototype.checkConnections = async function () {
   for (const [key, fn] of [
@@ -5724,14 +5900,6 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     }
   }
 };
-const diskRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  await diskRefresh.call(this, manual);
-  await this.syncDownloadFiles();
-  await this.scanLocalVideos();
-  await this.persist();
-  this.redraw();
-};
 AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true } = {}) {
   const exe = this.state.settings.qbExe;
   if(!exe) throw Error("请在连接配置中选择qBittorrent程序路径");
@@ -5767,7 +5935,8 @@ AniLink.prototype.waitForDownloader = async function () {
 };
 AniLink.prototype.prepareSchedulerScripts = async function (root) {
   for (const [name, content] of Object.entries(this.bundledSchedulerScripts))
-    await fs.writeFile(path.join(root, name), content, "utf8");
+    if (await fs.readFile(path.join(root, name), "utf8").catch(() => "") !== content)
+      await fs.writeFile(path.join(root, name), content, "utf8");
 };
 AniLink.prototype.runScheduler = async function (args = []) {
   const root = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir);
@@ -5777,7 +5946,8 @@ AniLink.prototype.runScheduler = async function (args = []) {
   if (!exe) throw Error("请先选择 qBittorrent 程序路径");
   await this.prepareSchedulerScripts(root);
   await fs.access(exe);
-  await fs.writeFile(config, JSON.stringify({ dataFile: this.deviceFile, deviceSettingsFile: this.deviceIdentityFile, exe, profile: this.state.settings.qbProfile || "" }), "utf8");
+  await fs.writeFile(config + ".tmp", JSON.stringify({ dataFile: this.deviceFile, deviceSettingsFile: this.deviceIdentityFile, exe, profile: this.state.settings.qbProfile || "" }), "utf8");
+  await fs.rename(config + ".tmp", config);
   const powerShell = path.join(process.env.SystemRoot || "C:/Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   await new Promise((resolve, reject) => {
     const child = execFile(powerShell, ["-NoProfile", "-WindowStyle", "Hidden", "-File", script, ...args], { windowsHide: true }, () => {});
@@ -5790,6 +5960,14 @@ AniLink.prototype.configureLoginScheduler = async function (enable, automatic = 
   const script = path.join(root, "install-scheduler.ps1");
   const exe = this.state.settings.qbExe;
   if (enable && !exe) throw Error("请先选择 qBittorrent 程序路径");
+  if (enable && automatic && process.env.LOCALAPPDATA) {
+    const folder = path.join(process.env.LOCALAPPDATA, "AniLink", "services");
+    const config = await fs.readFile(path.join(folder, "scheduler.json"), "utf8")
+      .then(text => JSON.parse(text.replace(/^\uFEFF/, ""))).catch(() => null);
+    if (config?.exe === exe && config.deviceSettingsFile === this.deviceIdentityFile &&
+        config.dataFile === this.deviceFile && config.profile === (this.state.settings.qbProfile || "") &&
+        await fs.readFile(path.join(folder, "download-scheduler.ps1"), "utf8").catch(() => "") === this.bundledSchedulerScripts["download-scheduler.ps1"]) return;
+  }
   await this.prepareSchedulerScripts(root);
   if (enable) await fs.access(exe);
   if (enable) this.state.settings.downloadMode = "once";
@@ -5906,9 +6084,9 @@ Dashboard.prototype.render = function () {
     const headTop = head.getBoundingClientRect().top;
     const cardTop =
       cards.getBoundingClientRect().top +
-      parseFloat(getComputedStyle(cards).paddingTop) -
+      parseFloat(window.getComputedStyle(cards).paddingTop) -
       extra;
-    const hs = getComputedStyle(head);
+    const hs = window.getComputedStyle(head);
     const rowHeights = hs.gridTemplateRows
       .split(" ")
       .map(parseFloat)
@@ -6120,7 +6298,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
   );
   this.confirm(
     "删除文件？",
-    `删除本集 ${files.length} 个视频及其绑定的弹幕 XML，保留观看记录。`,
+    `删除本集 ${files.length} 个视频及其绑定的弹幕 XML，并清理空的下载子文件夹。保留观看记录。`,
     () =>
       this.run(async () => {
         for (const file of files) {
@@ -6130,11 +6308,14 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
               throw Error("视频文件已变化，请刷新后再操作");
           }
         }
+        const removedTasks = new Set();
         for (const file of files) {
           if (this.state.settings.deleteTorrentWithFiles !== false && file.hash && !file.localOnly &&
-              !show.unmatched?.some((media) => media.hash === file.hash) &&
-              !show.episodes.some((other) => other.id !== episode.id && other.files?.some((media) => media.hash === file.hash)))
+              !removedTasks.has(file.hash) &&
+              allFiles(show).filter((media) => media.hash === file.hash).every((media) => files.includes(media))) {
             await this.qb().call("torrents/delete", { hashes: file.hash, deleteFiles: "false" });
+            removedTasks.add(file.hash);
+          }
           if (file.remotePath) await this.deleteRemoteMedia(file);
           for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean))
             await fs.unlink(target).catch((err) => {
@@ -6144,6 +6325,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
             show.blockedTitles.push(file.taskTitle);
         }
         episode.files = (episode.files || []).filter((f) => !files.includes(f));
+        await this.removeEmptyDownloadFolders(show, files);
         delete episode.danmaku;
         await this.persist();
         if (show.subscription.feed) {
@@ -6395,7 +6577,7 @@ Dashboard.prototype.render = function () {
       root.appendChild(probe);
       const gutter = probe.offsetWidth - probe.clientWidth;
       probe.remove();
-      const style = getComputedStyle(detail);
+      const style = window.getComputedStyle(detail);
       const right = detail.getBoundingClientRect().right -
         parseFloat(style.paddingRight || "0") -
         parseFloat(style.borderRightWidth || "0") - gutter;
@@ -6409,7 +6591,7 @@ Dashboard.prototype.render = function () {
     if (!body || !panel) return;
     const height =
       body.clientHeight -
-      parseFloat(getComputedStyle(body).paddingBottom || "0") -
+      parseFloat(window.getComputedStyle(body).paddingBottom || "0") -
       ((root.querySelector(".al-card") || body).getBoundingClientRect().top -
         body.getBoundingClientRect().top);
 
@@ -6646,6 +6828,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
   file.danmakuPath = target;
   file.danmakuOptions = danmakuOptions(this.state.settings, show, episode);
   file.danmakuMatchVersion = 3;
+  file.danmakuPreparedAt = Date.now();
   episode.danmaku = {
     ...episode.danmaku,
     sources,
@@ -6673,7 +6856,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
     this.danmakuResetPaths ||= new Set();
     this.danmakuResetPaths.add(target);
   }
-  const cached = episode.watched && file.danmakuMatchVersion === 3 && file.danmakuOptions === sourceOptions &&
+  const cached = (episode.watched || Date.now() - file.danmakuPreparedAt < 6 * 3600000) && file.danmakuMatchVersion === 3 && file.danmakuOptions === sourceOptions &&
     file.danmakuPath === target && await fs.access(target).then(() => true, () => false);
   let prepared;
   if (!cached) {
@@ -6721,7 +6904,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
         for (const next of show.episodes.filter((item) => item.type === 0 && !item.watched && item.sort > episode.sort)) {
           if (this.disposed) break;
           const media = next.files?.find((item) => item.path && item.progress === 1 && item.localExists !== false && !item.remotePath);
-          if (!media) continue;
+          if (!media || (media.danmakuOptions === danmakuOptions(this.state.settings, show, next) && Date.now() - media.danmakuPreparedAt < 6 * 3600000)) continue;
           try { await this.prepareUploaderDanmaku(show, next, media); }
           catch (error) { C.record(this.state, "预抓取弹幕：" + error.message); }
         }
@@ -6806,12 +6989,10 @@ AniLink.prototype.cleanupShow = async function (show, { allowStart = false } = {
 const lifecycleStatus = AniLink.prototype.changeStatus;
 AniLink.prototype.changeStatus = async function (show, status) {
   await lifecycleStatus.call(this, show, status);
-  if (Number(status) === 2) this.queueWatchedCleanup(show, show.episodes, true);
+  // Collection changes alone do not prove that any particular file was watched.
   if (Number(status) === 5) await this.cleanupShow(show, { allowStart: true });
 };
-const retryCleanupRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  const result = await retryCleanupRefresh.call(this, manual);
+AniLink.prototype.retryPendingCleanup = async function () {
   for (const show of this.state.shows.filter((s) => s.cleanupPending)) {
     try {
       await this.cleanupShow(show);
@@ -6819,7 +7000,6 @@ AniLink.prototype.refresh = async function (manual) {
       C.record(this.state, "番剧清理待重试：" + error.message);
     }
   }
-  return result;
 };
 AniLink.prototype.settingsModal = function () {
   new Panel(this, "连接配置", (el, modal) => {
@@ -7496,6 +7676,10 @@ Connections.prototype.display = function () {
       .addButton((b) => b.setButtonText("采用远端").onClick(() => p.run(() => p.resolveConflict(show, true))))
       .addButton((b) => b.setButtonText("保留本地").onClick(() => p.run(() => p.resolveConflict(show, false))));
 
+  new Setting(el).setName("追番后端")
+    .setDesc("配置 ANI-RSS 或 AutoBangumi 的服务地址和 API 凭据。")
+    .addButton((b) => b.setButtonText("配置").onClick(() => p.backendModal()));
+
   if (Platform.isDesktop) {
   heading("qBittorrent");
   text("WebUI 地址", "qbUrl");
@@ -7530,7 +7714,7 @@ Connections.prototype.display = function () {
   const polling = text("自动刷新 RSS 订阅（分钟）", "rssRefreshMinutes").row;
   polling.settingEl.hidden = s.autoRefresh === false;
   toggle("有 v2 版本自动替换未看视频", "rssUpgradeUnwatched", false);
-  toggle("自动清除已完成的任务", "clearCompletedTasks", false, "自动移除下载器中已完成的任务，保留已下载文件。");
+  toggle("自动清除已完成的任务", "clearCompletedTasks", false, "只移除 AniLink 已完成且已核对绑定的任务，保留视频和其他分类的任务。");
 
   heading("本地管理");
   const library = text("番剧库路径", "libraryRoot", "留空时默认使用 qBittorrent 下载目录。");
@@ -7714,6 +7898,7 @@ const DeviceModel = (()=>{const module={exports:{}};
 /** @template T @param {T} v @returns {T} */
 const clone = (v) => /** @type {T} */ (JSON.parse(JSON.stringify(v)));
 const deviceSettingKeys = [
+  "bgmToken", "aniUrl", "aniKey", "abUrl", "abToken",
   "qbUrl", "qbUser", "qbPassword", "qbExe", "qbProfile", "previousQbProxy",
   "downloadRoot", "libraryRoot", "extraLibraryRoots", "multiLibraryEnabled",
   "downloadMode", "idleMinutes", "wakeMinutes", "downloaderOnStartup", "clearCompletedTasks",
@@ -7866,7 +8051,12 @@ function apply(state, records, makeShow) {
     if (e) e[p[3]] = clone(r.value);
   }
 }
-module.exports = { project, merge, capture, apply, localSettings };
+function vaultSettings(settings) {
+  const copy = { ...settings };
+  for (const key of deviceSettingKeys) delete copy[key];
+  return copy;
+}
+module.exports = { vaultSettings, project, merge, capture, apply, localSettings };
 
 return module.exports;})();
 const deviceOnload = AniLink.prototype.onload;
@@ -7877,6 +8067,13 @@ AniLink.prototype.onload = async function () {
   this.legacyDeviceFile = path.join(localFolder, id + ".json");
   this.deviceIdentityFile = path.join(localFolder, id + ".device.json");
   this.deviceFile = path.join(base, this.manifest.dir, "data.json");
+  const writeIdentity = async settings => {
+    const temp = this.deviceIdentityFile + "." + crypto.randomBytes(8).toString("hex") + ".tmp";
+    try {
+      await fs.writeFile(temp, JSON.stringify({ deviceId: this.deviceId, settings }), { encoding: "utf8", mode: 0o600 });
+      await fs.rename(temp, this.deviceIdentityFile);
+    } finally { await fs.unlink(temp).catch(() => {}); }
+  };
   this.records = {};
   this.deviceBaseline = {};
   this.rawLoadData = this.loadData.bind(this);
@@ -7895,7 +8092,7 @@ AniLink.prototype.onload = async function () {
     this.deviceLocalSettings = identity?.settings;
     this.deviceLocalSettingsJSON = JSON.stringify(this.deviceLocalSettings);
     await fs.mkdir(localFolder, { recursive: true });
-    await fs.writeFile(this.deviceIdentityFile, JSON.stringify({ deviceId: this.deviceId, settings: this.deviceLocalSettings }), "utf8");
+    if (!identity?.deviceId) await writeIdentity(this.deviceLocalSettings);
     if (saved?.storage === "vault" && (!saved.state || !Array.isArray(saved.state.shows)))
       throw Error("AniLink 库内数据格式无效，已停止加载以免覆盖数据");
     const document = saved?.storage === "vault" ? saved : local;
@@ -7910,13 +8107,15 @@ AniLink.prototype.onload = async function () {
   this.saveData = async (data) => {
     const settings = DeviceModel.localSettings(data.settings);
     const settingsJSON = JSON.stringify(settings);
-    if (settingsJSON !== this.deviceLocalSettingsJSON) {
-      await fs.writeFile(this.deviceIdentityFile, JSON.stringify({ deviceId: this.deviceId, settings }), "utf8");
+    if (settingsJSON !== this.deviceLocalSettingsJSON || !this.deviceLocalSettings) {
+      await writeIdentity(settings);
+      this.deviceLocalSettings = settings;
       this.deviceLocalSettingsJSON = settingsJSON;
     }
     const after = DeviceModel.project(data);
     this.records = DeviceModel.capture(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
-    await this.rawSaveData({ version: 3, storage: "vault", records: this.records, state: data });
+    const vaultSettings = DeviceModel.vaultSettings(data.settings);
+    await this.rawSaveData({ version: 3, storage: "vault", records: this.records, state: { ...data, settings: vaultSettings } });
     this.deviceBaseline = after;
   };
   await deviceOnload.call(this);
@@ -8028,15 +8227,70 @@ AniLink.prototype.filterRulesModal = function () {
 };
 const settingsPlay = AniLink.prototype.play;
 AniLink.prototype.refreshRssSubscriptions = async function () {
+  if (this.rssRefreshPromise) return this.rssRefreshPromise;
+  this.rssRefreshPromise = this.refreshActiveFeeds().finally(() => { this.rssRefreshPromise = null; });
+  return this.rssRefreshPromise;
+};
+AniLink.prototype.refreshActiveFeeds = async function () {
+  let errors = 0;
   for (const show of this.state.shows.filter((item) => item.subscription?.enabled && item.subscription.feed)) {
     try {
-      await this.qb().call("rss/refreshItem", { itemPath: C.feedPath(show) });
-      if (this.installSubscription && (show.subscription.appliedRevisionPolicy !== C.revisionPolicy(this.state.settings, show.subscription)))
-        await this.installSubscription(show, show.subscription);
-      else if ((show.subscription.backend || this.state.settings?.defaultBackend || "native") === "native")
+      if ((show.subscription.backend || this.state.settings?.defaultBackend || "native") === "native") {
+        try { await this.queueTaggedRssEpisodes(show); }
+        catch (error) {
+          errors++;
+          C.record(this.state, show.title + " · RSS 读取失败：" + error.message);
+        }
+        if (!show.subscription.enabled || this.disposed) continue;
         await this.qb().setRule(show);
+      }
+      await this.qb().call("rss/refreshItem", { itemPath: C.feedPath(show) });
     }
-    catch (error) { C.record(this.state, `${show.title} · RSS 刷新失败：${error.message}`); }
+    catch (error) { errors++; C.record(this.state, `${show.title} · RSS 刷新失败：${error.message}`); }
+  }
+  return errors;
+};
+AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
+  if (this.taggedRssQueue?.has(show.id)) return;
+  this.taggedRssQueue ||= new Set();
+  this.taggedRssQueue.add(show.id);
+  try {
+    const sub = show.subscription;
+    const rows = await this.readFeed(sub.feed);
+    if (sub !== show.subscription || !sub.enabled || this.disposed) return;
+    if (sub.singleTitles?.length && C.singleMain(show)) {
+      // Keep earlier releases for hash recovery when they age out of the feed.
+      const titles = new Set(sub.singleTitles);
+      for (const row of rows) {
+        const target = C.singleTarget(show, row);
+        if (!titles.has(row.title) && target &&
+            C.previewMatch(row.title, { ...sub, singleTitles: [row.title] })) {
+          titles.add(row.title);
+          (sub.singleTargets ||= []).push({ title: row.title, id: target.id });
+        }
+      }
+      sub.singleTitles = [...titles];
+    }
+    if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
+    const queued = new Set();
+    for (const article of [...rows].sort((a,b) => C.revisionNumber(b.title) - C.revisionNumber(a.title))) {
+      if (!sub.enabled || sub !== show.subscription || this.disposed) break;
+      if (show.blockedTitles?.includes(article.title)) continue;
+      const id = subscriptionEpisodeId(show, article);
+      const episode = id && show.episodes.find((item) => item.id === id && (item.type === 0 || (item.type === 1 && (sub.singleTitles?.length || sub.verifiedSubject === show.id || C.rssEpisodeId(show, article) === id))));
+      if (!article.url || !episode || episode.watched || episode.files?.some((file) => file.localExists !== false) ||
+          queued.has(id) || !C.previewMatch(article.title, sub, false)) continue;
+      const number = sub.singleTitles?.length ? 1 : sub.numbering === "absolute" ? episode.sort : episode.ep || episode.sort;
+      if (episode.type === 0 && (number < Number(sub.start || 1) || number > Number(sub.end || 999))) continue;
+      try {
+        await this.downloadRelease(show, article, false, id);
+        queued.add(id);
+      } catch (error) {
+        C.record(this.state, `${show.title} · RSS 入队失败：${error.message}`);
+      }
+    }
+  } finally {
+    this.taggedRssQueue.delete(show.id);
   }
 };
 AniLink.prototype.focusLocalPlayer = async function () {
@@ -8114,7 +8368,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
       let url = show.biliOfficialUrl;
       if (!url) {
         const names = C.biliNames(show, false);
-        const queries = [...new Set([show.title === "异世界舅舅" ? "奇幻世界舅舅" : show.title, ...names])];
+        const queries = names;
         const normalize = (value) => String(value).replace(/<[^>]*>/g, "").replace(/[（(]?[仅僅]限.*$/, "").normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
         for (const query of queries) {
           try {
@@ -8133,7 +8387,8 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
       if (url) {
         const rows = await this.biliSource(url);
         const number = show.episodes.filter((item) => item.type === 0).sort((a, b) => a.sort - b.sort).findIndex((item) => item.id === episode.id) + 1;
-        const matches = rows.filter((item) => item.sort === number);
+        const matches = episode.type === 0 ? rows.filter(item => item.sort === number)
+          : rows.filter(item => episode.title?.length >= 3 && item.title?.trim() === episode.title.trim());
         const match = matches.length === 1 ? matches[0] : null;
         if (match) {
           const response = await this.http.request("https://comment.bilibili.com/" + match.cid + ".xml");
@@ -8159,6 +8414,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
           file.danmakuPath = target;
           file.danmakuOptions = danmakuOptions(this.state.settings, show, episode);
           file.danmakuMatchVersion = 3;
+          file.danmakuPreparedAt = Date.now();
           this.danmakuResetPaths?.delete(target);
           episode.danmaku = { ...episode.danmaku, cid: match.cid, official: true, cuts, xmlPath: target, biliMatchedAt: Date.now() };
           await this.persist();
@@ -8188,71 +8444,113 @@ AniLink.prototype.applyRssDefaults = async function () {
 };
 
 const settingsInstallSubscription = AniLink.prototype.installSubscription;
-AniLink.prototype.installSubscription = async function (show, sub) {
+AniLink.prototype.prepareRevisions = async function (show, sub, feedRows) {
   const policy = C.revisionPolicy(this.state.settings, sub);
   if (policy === "standard") { sub.supersededTitles = []; for (const episode of show.episodes) delete episode.pendingRevision; }
   if (sub.enabled && ["latest", "upgrade"].includes(policy)) {
-    const rows = await this.readFeed(sub.feed);
+    const rows = feedRows || await this.readFeed(sub.feed);
     const latest = new Map();
     for (const row of rows.filter((row) => C.previewMatch(row.title, { ...sub, supersededTitles: [] }))) {
       const explicit = C.rssEpisodeId(show, row);
-      const episode = explicit ? show.episodes.find((item) => item.id === explicit) : C.resolveEpisode(show, row.title);
+      if (explicit === null) continue;
+      const episode = explicit ? show.episodes.find((item) => item.id === explicit) : C.resolveEpisode({ ...show, subscription: sub }, row.title);
       if (!episode || episode.watched) continue;
-      const revision = Number(row.title.match(/\d+v(\d+)/i)?.[1] || 1);
+      const revision = C.revisionNumber(row.title);
       const previous = latest.get(episode.id);
       if (!previous || revision > previous.revision) latest.set(episode.id, { row, revision });
     }
     sub.supersededTitles = rows.filter((row) => {
-      const episodeId = C.rssEpisodeId(show, row) || C.resolveEpisode(show, row.title)?.id;
+      const episodeId = C.rssEpisodeId(show, row) || C.resolveEpisode({ ...show, subscription: sub }, row.title)?.id;
       const best = latest.get(episodeId);
-      return best && Number(row.title.match(/\d+v(\d+)/i)?.[1] || 1) < best.revision;
+      return best && C.revisionNumber(row.title) < best.revision;
     }).map((row) => row.title);
     if (policy === "upgrade") {
       for (const [episodeId, best] of latest) {
         const episode = show.episodes.find((episode) => episode.id === episodeId);
-        const old = new Set((episode.files || []).filter((file) => file.hash && Number((file.taskTitle || file.name).match(/\d+v(\d+)/i)?.[1] || 1) < best.revision).map((file) => file.hash));
+        const old = new Set((episode.files || []).filter((file) => file.hash && C.revisionNumber(file.taskTitle || file.name) < best.revision).map((file) => file.hash));
         if (!old.size) continue;
         const replacementHashes = await this.rssReleaseHashes(best.row);
         if (!replacementHashes.length) continue;
         for (const hash of old) {
           if (show.episodes.some((other) => other.id !== episodeId && other.files?.some((file) => file.hash === hash))) continue;
-          episode.pendingRevision = { hash, title: best.row.title, replacementHashes };
+          if (!replacementHashes.includes(hash.toLowerCase())) {
+            episode.pendingRevision = { hash, title: best.row.title, replacementHashes };
+            break;
+          }
         }
       }
     }
   }
-  const result = await settingsInstallSubscription.call(this, show, sub);
   sub.appliedRevisionPolicy = policy;
+};
+AniLink.prototype.installSubscription = async function (show, sub) {
+  await this.prepareRevisions(show, sub);
+  const result = await settingsInstallSubscription.call(this, show, sub);
   return result;
 };
-const revisionRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  const result = await revisionRefresh.call(this, manual);
+const revisionRefresh = async function (manual) {
+  await this.refreshMetadata();
+  if (manual && this.state.shows.some(show => show.subscription?.enabled && show.subscription.feed)) {
+    try { await this.qb().call("app/version"); }
+    catch { return "本地刷新完成，下载器未连接，已跳过 RSS"; }
+    const errors = await this.refreshRssSubscriptions();
+    if (errors) return "刷新完成，" + errors + " 个 RSS 订阅异常，请查看日志";
+  }
+  return "AniLink 刷新完成";
+};
+AniLink.prototype.refresh = function (manual) {
+  if (this.activeRefresh) {
+    if (!manual || this.refreshIsManual) return this.activeRefresh;
+    return this.activeRefresh.then(() => this.refresh(true));
+  }
+  this.refreshIsManual = manual;
+  this.activeRefresh = this.runRefresh(manual).finally(() => { this.activeRefresh = null; });
+  return this.activeRefresh;
+};
+AniLink.prototype.runRefresh = async function (manual) {
+  const message = await revisionRefresh.call(this, manual);
+  await this.refreshMedia();
+  await this.refreshMappedDanmaku();
+  await this.retryPendingCleanup();
+  await this.retireRevisions();
+  await this.persist();
+  this.redraw();
+  if (manual) this.notify("refresh", message);
+};
+AniLink.prototype.retireRevisions = async function () {
   for (const show of this.state.shows) {
     for (const episode of show.episodes.filter((episode) => C.revisionPolicy(this.state.settings, show.subscription) === "upgrade" && !episode.watched && episode.pendingRevision)) {
       const pending = episode.pendingRevision;
-      if (!(episode.files || []).some((file) => file.progress === 1 && file.localExists === true &&
-        file.hash !== pending.hash && pending.replacementHashes?.includes(file.hash?.toLowerCase()))) continue;
+      const replacements = (episode.files || []).filter((file) => file.progress === 1 && file.localExists === true &&
+        file.hash !== pending.hash && pending.replacementHashes?.includes(file.hash?.toLowerCase()));
+      if (!replacements.length || !show.subscription.enabled) continue;
       if ([...(show.unmatched || []), ...show.episodes.filter((other) => other.id !== episode.id).flatMap((other) => other.files || [])]
         .some((file) => file.hash === pending.hash)) continue;
-      await this.qb().delete(pending.hash);
-      episode.files = episode.files.filter((file) => file.hash !== pending.hash);
+      const old = episode.files.filter(file => file.hash === pending.hash);
+      if (!old.length || old.some(file => file.progress !== 1 || file.remotePath || file.localExists === false)) continue;
+      // Retire only the exact old media, never an entire unverified torrent.
+      if (old.some(file => !file.localIdentity || !file.path)) continue;
+      if (old.length !== replacements.length || replacements.some(file => !file.localIdentity || !file.path ||
+        old.some(previous => previous.localIdentity === file.localIdentity || C.mediaPathKey(previous.path) === C.mediaPathKey(file.path)))) continue;
+      const safe = await Promise.all([...old, ...replacements].map(async file =>
+        C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) === file.localIdentity));
+      if (!safe.every(Boolean) || episode.watched || episode.pendingRevision !== pending) continue;
+      if (old.some(file => !file.localOnly)) {
+        const list = await this.qb().files(pending.hash);
+        if (!list?.length || list.some(row => C.VIDEO.test(row.name) && !old.some(file => file.index === row.index && file.name === row.name))) continue;
+        await this.qb().call("torrents/delete", { hashes: pending.hash, deleteFiles: "false" });
+      }
+      for (const file of old) {
+        if (episode.watched || C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
+        await fs.unlink(file.path);
+        episode.files = episode.files.filter(item => item !== file);
+      }
+      if (episode.files.some(file => file.hash === pending.hash)) continue;
       delete episode.pendingRevision;
       await this.persist();
     }
   }
-  if (!this.state.settings.autoRefresh) return result;
-  if (Date.now() - (this.lastRevisionCheck || 0) < 600000) return result;
-  this.lastRevisionCheck = Date.now();
-  for (const show of this.state.shows.filter((show) => show.subscription.enabled && (["latest", "upgrade"].includes(C.revisionPolicy(this.state.settings, show.subscription)) || show.subscription.appliedRevisionPolicy !== C.revisionPolicy(this.state.settings, show.subscription)))) {
-    try {
-      await this.qb().call("app/version");
-      await this.installSubscription(show, show.subscription);
-      await this.persist();
-    }
-    catch (error) { C.record(this.state, "订阅更新检查失败：" + error.message); }
-  }
-  return result;
+
 };
 
 const settingsOpenWebsite = AniLink.prototype.openWebsite;
@@ -8278,7 +8576,7 @@ const settingsOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await settingsOnload.call(this);
   this.background("启动分集资料", async () => {
-    for (const show of this.state.shows.filter((item) => item.status === 1 || item.status === 3)) {
+    for (const show of this.state.shows.filter((item) => (item.status === 1 || item.status === 3) && Date.now() - (item.metadataAt || 0) > 6 * 3600000)) {
       try { await this.updateEpisodes(show); }
       catch (error) { C.record(this.state, `${show.title} · 启动分集资料更新失败：${error.message}`); }
     }
@@ -8372,7 +8670,7 @@ AniLink.prototype.officialCuts = async function (show, episode, sourceCid) {
   try {
     if (!this.aniclipCache.has(quarter)) this.aniclipCache.set(quarter, await this.http.json("https://aniclip.xrzyun.eu.org/timeline/" + quarter + ".json"));
     const document = this.aniclipCache.get(quarter);
-    const names = [show.title, show.name, ...(show.title === "异世界舅舅" ? ["奇幻世界舅舅"] : [])];
+    const names = C.biliNames(show);
     const entry = Object.values(document.data?.[quarter] || {}).find((item) => item && names.includes(item.title));
     const seconds = (value) => String(value || "").split(":").reduce((total, part) => total * 60 + Number(part), 0);
     const cuts = [];
@@ -8454,6 +8752,7 @@ class MobileAniLink extends AniLink {
     }
     const after = DeviceModel.project(state);
     const records = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
+    state.settings = DeviceModel.vaultSettings(state.settings);
     const document = { version: 3, storage: "vault", records, state };
     await this.saveData(document);
     this.document = document;
@@ -8565,7 +8864,7 @@ class MobileAniLink extends AniLink {
     this.completeWatchedShow(show, target);
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) {
       if (leaf.view.selected !== show.id) continue;
-      leaf.view.episodeFocus = show.episodes.filter((episode) => episode.type === 0 && episode.sort > target.sort && !episode.watched).sort((a, b) => a.sort - b.sort)[0]?.id || target.id;
+      leaf.view.episodeFocus = C.nextEpisode(show, target)?.id || target.id;
       leaf.view.render();
     }
     this.redraw();
@@ -8759,7 +9058,7 @@ class MobileDashboard extends Dashboard {
     el.querySelectorAll(".al-section-subscription,.al-inline-subscription,.al-subscription-strip").forEach((node) => node.remove());
     const normal = show.episodes.filter((episode) => episode.type === 0).sort((a, b) => a.sort - b.sort);
     const selected = show.episodes.find((episode) => episode.id === this.episodeFocus)
-      || normal.find((episode) => !episode.watched && this.p.state.settings.remoteEnabled && episode.files?.some((file) => file.remotePath && file.localExists !== false))
+      || show.episodes.find((episode) => !episode.watched && this.p.state.settings.remoteEnabled && episode.files?.some((file) => file.remotePath && file.localExists !== false))
       || normal.find((episode) => !episode.watched) || normal.at(-1);
     const remoteFiles = (selected?.files || []).filter((file) => file.remotePath && file.localExists !== false);
     if (!this.p.state.settings.remoteEnabled) {
@@ -8773,7 +9072,7 @@ class MobileDashboard extends Dashboard {
       }
     }
     for (const label of el.querySelectorAll(".al-episode-tile span"))
-      if (["未下载", "文件缺失", "下载中"].includes(label.textContent)) label.textContent = "未看";
+      if (["未下载", "文件缺失", "下载中", "下载停滞"].includes(label.textContent)) label.textContent = "未看";
     if (!show.progressAt && !show.mobileLoading && this.p.state.settings.bgmToken) {
       show.mobileLoading = true;
       this.p.background("读取分集 " + show.id, async () => {
@@ -8968,4 +9267,4 @@ AniLink.prototype.bundledAudioScript = "\"\"\"Estimate target_time = source_time
 
 AniLink.prototype.bundledFocusScript = "param([string]$Executable)\n$ErrorActionPreference = 'Stop'\nAdd-Type -AssemblyName System.Windows.Forms\nAdd-Type @'\nusing System;\nusing System.Runtime.InteropServices;\npublic static class AniLinkPlayerWindow {\n  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr window, int command);\n  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr window);\n  [DllImport(\"user32.dll\")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);\n}\n'@\nfor ($attempt = 0; $attempt -lt 30; $attempt++) {\n  $player = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Executable -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1\n  if ($player) {\n    $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea\n    [AniLinkPlayerWindow]::ShowWindow($player.MainWindowHandle, 9) | Out-Null\n    [AniLinkPlayerWindow]::SetWindowPos($player.MainWindowHandle, [IntPtr]::Zero, $area.X, $area.Y, $area.Width, $area.Height, 0x0040) | Out-Null\n    [AniLinkPlayerWindow]::SetForegroundWindow($player.MainWindowHandle) | Out-Null\n    break\n  }\n  Start-Sleep -Milliseconds 250\n}\n";
 
-AniLink.prototype.bundledSchedulerScripts = {"download-scheduler.ps1":"param([switch]$InspectOnly, [switch]$Once, [switch]$ManageRunning, [string]$ConfigPath = (Join-Path $PSScriptRoot 'scheduler.json'))\n$ErrorActionPreference = 'Stop'\n$taskRoot = Split-Path -Parent ([IO.Path]::GetFullPath($ConfigPath))\n$taskMutex = [Threading.Mutex]::new($false, 'Local\\AniLinkDownloadScheduler')\nif (-not $InspectOnly) {\n try { $schedulerAcquired = $taskMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $schedulerAcquired = $true }\n if (-not $schedulerAcquired) { $taskMutex.Dispose(); exit }\n}\n$owned = $false\n$idleSince = $null\n$nextStart = [datetime]::MinValue\n$startedAt = [datetime]::MinValue\n$refreshed = $false\ntry {\n do {\n  try {\n   $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json\n   $document = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json\n   $settings = if ($document.state) { $document.state.settings } else { $document.settings }\n   if (-not $settings) { throw 'AniLink settings document is missing.' }\n   if ($config.deviceSettingsFile -and (Test-Path -LiteralPath $config.deviceSettingsFile)) {\n    $device = Get-Content -LiteralPath $config.deviceSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json\n    foreach ($entry in $device.settings.PSObject.Properties) { $settings | Add-Member -MemberType NoteProperty -Name $entry.Name -Value $entry.Value -Force }\n   }\n   $mode = if ($Once) { 'once' } else { $settings.downloadMode }\n   if ($mode -eq 'off' -or -not $mode) { break }\n   $wake = [Math]::Max(5, [int]$settings.wakeMinutes)\n   $idle = [Math]::Min(120, [Math]::Max(1, [int]$settings.idleMinutes))\n   $running = @(Get-CimInstance Win32_Process -Filter \"Name='qbittorrent.exe'\" | Where-Object { $_.ExecutablePath -eq $config.exe })\n   if ($InspectOnly) {\n    @{ mode=$mode; running=($running.Count -gt 0); wakeMinutes=$wake; idleMinutes=$idle; startup=(Test-Path -LiteralPath \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AniLink-downloads.lnk\") } | ConvertTo-Json -Compress\n    break\n   }\n    if (($ManageRunning -or $Once) -and $running.Count -and -not $owned) { $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false }\n    if (-not $running.Count -and (Get-Date) -ge $nextStart) {\n    $args = @('--no-splash')\n    if ($config.profile) { $args = @(\"--profile=$($config.profile)\") + $args }\n    Start-Process -FilePath $config.exe -ArgumentList $args -WindowStyle Minimized\n    $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false\n   }\n   if ($owned) {\n    $root = $settings.qbUrl.TrimEnd('/')\n    $uri = [uri]$root\n    if ($uri.Host -notin @('127.0.0.1', 'localhost', '::1')) { throw 'Local scheduler requires loopback qBittorrent.' }\n    Invoke-WebRequest -Uri \"$root/api/v2/auth/login\" -Method Post -Body @{username=$settings.qbUser; password=$settings.qbPassword} -SessionVariable qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     if (-not $refreshed) {\n      $feeds = Invoke-RestMethod -Uri \"$root/api/v2/rss/items\" -WebSession $qbSession -TimeoutSec 20\n      foreach ($feed in $feeds.PSObject.Properties) { if ($feed.Name -like 'AniLink*') { Invoke-WebRequest -Uri \"$root/api/v2/rss/refreshItem\" -Method Post -Body @{itemPath=$feed.Name} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null } }\n      $refreshed = $true\n     }\n    $tasks = Invoke-RestMethod -Uri \"$root/api/v2/torrents/info\" -WebSession $qbSession -TimeoutSec 20\n    if ($settings.clearCompletedTasks) {\n     # AniLink imports its own tasks before clearing them, including when Obsidian was closed.\n     $completed = @($tasks | Where-Object {\n      $_.category -notmatch '^AniLink-\\d+$' -and\n      $_.state -notmatch 'checking|moving|allocating' -and\n      ($_.progress -ge 1 -or ($_.state -eq 'missingFiles' -and $_.completion_on -gt 0))\n     })\n     if ($completed.Count) {\n      $hashes = ($completed | ForEach-Object { $_.hash }) -join '|'\n      Invoke-WebRequest -Uri \"$root/api/v2/torrents/delete\" -Method Post -Body @{hashes=$hashes;deleteFiles='false'} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     }\n    }\n    # Missing, errored and stopped tasks cannot make download progress.\n    $pending = @($tasks | Where-Object {\n     $_.state -match 'checking|moving|allocating' -or\n     ($_.progress -lt 1 -and $_.state -notmatch 'missing|error|paused|stopped')\n    })\n    if ($pending.Count) { $idleSince = $null }\n    elseif (-not $idleSince) { $idleSince = Get-Date }\n    if (($mode -eq 'once' -or $mode -eq 'cycle') -and $idleSince -and ((Get-Date)-$idleSince).TotalMinutes -ge $idle -and ((Get-Date)-$startedAt).TotalMinutes -ge $idle) {\n     Invoke-WebRequest -Uri \"$root/api/v2/app/shutdown\" -Method Post -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     $owned = $false; $idleSince = $null\n     if ($mode -eq 'once') {\n      @{checked=(Get-Date).ToString('o');mode=$mode;ownsDownloader=$false;pendingDownloads=0;state='idle-exit';error=$null} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n      break\n     }\n     $nextStart = (Get-Date).AddMinutes($wake)\n    }\n   }\n   @{checked=(Get-Date).ToString('o');mode=$mode;ownsDownloader=$owned;idleSince=($idleSince);pendingDownloads=$pending.Count;nextStart=$nextStart.ToString('o');error=$null} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n  } catch {\n   $idleSince = $null\n   if ($InspectOnly) { throw }\n   @{checked=(Get-Date).ToString('o');error=$_.Exception.Message} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n  }\n  if (-not $InspectOnly) { Start-Sleep -Seconds 15 }\n  } while (-not $InspectOnly)\n} finally {\n if (-not $InspectOnly) { $taskMutex.ReleaseMutex() }\n $taskMutex.Dispose()\n}\n","install-scheduler.ps1":"param(\n [string]$PluginDataPath,\n [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'AniLink\\services'),\n [string]$QbExe,\n [string]$QbProfile = '',\n [string]$DeviceSettingsPath = '',\n [switch]$Uninstall\n)\n$ErrorActionPreference = 'Stop'\n$startup = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AniLink-downloads.lnk'\nif ($Uninstall) {\n if (Test-Path -LiteralPath $startup) { Remove-Item -LiteralPath $startup }\n Write-Output 'AniLink login startup shortcut removed; downloads and files were not changed.'\n exit\n}\nif (-not $PluginDataPath -or -not (Test-Path -LiteralPath $PluginDataPath -PathType Leaf)) { throw 'A configured AniLink data.json path is required.' }\n$dataDocument = Get-Content -LiteralPath $PluginDataPath -Raw -Encoding UTF8 | ConvertFrom-Json\nif (-not $dataDocument.state.settings -and -not $dataDocument.settings) { throw 'The selected data document has no AniLink settings.' }\nif (-not (Test-Path -LiteralPath $QbExe -PathType Leaf)) { throw 'qBittorrent executable does not exist.' }\nif ($DeviceSettingsPath -and -not (Test-Path -LiteralPath $DeviceSettingsPath -PathType Leaf)) { throw 'AniLink device settings file does not exist.' }\nNew-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null\n$target = Join-Path $InstallRoot 'download-scheduler.ps1'\nif ([IO.Path]::GetFullPath($target) -ne [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'download-scheduler.ps1'))) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'download-scheduler.ps1') -Destination $target -Force }\nif ($QbProfile -and -not (Test-Path -LiteralPath $QbProfile -PathType Container)) { throw 'qBittorrent profile directory does not exist.' }\n@{dataFile=[IO.Path]::GetFullPath($PluginDataPath);deviceSettingsFile=if($DeviceSettingsPath){[IO.Path]::GetFullPath($DeviceSettingsPath)}else{''};exe=[IO.Path]::GetFullPath($QbExe);profile=if($QbProfile){[IO.Path]::GetFullPath($QbProfile)}else{''}} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallRoot 'scheduler.json') -Encoding UTF8\n$shell = New-Object -ComObject WScript.Shell\n$shortcut = $shell.CreateShortcut($startup)\n$shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'\n$shortcut.Arguments = \"-NoProfile -WindowStyle Hidden -File `\"$target`\" -Once\"\n$shortcut.WorkingDirectory = $InstallRoot\n$shortcut.WindowStyle = 7\n$shortcut.Save()\nWrite-Output 'AniLink login startup shortcut created; it takes effect at the next login.'\n"};
+AniLink.prototype.bundledSchedulerScripts = {"download-scheduler.ps1":"param([switch]$InspectOnly, [switch]$Once, [switch]$ManageRunning, [string]$ConfigPath = (Join-Path $PSScriptRoot 'scheduler.json'))\n$ErrorActionPreference = 'Stop'\n$taskRoot = Split-Path -Parent ([IO.Path]::GetFullPath($ConfigPath))\n$taskMutex = [Threading.Mutex]::new($false, 'Local\\AniLinkDownloadScheduler')\nif (-not $InspectOnly) {\n try { $schedulerAcquired = $taskMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $schedulerAcquired = $true }\n if (-not $schedulerAcquired) { $taskMutex.Dispose(); exit }\n}\n$owned = $false\n$idleSince = $null\n$nextStart = [datetime]::MinValue\n$startedAt = [datetime]::MinValue\n$refreshed = $false\ntry {\n do {\n  try {\n   $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json\n   if ($config.deviceSettingsFile -and (Test-Path -LiteralPath $config.deviceSettingsFile)) {\n    $settings = (Get-Content -LiteralPath $config.deviceSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json).settings\n   } else { $settings = $null }\n   if (-not $settings.qbUrl) {\n    $document = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json\n    $legacy = if ($document.state) { $document.state.settings } else { $document.settings }\n    if (-not $legacy) { throw 'AniLink settings document is missing.' }\n    if ($settings) {\n     foreach ($entry in $settings.PSObject.Properties) { $legacy | Add-Member -MemberType NoteProperty -Name $entry.Name -Value $entry.Value -Force }\n    }\n    $settings = $legacy\n   }\n   $mode = if ($Once) { 'once' } else { $settings.downloadMode }\n   if ($mode -eq 'off' -or -not $mode) { break }\n   $wake = [Math]::Max(5, [int]$settings.wakeMinutes)\n   $idle = [Math]::Min(120, [Math]::Max(1, [int]$settings.idleMinutes))\n   $running = @(Get-CimInstance Win32_Process -Filter \"Name='qbittorrent.exe'\" | Where-Object { $_.ExecutablePath -eq $config.exe })\n   if ($InspectOnly) {\n    @{ mode=$mode; running=($running.Count -gt 0); wakeMinutes=$wake; idleMinutes=$idle; startup=(Test-Path -LiteralPath \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AniLink-downloads.lnk\") } | ConvertTo-Json -Compress\n    break\n   }\n    if (($ManageRunning -or $Once) -and $running.Count -and -not $owned) { $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false }\n    if (-not $running.Count -and (Get-Date) -ge $nextStart) {\n    $args = @('--no-splash')\n    if ($config.profile) { $args = @(\"--profile=$($config.profile)\") + $args }\n    Start-Process -FilePath $config.exe -ArgumentList $args -WindowStyle Minimized\n    $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false\n   }\n   if ($owned) {\n    $root = $settings.qbUrl.TrimEnd('/')\n    $uri = [uri]$root\n    if ($uri.Host -notin @('127.0.0.1', 'localhost', '::1')) { throw 'Local scheduler requires loopback qBittorrent.' }\n    Invoke-WebRequest -Uri \"$root/api/v2/auth/login\" -Method Post -Body @{username=$settings.qbUser; password=$settings.qbPassword} -SessionVariable qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     if (-not $refreshed) {\n      $feeds = Invoke-RestMethod -Uri \"$root/api/v2/rss/items\" -WebSession $qbSession -TimeoutSec 20\n      foreach ($feed in $feeds.PSObject.Properties) { if ($feed.Name -like 'AniLink*') { Invoke-WebRequest -Uri \"$root/api/v2/rss/refreshItem\" -Method Post -Body @{itemPath=$feed.Name} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null } }\n      $refreshed = $true\n     }\n    $tasks = Invoke-RestMethod -Uri \"$root/api/v2/torrents/info\" -WebSession $qbSession -TimeoutSec 20\n    # Only the plugin can verify bindings and safely retire its own completed tasks.\n    # Missing, errored and stopped tasks cannot make download progress.\n    $pending = @($tasks | Where-Object {\n     $_.state -match 'checking|moving|allocating' -or\n     ($_.progress -lt 1 -and $_.state -notmatch 'missing|error|paused|stopped')\n    })\n    if ($pending.Count) { $idleSince = $null }\n    elseif (-not $idleSince) { $idleSince = Get-Date }\n    if (($mode -eq 'once' -or $mode -eq 'cycle') -and $idleSince -and ((Get-Date)-$idleSince).TotalMinutes -ge $idle -and ((Get-Date)-$startedAt).TotalMinutes -ge $idle) {\n     Invoke-WebRequest -Uri \"$root/api/v2/app/shutdown\" -Method Post -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     $owned = $false; $idleSince = $null\n     if ($mode -eq 'once') {\n      @{checked=(Get-Date).ToString('o');mode=$mode;ownsDownloader=$false;pendingDownloads=0;state='idle-exit';error=$null} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n      break\n     }\n     $nextStart = (Get-Date).AddMinutes($wake)\n    }\n   }\n   @{checked=(Get-Date).ToString('o');mode=$mode;ownsDownloader=$owned;idleSince=($idleSince);pendingDownloads=$pending.Count;nextStart=$nextStart.ToString('o');error=$null} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n  } catch {\n   $idleSince = $null\n   if ($InspectOnly) { throw }\n   @{checked=(Get-Date).ToString('o');error=$_.Exception.Message} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n  }\n  if (-not $InspectOnly) { Start-Sleep -Seconds 15 }\n  } while (-not $InspectOnly)\n} finally {\n if (-not $InspectOnly) { $taskMutex.ReleaseMutex() }\n $taskMutex.Dispose()\n}\n","install-scheduler.ps1":"param(\n [string]$PluginDataPath,\n [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'AniLink\\services'),\n [string]$QbExe,\n [string]$QbProfile = '',\n [string]$DeviceSettingsPath = '',\n [switch]$Uninstall\n)\n$ErrorActionPreference = 'Stop'\n$startup = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AniLink-downloads.lnk'\nif ($Uninstall) {\n if (Test-Path -LiteralPath $startup) { Remove-Item -LiteralPath $startup }\n Write-Output 'AniLink login startup shortcut removed; downloads and files were not changed.'\n exit\n}\nif (-not $PluginDataPath -or -not (Test-Path -LiteralPath $PluginDataPath -PathType Leaf)) { throw 'A configured AniLink data.json path is required.' }\n$settingsPath = if ($DeviceSettingsPath) { $DeviceSettingsPath } else { $PluginDataPath }\n$dataDocument = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json\nif (-not $dataDocument.state.settings -and -not $dataDocument.settings) { throw 'The selected data document has no AniLink settings.' }\nif (-not (Test-Path -LiteralPath $QbExe -PathType Leaf)) { throw 'qBittorrent executable does not exist.' }\nif ($DeviceSettingsPath -and -not (Test-Path -LiteralPath $DeviceSettingsPath -PathType Leaf)) { throw 'AniLink device settings file does not exist.' }\nNew-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null\n$target = Join-Path $InstallRoot 'download-scheduler.ps1'\nif ([IO.Path]::GetFullPath($target) -ne [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'download-scheduler.ps1'))) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'download-scheduler.ps1') -Destination $target -Force }\nif ($QbProfile -and -not (Test-Path -LiteralPath $QbProfile -PathType Container)) { throw 'qBittorrent profile directory does not exist.' }\n$configFile = Join-Path $InstallRoot 'scheduler.json'\n$tempFile = Join-Path $InstallRoot ([IO.Path]::GetRandomFileName())\n@{dataFile=[IO.Path]::GetFullPath($PluginDataPath);deviceSettingsFile=if($DeviceSettingsPath){[IO.Path]::GetFullPath($DeviceSettingsPath)}else{''};exe=[IO.Path]::GetFullPath($QbExe);profile=if($QbProfile){[IO.Path]::GetFullPath($QbProfile)}else{''}} | ConvertTo-Json | Set-Content -LiteralPath $tempFile -Encoding UTF8\nif (Test-Path -LiteralPath $configFile) { [IO.File]::Replace($tempFile, $configFile, \"$configFile.bak\") }\nelse { [IO.File]::Move($tempFile, $configFile) }\n$shell = New-Object -ComObject WScript.Shell\n$shortcut = $shell.CreateShortcut($startup)\n$shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'\n$shortcut.Arguments = \"-NoProfile -WindowStyle Hidden -File `\"$target`\" -Once\"\n$shortcut.WorkingDirectory = $InstallRoot\n$shortcut.WindowStyle = 7\n$shortcut.Save()\nWrite-Output 'AniLink login startup shortcut created; it takes effect at the next login.'\n"};

@@ -185,36 +185,24 @@ AniLink.prototype.backendModal = function () {
         new Notice("默认后端已保存");
       }),
     );
-    const result = el.createDiv();
-    button(
-      el,
-      "检测本机并导入连接",
-      () =>
-        this.run(async () => {
-          const connection = JSON.parse(
-            await fs.readFile(
-              "D:\\Application\\AniLink-services\\connection.json",
-              "utf8",
-            ),
-          );
-          const credentials = { ...connection };
-          delete credentials.defaultBackend;
-          Object.assign(this.state.settings, credentials);
-          await this.persist();
-          result.empty();
-          for (const [label, client] of [
-            ["ANI-RSS", this.ani()],
-            ["AutoBangumi", this.ab()],
-          ])
-            try {
-              await client.list();
-              result.createEl("p", { text: `${label} 已连接` });
-            } catch (e) {
-              result.createEl("p", { text: e.message });
-            }
-        }),
-      "mod-cta",
-    );
+    for (const [label, urlKey, tokenKey, fallback, connect] of [
+      ["ANI-RSS", "aniUrl", "aniKey", "http://127.0.0.1:7789", () => this.ani()],
+      ["AutoBangumi", "abUrl", "abToken", "http://127.0.0.1:7892", () => this.ab()],
+    ]) {
+      el.createEl("h3", { text: label });
+      const url = field(el, "服务地址", this.state.settings[urlKey] || fallback);
+      const token = field(el, label === "ANI-RSS" ? "API Key" : "API Token", this.state.settings[tokenKey], "password");
+      button(el, "保存并测试连接", () => this.run(async () => {
+        const address = new URL(url.value.trim() || fallback);
+        if (!["http:", "https:"].includes(address.protocol) || address.username || address.password || address.search || address.hash)
+          throw Error("请输入不含账号、查询参数或片段的 HTTP(S) 服务地址");
+        this.state.settings[urlKey] = C.baseUrl(address.href);
+        this.state.settings[tokenKey] = token.value.trim();
+        await this.persist();
+        await connect().list();
+        new Notice(label + " 连接正常");
+      }));
+    }
     button(el, "内嵌 ANI-RSS 完整管理页面", () =>
       this.webPanel(
         "ANI-RSS",
@@ -226,22 +214,6 @@ AniLink.prototype.backendModal = function () {
         "AutoBangumi",
         this.state.settings.abUrl || "http://127.0.0.1:7892",
       ),
-    );
-    button(el, "本机后台登录信息", () =>
-      this.run(async () => {
-        const c = JSON.parse(
-          await fs.readFile(
-            "D:\\Application\\AniLink-services\\credentials.json",
-            "utf8",
-          ),
-        );
-        new Panel(this, "本机后台账号", (body) => {
-          for (const [name, value] of Object.entries(c)) {
-            field(body, name + " 用户名", value.username);
-            field(body, name + " 密码", value.password, "password");
-          }
-        }).open();
-      }),
     );
     for (const s of this.state.shows.filter((s) => s.subscription.feed)) {
       const row = el.createDiv("al-result");

@@ -578,14 +578,8 @@ class AniLink extends Plugin {
   async refreshAndReopen() {
     return this.run(async () => {
       await this.refresh(true);
-      const leaves = [...this.app.workspace.getLeavesOfType(VIEW)];
-      for (const leaf of leaves) {
-        if (leaf.isDeferred) continue;
-        const drafts = leaf.view.reviewDrafts;
-        await leaf.setViewState({ type: "empty" });
-        await leaf.setViewState({ type: VIEW, active: true });
-        leaf.view.reviewDrafts = drafts;
-      }
+      const leaves = this.app.workspace.getLeavesOfType(VIEW);
+      this.redraw();
       if (!leaves.length) await this.open();
     });
   }
@@ -637,11 +631,9 @@ class AniLink extends Plugin {
       );
     }).open();
   }
-  async refresh(manual) {
+  async refreshAccount() {
     this.lastPoll = Date.now();
     await this.sync();
-    await this.persist();
-    if (manual) this.notify("refresh", "AniLink 刷新完成");
   }
   async markWatched(s, e, value) {
     s.localRevision = (s.localRevision || 0) + 1;
@@ -708,6 +700,9 @@ class AniLink extends Plugin {
       const read = () => ({
         customized: true,
         profile: sub.profile,
+        verifiedSubject: feed.value.trim() === sub.feed ? sub.verifiedSubject : undefined,
+        singleTargets: feed.value.trim() === sub.feed ? sub.singleTargets : undefined,
+        singleTitles: feed.value.trim() === sub.feed ? sub.singleTitles : undefined,
         addPaused: paused.value === "1",
         ignoreDays: Math.max(0, Number(ignoreDays.value) || 0),
         revisionPolicy: revisions.value === "default" ? undefined : revisions.value,
@@ -1028,7 +1023,7 @@ class AniLink extends Plugin {
             cid: x.cid,
             title: x.long_title || x.title,
           }))
-          .filter((x) => Number.isFinite(x.sort) && x.cid);
+          .filter((x) => x.cid && (Number.isFinite(x.sort) || x.title));
   }
 }
 class Connections extends PluginSettingTab {

@@ -26,6 +26,13 @@ AniLink.prototype.removeShow = function (s) {
 };
 AniLink.prototype.updateEpisodes = async function (s) {
   if (s.demo) return;
+  this.metadataRequests ||= new Map();
+  if (this.metadataRequests.has(s.id)) return this.metadataRequests.get(s.id);
+  const pending = this.loadEpisodeMetadata(s).finally(() => this.metadataRequests.delete(s.id));
+  this.metadataRequests.set(s.id, pending);
+  return pending;
+};
+AniLink.prototype.loadEpisodeMetadata = async function (s) {
   const [subject, rows] = await Promise.all([
     this.bgm().call(`/v0/subjects/${s.id}`),
     this.bgm().episodes(s.id),
@@ -76,8 +83,7 @@ AniLink.prototype.ensureBangumiAliases = function (show) {
     await this.persist();
   }).catch((error) => C.record(this.state, show.title + " · 保存 Bangumi 别名失败：" + error.message));
 };
-const baseRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
+AniLink.prototype.refreshMetadata = async function () {
   const canceled = this.state.shows.filter((s) => s.cancelRemotePending);
   if (canceled.length && this.state.settings.bgmToken)
     try {
@@ -113,9 +119,7 @@ AniLink.prototype.refresh = async function (manual) {
       s.metadataAttempt = Date.now() - 5 * 3600000;
     }
   }
-  await baseRefresh.call(this, manual);
-  await this.persist();
-  this.redraw();
+  await this.refreshAccount();
 };
 AniLink.prototype.addWish = async function (subject) {
   const existing = this.state.shows.find((s) => s.id === Number(subject.id));
@@ -420,6 +424,9 @@ AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
     Object.assign(show.subscription, { enabled: false, feed: "", group: "" });
     delete show.subscription.sourceGroup;
     delete show.subscription.profile;
+    delete show.subscription.singleTitles;
+    delete show.subscription.singleTargets;
+    delete show.subscription.verifiedSubject;
     delete show.subscription.backendId;
     await this.persist();
     onRemoved?.();
@@ -448,20 +455,63 @@ AniLink.prototype.subscriptionModal = function (s) {
       try {
         const sources = await this.findSources(s, query.value.trim());
         if (current !== gen) return;
-        output.empty();
         if (!sources.length) {
+          output.empty();
           output.createEl("p", {
             text: "暂无来源，试试其他译名。",
           });
           return;
         }
-        for (const source of sources)
-          for (const group of source.groups.filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group))) {
+        const groups = sources.flatMap((source) => source.groups)
+          .filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group));
+        const single = C.singleMain(s);
+        const ranked = [];
+        const episodesById = new Map(s.episodes.map((episode) => [episode.id, episode]));
+        for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
+          ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
+            const articles = await this.readFeed(group.feed).catch(() => null);
+            const kinds = new Set();
+            let number = 0;
+            let date = Infinity;
+            for (const article of articles || []) {
+              const explicit = C.rssEpisodeId(s, article);
+              const episode = single ? C.singleTarget(s, article) : explicit === undefined
+                ? C.resolveEpisode(s, article.title, null)
+                : episodesById.get(explicit);
+              if (!episode || (!single && episode.type !== 0)) continue;
+              if (single) kinds.add(episode.type === 0 ? "正片" : "SP");
+              const episodeNumber = single ? 1 : episode.ep || episode.sort;
+              const published = Date.parse(article.date);
+              if (episodeNumber > number) {
+                number = episodeNumber;
+                date = Infinity;
+              }
+              if (episodeNumber === number && Number.isFinite(published))
+                date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
+            }
+            return { group, articles, number, date, label: [...kinds].sort().reverse().join("+") };
+          })));
+        }
+        if (current !== gen) return;
+        output.empty();
+        if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
+        ranked.sort((a, b) => b.number - a.number || a.date - b.date);
+        for (const { group, articles: cachedArticles, number, date, label } of ranked) {
             const row = output.createDiv("al-result al-group-row");
             row.createEl("strong", { text: group.name });
+            row.createSpan({
+              cls: "al-group-episode",
+              text: number && single ? label : number ? `第 ${number} 集` : "—",
+              attr: { title: number ? "最新集数" : cachedArticles ? "暂无可识别集数" : "更新信息暂不可用" },
+            });
+            row.createSpan({
+              cls: "al-group-date",
+              text: Number.isFinite(date) ? C.formatDate(date, this.state.settings.dateFormat) : "—",
+              attr: { title: "更新日期" },
+            });
             button(row, "选择", () =>
               this.run(async () => {
-                const articles = await this.readFeed(group.feed);
+                const articles = cachedArticles ?? await this.readFeed(group.feed);
                 new Panel(this, `${group.name} · 选择版本`, (body, modal) => {
                   modal.modalEl.addClass("al-version-modal");
                   const enabled = select(body, "下载", "1", {
@@ -470,15 +520,20 @@ AniLink.prototype.subscriptionModal = function (s) {
                   });
                   const versions = body.createDiv("al-version-list");
                   const filtered = articles.filter((a) => {
+                    if (single && !C.singleTarget(s, a)) return false;
                     const search = s.sourceSearch || {};
                     return !(search.exclude && search.exclude.split(/[\s|]+/).some((word) => word.trim() && a.title.includes(word.trim())));
                   });
                   const profiles = C.releaseProfiles(filtered).filter((profile) => C.matchesSourceSearch(profile.tags, s.sourceSearch || {}));
                   if (!profiles.length)
                     body.createEl("p", {
-                      text: "该字幕组暂无资源，稍后重试。",
+                      text: single ? "该字幕组暂无可对应的正片或 SP。" : "该字幕组暂无资源，稍后重试。",
                     });
                   for (const profile of profiles) {
+                    const targets = single ? profile.rows.map(row => {
+                      const ep = C.singleTarget(s, row);
+                      return { title: row.title, id: ep.id, label: ep.type === 0 ? "正片" : "SP " + ep.sort };
+                    }) : [];
                     const box = versions.createDiv("al-version-card");
                     const info = box.createDiv("al-version-info");
                     const latest = profile.rows
@@ -508,11 +563,12 @@ AniLink.prototype.subscriptionModal = function (s) {
                       ),
                     ].sort((a, b) => a - b);
                     info.createEl("p", {
-                      text: episodes.length
+                      text: single ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
                         ? `${C.episodeRanges(episodes)}集 · RSS 共 ${profile.rows.length} 个资源 · Bangumi 共 ${s.total || "待确认"} 集`
                         : `RSS 共 ${profile.rows.length} 个资源 · 已识别 0 集 · Bangumi 共 ${s.total || "待确认"} 集`,
                       cls: "al-muted",
                     });
+                    if (single) for (const row of targets) info.createEl("p", { text: row.label + " · " + row.title, cls: "al-muted" });
                     button(
                       box,
                       "订阅",
@@ -541,21 +597,24 @@ AniLink.prototype.subscriptionModal = function (s) {
                             /S\d+E\d+/i.test(a.title),
                           );
                           if (
-                            !sample.length ||
+                            !single && (!sample.length ||
                             (absolute &&
                               local &&
                               eps[0].sort !== 1 &&
                               !typed) ||
-                            (!absolute && !local)
+                            (!absolute && !local))
                           )
                             throw Error(
                               "资源编号存在歧义，自动下载未启用。需要来源提供明确季数或连续编号。",
                             );
                           const numbering =
-                            typed || !absolute ? "local" : "absolute";
+                            single || typed || !absolute ? "local" : "absolute";
                           const sub = {
                             ...s.subscription,
                             feed: group.feed,
+                            verifiedSubject: s.id,
+                            singleTargets: single ? targets.map(({ title, id }) => ({ title, id })) : undefined,
+                            singleTitles: single ? profile.rows.map(row => row.title) : undefined,
                             keyword: "",
                             group: "",
                             quality:
@@ -584,7 +643,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                             profile: profile.tags,
                             sourceGroup: group.name,
                           };
-                          if (!sub.quality && !sub.language)
+                          if (!single && !sub.quality && !sub.language)
                             throw Error(
                               "此版本缺少可用于筛选的画质或语言，请使用高级 RSS 配置",
                             );

@@ -80,15 +80,70 @@ AniLink.prototype.filterRulesModal = function () {
 };
 const settingsPlay = AniLink.prototype.play;
 AniLink.prototype.refreshRssSubscriptions = async function () {
+  if (this.rssRefreshPromise) return this.rssRefreshPromise;
+  this.rssRefreshPromise = this.refreshActiveFeeds().finally(() => { this.rssRefreshPromise = null; });
+  return this.rssRefreshPromise;
+};
+AniLink.prototype.refreshActiveFeeds = async function () {
+  let errors = 0;
   for (const show of this.state.shows.filter((item) => item.subscription?.enabled && item.subscription.feed)) {
     try {
-      await this.qb().call("rss/refreshItem", { itemPath: C.feedPath(show) });
-      if (this.installSubscription && (show.subscription.appliedRevisionPolicy !== C.revisionPolicy(this.state.settings, show.subscription)))
-        await this.installSubscription(show, show.subscription);
-      else if ((show.subscription.backend || this.state.settings?.defaultBackend || "native") === "native")
+      if ((show.subscription.backend || this.state.settings?.defaultBackend || "native") === "native") {
+        try { await this.queueTaggedRssEpisodes(show); }
+        catch (error) {
+          errors++;
+          C.record(this.state, show.title + " · RSS 读取失败：" + error.message);
+        }
+        if (!show.subscription.enabled || this.disposed) continue;
         await this.qb().setRule(show);
+      }
+      await this.qb().call("rss/refreshItem", { itemPath: C.feedPath(show) });
     }
-    catch (error) { C.record(this.state, `${show.title} · RSS 刷新失败：${error.message}`); }
+    catch (error) { errors++; C.record(this.state, `${show.title} · RSS 刷新失败：${error.message}`); }
+  }
+  return errors;
+};
+AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
+  if (this.taggedRssQueue?.has(show.id)) return;
+  this.taggedRssQueue ||= new Set();
+  this.taggedRssQueue.add(show.id);
+  try {
+    const sub = show.subscription;
+    const rows = await this.readFeed(sub.feed);
+    if (sub !== show.subscription || !sub.enabled || this.disposed) return;
+    if (sub.singleTitles?.length && C.singleMain(show)) {
+      // Keep earlier releases for hash recovery when they age out of the feed.
+      const titles = new Set(sub.singleTitles);
+      for (const row of rows) {
+        const target = C.singleTarget(show, row);
+        if (!titles.has(row.title) && target &&
+            C.previewMatch(row.title, { ...sub, singleTitles: [row.title] })) {
+          titles.add(row.title);
+          (sub.singleTargets ||= []).push({ title: row.title, id: target.id });
+        }
+      }
+      sub.singleTitles = [...titles];
+    }
+    if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
+    const queued = new Set();
+    for (const article of [...rows].sort((a,b) => C.revisionNumber(b.title) - C.revisionNumber(a.title))) {
+      if (!sub.enabled || sub !== show.subscription || this.disposed) break;
+      if (show.blockedTitles?.includes(article.title)) continue;
+      const id = subscriptionEpisodeId(show, article);
+      const episode = id && show.episodes.find((item) => item.id === id && (item.type === 0 || (item.type === 1 && (sub.singleTitles?.length || sub.verifiedSubject === show.id || C.rssEpisodeId(show, article) === id))));
+      if (!article.url || !episode || episode.watched || episode.files?.some((file) => file.localExists !== false) ||
+          queued.has(id) || !C.previewMatch(article.title, sub, false)) continue;
+      const number = sub.singleTitles?.length ? 1 : sub.numbering === "absolute" ? episode.sort : episode.ep || episode.sort;
+      if (episode.type === 0 && (number < Number(sub.start || 1) || number > Number(sub.end || 999))) continue;
+      try {
+        await this.downloadRelease(show, article, false, id);
+        queued.add(id);
+      } catch (error) {
+        C.record(this.state, `${show.title} · RSS 入队失败：${error.message}`);
+      }
+    }
+  } finally {
+    this.taggedRssQueue.delete(show.id);
   }
 };
 AniLink.prototype.focusLocalPlayer = async function () {
@@ -166,7 +221,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
       let url = show.biliOfficialUrl;
       if (!url) {
         const names = C.biliNames(show, false);
-        const queries = [...new Set([show.title === "异世界舅舅" ? "奇幻世界舅舅" : show.title, ...names])];
+        const queries = names;
         const normalize = (value) => String(value).replace(/<[^>]*>/g, "").replace(/[（(]?[仅僅]限.*$/, "").normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "").toLowerCase();
         for (const query of queries) {
           try {
@@ -185,7 +240,8 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
       if (url) {
         const rows = await this.biliSource(url);
         const number = show.episodes.filter((item) => item.type === 0).sort((a, b) => a.sort - b.sort).findIndex((item) => item.id === episode.id) + 1;
-        const matches = rows.filter((item) => item.sort === number);
+        const matches = episode.type === 0 ? rows.filter(item => item.sort === number)
+          : rows.filter(item => episode.title?.length >= 3 && item.title?.trim() === episode.title.trim());
         const match = matches.length === 1 ? matches[0] : null;
         if (match) {
           const response = await this.http.request("https://comment.bilibili.com/" + match.cid + ".xml");
@@ -211,6 +267,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) 
           file.danmakuPath = target;
           file.danmakuOptions = danmakuOptions(this.state.settings, show, episode);
           file.danmakuMatchVersion = 3;
+          file.danmakuPreparedAt = Date.now();
           this.danmakuResetPaths?.delete(target);
           episode.danmaku = { ...episode.danmaku, cid: match.cid, official: true, cuts, xmlPath: target, biliMatchedAt: Date.now() };
           await this.persist();
@@ -240,71 +297,113 @@ AniLink.prototype.applyRssDefaults = async function () {
 };
 
 const settingsInstallSubscription = AniLink.prototype.installSubscription;
-AniLink.prototype.installSubscription = async function (show, sub) {
+AniLink.prototype.prepareRevisions = async function (show, sub, feedRows) {
   const policy = C.revisionPolicy(this.state.settings, sub);
   if (policy === "standard") { sub.supersededTitles = []; for (const episode of show.episodes) delete episode.pendingRevision; }
   if (sub.enabled && ["latest", "upgrade"].includes(policy)) {
-    const rows = await this.readFeed(sub.feed);
+    const rows = feedRows || await this.readFeed(sub.feed);
     const latest = new Map();
     for (const row of rows.filter((row) => C.previewMatch(row.title, { ...sub, supersededTitles: [] }))) {
       const explicit = C.rssEpisodeId(show, row);
-      const episode = explicit ? show.episodes.find((item) => item.id === explicit) : C.resolveEpisode(show, row.title);
+      if (explicit === null) continue;
+      const episode = explicit ? show.episodes.find((item) => item.id === explicit) : C.resolveEpisode({ ...show, subscription: sub }, row.title);
       if (!episode || episode.watched) continue;
-      const revision = Number(row.title.match(/\d+v(\d+)/i)?.[1] || 1);
+      const revision = C.revisionNumber(row.title);
       const previous = latest.get(episode.id);
       if (!previous || revision > previous.revision) latest.set(episode.id, { row, revision });
     }
     sub.supersededTitles = rows.filter((row) => {
-      const episodeId = C.rssEpisodeId(show, row) || C.resolveEpisode(show, row.title)?.id;
+      const episodeId = C.rssEpisodeId(show, row) || C.resolveEpisode({ ...show, subscription: sub }, row.title)?.id;
       const best = latest.get(episodeId);
-      return best && Number(row.title.match(/\d+v(\d+)/i)?.[1] || 1) < best.revision;
+      return best && C.revisionNumber(row.title) < best.revision;
     }).map((row) => row.title);
     if (policy === "upgrade") {
       for (const [episodeId, best] of latest) {
         const episode = show.episodes.find((episode) => episode.id === episodeId);
-        const old = new Set((episode.files || []).filter((file) => file.hash && Number((file.taskTitle || file.name).match(/\d+v(\d+)/i)?.[1] || 1) < best.revision).map((file) => file.hash));
+        const old = new Set((episode.files || []).filter((file) => file.hash && C.revisionNumber(file.taskTitle || file.name) < best.revision).map((file) => file.hash));
         if (!old.size) continue;
         const replacementHashes = await this.rssReleaseHashes(best.row);
         if (!replacementHashes.length) continue;
         for (const hash of old) {
           if (show.episodes.some((other) => other.id !== episodeId && other.files?.some((file) => file.hash === hash))) continue;
-          episode.pendingRevision = { hash, title: best.row.title, replacementHashes };
+          if (!replacementHashes.includes(hash.toLowerCase())) {
+            episode.pendingRevision = { hash, title: best.row.title, replacementHashes };
+            break;
+          }
         }
       }
     }
   }
-  const result = await settingsInstallSubscription.call(this, show, sub);
   sub.appliedRevisionPolicy = policy;
+};
+AniLink.prototype.installSubscription = async function (show, sub) {
+  await this.prepareRevisions(show, sub);
+  const result = await settingsInstallSubscription.call(this, show, sub);
   return result;
 };
-const revisionRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  const result = await revisionRefresh.call(this, manual);
+const revisionRefresh = async function (manual) {
+  await this.refreshMetadata();
+  if (manual && this.state.shows.some(show => show.subscription?.enabled && show.subscription.feed)) {
+    try { await this.qb().call("app/version"); }
+    catch { return "本地刷新完成，下载器未连接，已跳过 RSS"; }
+    const errors = await this.refreshRssSubscriptions();
+    if (errors) return "刷新完成，" + errors + " 个 RSS 订阅异常，请查看日志";
+  }
+  return "AniLink 刷新完成";
+};
+AniLink.prototype.refresh = function (manual) {
+  if (this.activeRefresh) {
+    if (!manual || this.refreshIsManual) return this.activeRefresh;
+    return this.activeRefresh.then(() => this.refresh(true));
+  }
+  this.refreshIsManual = manual;
+  this.activeRefresh = this.runRefresh(manual).finally(() => { this.activeRefresh = null; });
+  return this.activeRefresh;
+};
+AniLink.prototype.runRefresh = async function (manual) {
+  const message = await revisionRefresh.call(this, manual);
+  await this.refreshMedia();
+  await this.refreshMappedDanmaku();
+  await this.retryPendingCleanup();
+  await this.retireRevisions();
+  await this.persist();
+  this.redraw();
+  if (manual) this.notify("refresh", message);
+};
+AniLink.prototype.retireRevisions = async function () {
   for (const show of this.state.shows) {
     for (const episode of show.episodes.filter((episode) => C.revisionPolicy(this.state.settings, show.subscription) === "upgrade" && !episode.watched && episode.pendingRevision)) {
       const pending = episode.pendingRevision;
-      if (!(episode.files || []).some((file) => file.progress === 1 && file.localExists === true &&
-        file.hash !== pending.hash && pending.replacementHashes?.includes(file.hash?.toLowerCase()))) continue;
+      const replacements = (episode.files || []).filter((file) => file.progress === 1 && file.localExists === true &&
+        file.hash !== pending.hash && pending.replacementHashes?.includes(file.hash?.toLowerCase()));
+      if (!replacements.length || !show.subscription.enabled) continue;
       if ([...(show.unmatched || []), ...show.episodes.filter((other) => other.id !== episode.id).flatMap((other) => other.files || [])]
         .some((file) => file.hash === pending.hash)) continue;
-      await this.qb().delete(pending.hash);
-      episode.files = episode.files.filter((file) => file.hash !== pending.hash);
+      const old = episode.files.filter(file => file.hash === pending.hash);
+      if (!old.length || old.some(file => file.progress !== 1 || file.remotePath || file.localExists === false)) continue;
+      // Retire only the exact old media, never an entire unverified torrent.
+      if (old.some(file => !file.localIdentity || !file.path)) continue;
+      if (old.length !== replacements.length || replacements.some(file => !file.localIdentity || !file.path ||
+        old.some(previous => previous.localIdentity === file.localIdentity || C.mediaPathKey(previous.path) === C.mediaPathKey(file.path)))) continue;
+      const safe = await Promise.all([...old, ...replacements].map(async file =>
+        C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) === file.localIdentity));
+      if (!safe.every(Boolean) || episode.watched || episode.pendingRevision !== pending) continue;
+      if (old.some(file => !file.localOnly)) {
+        const list = await this.qb().files(pending.hash);
+        if (!list?.length || list.some(row => C.VIDEO.test(row.name) && !old.some(file => file.index === row.index && file.name === row.name))) continue;
+        await this.qb().call("torrents/delete", { hashes: pending.hash, deleteFiles: "false" });
+      }
+      for (const file of old) {
+        if (episode.watched || C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
+        await fs.unlink(file.path);
+        episode.files = episode.files.filter(item => item !== file);
+      }
+      if (episode.files.some(file => file.hash === pending.hash)) continue;
       delete episode.pendingRevision;
       await this.persist();
     }
   }
-  if (!this.state.settings.autoRefresh) return result;
-  if (Date.now() - (this.lastRevisionCheck || 0) < 600000) return result;
-  this.lastRevisionCheck = Date.now();
-  for (const show of this.state.shows.filter((show) => show.subscription.enabled && (["latest", "upgrade"].includes(C.revisionPolicy(this.state.settings, show.subscription)) || show.subscription.appliedRevisionPolicy !== C.revisionPolicy(this.state.settings, show.subscription)))) {
-    try {
-      await this.qb().call("app/version");
-      await this.installSubscription(show, show.subscription);
-      await this.persist();
-    }
-    catch (error) { C.record(this.state, "订阅更新检查失败：" + error.message); }
-  }
-  return result;
+
 };
 
 const settingsOpenWebsite = AniLink.prototype.openWebsite;
@@ -330,7 +429,7 @@ const settingsOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await settingsOnload.call(this);
   this.background("启动分集资料", async () => {
-    for (const show of this.state.shows.filter((item) => item.status === 1 || item.status === 3)) {
+    for (const show of this.state.shows.filter((item) => (item.status === 1 || item.status === 3) && Date.now() - (item.metadataAt || 0) > 6 * 3600000)) {
       try { await this.updateEpisodes(show); }
       catch (error) { C.record(this.state, `${show.title} · 启动分集资料更新失败：${error.message}`); }
     }

@@ -2,6 +2,7 @@
 /** @template T @param {T} v @returns {T} */
 const clone = (v) => /** @type {T} */ (JSON.parse(JSON.stringify(v)));
 const deviceSettingKeys = [
+  "bgmToken", "aniUrl", "aniKey", "abUrl", "abToken",
   "qbUrl", "qbUser", "qbPassword", "qbExe", "qbProfile", "previousQbProxy",
   "downloadRoot", "libraryRoot", "extraLibraryRoots", "multiLibraryEnabled",
   "downloadMode", "idleMinutes", "wakeMinutes", "downloaderOnStartup", "clearCompletedTasks",
@@ -154,4 +155,9 @@ function apply(state, records, makeShow) {
     if (e) e[p[3]] = clone(r.value);
   }
 }
-module.exports = { project, merge, capture, apply, localSettings };
+function vaultSettings(settings) {
+  const copy = { ...settings };
+  for (const key of deviceSettingKeys) delete copy[key];
+  return copy;
+}
+module.exports = { vaultSettings, project, merge, capture, apply, localSettings };

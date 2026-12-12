@@ -35,13 +35,13 @@ declare namespace AniLinkData {
   interface Subscription {
     feed: string; keyword: string; group: string; quality: string; language: string; exclude: string;
     start: number; end: number; enabled: boolean; savePath: string; backend?: string;
-    numbering?: string; profile?: ReleaseTags; customized?: boolean; revisionPolicy?: string;
+    numbering?: string; singleTitles?: string[]; singleTargets?: { title: string; id: number }[]; profile?: ReleaseTags; customized?: boolean; revisionPolicy?: string;
     appliedRevisionPolicy?: string; search?: SourceSearch; [key: string]: unknown;
   }
   interface SourceSearch { language?: string | string[]; quality?: string | string[]; codec?: string | string[]; subtitle?: string | string[] }
   interface MediaFile {
     hash: string; index: number; name: string; path: string; progress: number;
-    taskTitle?: string; completedAt?: number; episodeId?: number | null; localExists?: boolean;
+    taskTitle?: string; downloadState?: string; completedAt?: number; episodeId?: number | null; localExists?: boolean;
     remotePath?: string; remoteStore?: string; danmakuPath?: string; danmakuOptions?: string; danmakuMatchVersion?: number; localOnly?: boolean; localIdentity?: string; size?: number; [key: string]: unknown;
   }
   interface Episode {
@@ -74,7 +74,7 @@ declare namespace AniLinkData {
     infobox?: Array<{ key: string; value: string | Array<string | { k?: string; v: string }> }> | null;
   }
   interface BangumiEpisode { id: number; sort: number; ep?: number; name?: string; name_cn?: string; type?: number; airdate?: string }
-  interface Torrent { hash: string; name: string; save_path: string; completion_on?: number; progress?: number; state?: string; category?: string; tags?: string; rssEpisodeId?: number; infohash_v1?: string; infohash_v2?: string }
+  interface Torrent { hash: string; name: string; save_path: string; completion_on?: number; progress?: number; state?: string; category?: string; tags?: string; rssEpisodeId?: number; rssSingleEpisode?: boolean; infohash_v1?: string; infohash_v2?: string }
   interface TorrentFile { index: number; name: string; progress: number; size?: number }
   interface Article { title: string; [key: string]: unknown }
   interface HttpResponse { status: number; text: string; headers: Record<string, string>; arrayBuffer?: ArrayBuffer }

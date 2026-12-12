@@ -389,14 +389,6 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     }
   }
 };
-const diskRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  await diskRefresh.call(this, manual);
-  await this.syncDownloadFiles();
-  await this.scanLocalVideos();
-  await this.persist();
-  this.redraw();
-};
 AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true } = {}) {
   const exe = this.state.settings.qbExe;
   if(!exe) throw Error("请在连接配置中选择qBittorrent程序路径");
@@ -432,7 +424,8 @@ AniLink.prototype.waitForDownloader = async function () {
 };
 AniLink.prototype.prepareSchedulerScripts = async function (root) {
   for (const [name, content] of Object.entries(this.bundledSchedulerScripts))
-    await fs.writeFile(path.join(root, name), content, "utf8");
+    if (await fs.readFile(path.join(root, name), "utf8").catch(() => "") !== content)
+      await fs.writeFile(path.join(root, name), content, "utf8");
 };
 AniLink.prototype.runScheduler = async function (args = []) {
   const root = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir);
@@ -442,7 +435,8 @@ AniLink.prototype.runScheduler = async function (args = []) {
   if (!exe) throw Error("请先选择 qBittorrent 程序路径");
   await this.prepareSchedulerScripts(root);
   await fs.access(exe);
-  await fs.writeFile(config, JSON.stringify({ dataFile: this.deviceFile, deviceSettingsFile: this.deviceIdentityFile, exe, profile: this.state.settings.qbProfile || "" }), "utf8");
+  await fs.writeFile(config + ".tmp", JSON.stringify({ dataFile: this.deviceFile, deviceSettingsFile: this.deviceIdentityFile, exe, profile: this.state.settings.qbProfile || "" }), "utf8");
+  await fs.rename(config + ".tmp", config);
   const powerShell = path.join(process.env.SystemRoot || "C:/Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   await new Promise((resolve, reject) => {
     const child = execFile(powerShell, ["-NoProfile", "-WindowStyle", "Hidden", "-File", script, ...args], { windowsHide: true }, () => {});
@@ -455,6 +449,14 @@ AniLink.prototype.configureLoginScheduler = async function (enable, automatic = 
   const script = path.join(root, "install-scheduler.ps1");
   const exe = this.state.settings.qbExe;
   if (enable && !exe) throw Error("请先选择 qBittorrent 程序路径");
+  if (enable && automatic && process.env.LOCALAPPDATA) {
+    const folder = path.join(process.env.LOCALAPPDATA, "AniLink", "services");
+    const config = await fs.readFile(path.join(folder, "scheduler.json"), "utf8")
+      .then(text => JSON.parse(text.replace(/^\uFEFF/, ""))).catch(() => null);
+    if (config?.exe === exe && config.deviceSettingsFile === this.deviceIdentityFile &&
+        config.dataFile === this.deviceFile && config.profile === (this.state.settings.qbProfile || "") &&
+        await fs.readFile(path.join(folder, "download-scheduler.ps1"), "utf8").catch(() => "") === this.bundledSchedulerScripts["download-scheduler.ps1"]) return;
+  }
   await this.prepareSchedulerScripts(root);
   if (enable) await fs.access(exe);
   if (enable) this.state.settings.downloadMode = "once";
@@ -571,9 +573,9 @@ Dashboard.prototype.render = function () {
     const headTop = head.getBoundingClientRect().top;
     const cardTop =
       cards.getBoundingClientRect().top +
-      parseFloat(getComputedStyle(cards).paddingTop) -
+      parseFloat(window.getComputedStyle(cards).paddingTop) -
       extra;
-    const hs = getComputedStyle(head);
+    const hs = window.getComputedStyle(head);
     const rowHeights = hs.gridTemplateRows
       .split(" ")
       .map(parseFloat)
@@ -785,7 +787,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
   );
   this.confirm(
     "删除文件？",
-    `删除本集 ${files.length} 个视频及其绑定的弹幕 XML，保留观看记录。`,
+    `删除本集 ${files.length} 个视频及其绑定的弹幕 XML，并清理空的下载子文件夹。保留观看记录。`,
     () =>
       this.run(async () => {
         for (const file of files) {
@@ -795,11 +797,14 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
               throw Error("视频文件已变化，请刷新后再操作");
           }
         }
+        const removedTasks = new Set();
         for (const file of files) {
           if (this.state.settings.deleteTorrentWithFiles !== false && file.hash && !file.localOnly &&
-              !show.unmatched?.some((media) => media.hash === file.hash) &&
-              !show.episodes.some((other) => other.id !== episode.id && other.files?.some((media) => media.hash === file.hash)))
+              !removedTasks.has(file.hash) &&
+              allFiles(show).filter((media) => media.hash === file.hash).every((media) => files.includes(media))) {
             await this.qb().call("torrents/delete", { hashes: file.hash, deleteFiles: "false" });
+            removedTasks.add(file.hash);
+          }
           if (file.remotePath) await this.deleteRemoteMedia(file);
           for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean))
             await fs.unlink(target).catch((err) => {
@@ -809,6 +814,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
             show.blockedTitles.push(file.taskTitle);
         }
         episode.files = (episode.files || []).filter((f) => !files.includes(f));
+        await this.removeEmptyDownloadFolders(show, files);
         delete episode.danmaku;
         await this.persist();
         if (show.subscription.feed) {
@@ -1060,7 +1066,7 @@ Dashboard.prototype.render = function () {
       root.appendChild(probe);
       const gutter = probe.offsetWidth - probe.clientWidth;
       probe.remove();
-      const style = getComputedStyle(detail);
+      const style = window.getComputedStyle(detail);
       const right = detail.getBoundingClientRect().right -
         parseFloat(style.paddingRight || "0") -
         parseFloat(style.borderRightWidth || "0") - gutter;
@@ -1074,7 +1080,7 @@ Dashboard.prototype.render = function () {
     if (!body || !panel) return;
     const height =
       body.clientHeight -
-      parseFloat(getComputedStyle(body).paddingBottom || "0") -
+      parseFloat(window.getComputedStyle(body).paddingBottom || "0") -
       ((root.querySelector(".al-card") || body).getBoundingClientRect().top -
         body.getBoundingClientRect().top);
 
@@ -1311,6 +1317,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
   file.danmakuPath = target;
   file.danmakuOptions = danmakuOptions(this.state.settings, show, episode);
   file.danmakuMatchVersion = 3;
+  file.danmakuPreparedAt = Date.now();
   episode.danmaku = {
     ...episode.danmaku,
     sources,
@@ -1338,7 +1345,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
     this.danmakuResetPaths ||= new Set();
     this.danmakuResetPaths.add(target);
   }
-  const cached = episode.watched && file.danmakuMatchVersion === 3 && file.danmakuOptions === sourceOptions &&
+  const cached = (episode.watched || Date.now() - file.danmakuPreparedAt < 6 * 3600000) && file.danmakuMatchVersion === 3 && file.danmakuOptions === sourceOptions &&
     file.danmakuPath === target && await fs.access(target).then(() => true, () => false);
   let prepared;
   if (!cached) {
@@ -1386,7 +1393,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
         for (const next of show.episodes.filter((item) => item.type === 0 && !item.watched && item.sort > episode.sort)) {
           if (this.disposed) break;
           const media = next.files?.find((item) => item.path && item.progress === 1 && item.localExists !== false && !item.remotePath);
-          if (!media) continue;
+          if (!media || (media.danmakuOptions === danmakuOptions(this.state.settings, show, next) && Date.now() - media.danmakuPreparedAt < 6 * 3600000)) continue;
           try { await this.prepareUploaderDanmaku(show, next, media); }
           catch (error) { C.record(this.state, "预抓取弹幕：" + error.message); }
         }
@@ -1471,12 +1478,10 @@ AniLink.prototype.cleanupShow = async function (show, { allowStart = false } = {
 const lifecycleStatus = AniLink.prototype.changeStatus;
 AniLink.prototype.changeStatus = async function (show, status) {
   await lifecycleStatus.call(this, show, status);
-  if (Number(status) === 2) this.queueWatchedCleanup(show, show.episodes, true);
+  // Collection changes alone do not prove that any particular file was watched.
   if (Number(status) === 5) await this.cleanupShow(show, { allowStart: true });
 };
-const retryCleanupRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
-  const result = await retryCleanupRefresh.call(this, manual);
+AniLink.prototype.retryPendingCleanup = async function () {
   for (const show of this.state.shows.filter((s) => s.cleanupPending)) {
     try {
       await this.cleanupShow(show);
@@ -1484,7 +1489,6 @@ AniLink.prototype.refresh = async function (manual) {
       C.record(this.state, "番剧清理待重试：" + error.message);
     }
   }
-  return result;
 };
 AniLink.prototype.settingsModal = function () {
   new Panel(this, "连接配置", (el, modal) => {

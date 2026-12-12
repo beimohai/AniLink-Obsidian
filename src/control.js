@@ -31,11 +31,14 @@ AniLink.prototype.sync = function () {
   if (this.syncPromise) return this.syncPromise;
   this.syncPromise = (async () => {
     if (!this.state.settings.bgmToken) return;
+    const failed = new Set();
+    let failure = "";
     for (let pass = 0; pass < 5; pass++) {
-      const jobs = [...this.state.queue];
+      const jobs = this.state.queue.filter(job => !failed.has(job.showId));
       if (!jobs.length) break;
       for (const job of jobs) {
         if (this.disposed && !this.exitSyncRunning) return;
+        if (failed.has(job.showId) || !this.state.queue.includes(job)) continue;
         const version = job.revision,
           snapshot = JSON.parse(JSON.stringify(job));
         const subject = this.state.shows.find((s) => s.id === job.showId);
@@ -65,8 +68,11 @@ AniLink.prototype.sync = function () {
             };
           }
           this.state.lastPush = Date.now();
-          this.state.syncError = "";
+          this.state.syncError = failure;
         } catch (e) {
+          if (job.revision !== version) continue;
+          failed.add(job.showId);
+          failure = e.message;
           job.attempts++;
           job.error = e.message;
           window.clearTimeout(this.pushRetryTimer);
@@ -81,7 +87,7 @@ AniLink.prototype.sync = function () {
           this.register(() => window.clearTimeout(this.pushRetryTimer));
           this.state.syncError = e.message;
           await this.persist();
-          return;
+          continue;
         }
         await this.persist();
       }
@@ -107,7 +113,7 @@ AniLink.prototype.changeStatus = async function (s, status) {
   await this.persist();
   this.redraw();
   this.background("Bangumi 推送", () => this.sync());
-  if ([2, 4, 5].includes(status)) await this.pauseCompletedSubscription(s);
+  if ([4, 5].includes(status) || (status === 2 && !C.hasPendingSpecials(s))) await this.pauseCompletedSubscription(s);
 };
 AniLink.prototype.pauseCompletedSubscription = async function (s) {
   if (s.subscription.enabled) {
@@ -202,8 +208,7 @@ AniLink.prototype.resolveConflict = async function (s, remote) {
   await this.sync();
   this.redraw();
 };
-const controlRefresh = AniLink.prototype.refresh;
-AniLink.prototype.refresh = async function (manual) {
+AniLink.prototype.refreshMedia = async function () {
   const beforeReady = new Set(
     this.state.shows.flatMap((s) =>
       readyEpisodes(s).flatMap((e) =>
@@ -211,7 +216,8 @@ AniLink.prototype.refresh = async function (manual) {
       ),
     ),
   );
-  await controlRefresh.call(this, manual);
+  await this.syncDownloadFiles();
+  await this.scanLocalVideos();
   for (const s of this.state.shows) {
     for (const e of s.episodes)
       for (const f of e.files || []) {
@@ -244,8 +250,6 @@ AniLink.prototype.refresh = async function (manual) {
         ...new Set([...s.notifiedDownloads, ...fresh.map((f) => String(f.id))]),
       ].slice(-1000);
     }
-  await this.persist();
-  this.redraw();
 };
 const removeLocal = AniLink.prototype.removeShow;
 AniLink.prototype.removeShow = function (s) {

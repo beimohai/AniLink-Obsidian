@@ -1931,18 +1931,37 @@
   padding: 0;
 }
 .al-source-modal .al-group-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.25em minmax(5em, 24%) auto;
   margin: 0;
   padding: 10px 0;
   border: 0;
   border-bottom: 1px solid var(--background-modifier-border);
   border-radius: 0;
   background: transparent;
-  gap: 12px;
+  gap: clamp(6px, 2vw, 12px);
 }
 .al-source-modal .al-group-row strong {
   font-size: 13px;
   line-height: 1.5;
   color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+.al-group-episode,
+.al-group-date {
+  font-size: var(--font-ui-small);
+  font-variant-numeric: tabular-nums;
+}
+.al-group-episode {
+  text-align: right;
+  font-weight: 600;
+}
+.al-group-date {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.al-source-modal .al-group-row > button {
+  min-width: 0;
 }
 @container (max-width: 700px) {
   .al-detail .al-detail-head {

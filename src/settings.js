@@ -202,6 +202,10 @@ Connections.prototype.display = function () {
       .addButton((b) => b.setButtonText("采用远端").onClick(() => p.run(() => p.resolveConflict(show, true))))
       .addButton((b) => b.setButtonText("保留本地").onClick(() => p.run(() => p.resolveConflict(show, false))));
 
+  new Setting(el).setName("追番后端")
+    .setDesc("配置 ANI-RSS 或 AutoBangumi 的服务地址和 API 凭据。")
+    .addButton((b) => b.setButtonText("配置").onClick(() => p.backendModal()));
+
   if (Platform.isDesktop) {
   heading("qBittorrent");
   text("WebUI 地址", "qbUrl");
@@ -236,7 +240,7 @@ Connections.prototype.display = function () {
   const polling = text("自动刷新 RSS 订阅（分钟）", "rssRefreshMinutes").row;
   polling.settingEl.hidden = s.autoRefresh === false;
   toggle("有 v2 版本自动替换未看视频", "rssUpgradeUnwatched", false);
-  toggle("自动清除已完成的任务", "clearCompletedTasks", false, "自动移除下载器中已完成的任务，保留已下载文件。");
+  toggle("自动清除已完成的任务", "clearCompletedTasks", false, "只移除 AniLink 已完成且已核对绑定的任务，保留视频和其他分类的任务。");
 
   heading("本地管理");
   const library = text("番剧库路径", "libraryRoot", "留空时默认使用 qBittorrent 下载目录。");
