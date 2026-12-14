@@ -61,7 +61,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
       },
       "al-episode-tile" +
         (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") +
-        (!downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
+        (!e.watched && !downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
         (downloaded && !e.watched ? " is-ready" : "") +
         (e.watched ? " is-watched" : "") +
         (e.id === selected?.id ? " is-current" : ""),
@@ -111,7 +111,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     ),
     airState = C.episodeAirState(e.airdate, today),
       future = airState === "future";
-  if (!Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
+  if (!e.watched && !Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
     button(actions, "重新检查文件", () => p.run(async () => {
       await p.scanLocalVideos([s]);
       await p.persist();

@@ -1689,3 +1689,28 @@ test("deep local scan restores a lost binding by unique recorded file identity",
   assert.equal(s.episodes[3].files[0].index,7);
   assert.equal(s.unmatched.length,0);
 });
+
+test("offline recovery verifies every torrent piece, including the final short piece", async t => {
+  const path = require("node:path"), crypto = require("node:crypto");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(),"anilink-proof-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const base = path.join(root,"qBittorrent","data","BT_backup");
+  fs.mkdirSync(base,{recursive:true});
+  const sha = data => crypto.createHash("sha1").update(data).digest();
+  const info = Buffer.concat([Buffer.from("d6:lengthi5e4:name5:x.mkv12:piece lengthi3e6:pieces40:"),sha("abc"),sha("de"),Buffer.from("e")]);
+  const hash = sha(info).toString("hex");
+  fs.writeFileSync(path.join(base,hash+".torrent"),Buffer.concat([Buffer.from("d4:info"),info,Buffer.from("e")]));
+  const p=plugin(harness().http),s=fixture();
+  p.state.settings.qbProfile=root;
+  s.subscription.feed="https://example.test/feed";
+  p.cachedArticles=async()=>[{url:"magnet:?xt=urn:btih:"+hash,title:"Show - 11"}];
+  const filename=path.join(root,"renamed.mkv");
+  for (const data of ["abcdf","abcde"]) {
+    fs.writeFileSync(filename,data);
+    s.unmatched=[{path:filename,localOnly:true,localExists:true,localIdentity:C.localMediaIdentity(fs.statSync(filename))}];
+    await p.restoreOfflineTasks(s);
+    assert.equal(s.episodes[10].files.length,Number(data==="abcde"));
+  }
+  assert.equal(s.episodes[10].files[0].hash,hash);
+  assert.equal(s.unmatched.length,0);
+});

@@ -430,6 +430,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     };
     for (const directory of directories) await walk(directory, 0);
     s.unmatched = [...(s.unmatched || []).filter((file) => file.hash || file.remotePath), ...pending.values()];
+    if (pending.size) await this.restoreOfflineTasks(s);
     for (const episode of s.episodes) for (const file of episode.files || []) {
       if (file.remotePath || !file.path || !file.localOnly || file.progress !== 1) continue;
       const stat = await inspect(file.path);

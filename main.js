@@ -3435,7 +3435,7 @@ AniLink.prototype.fetchFeed = async function (url) {
       node.localName.toLowerCase() === "bangumiepisodeid")?.textContent?.trim(),
   }));
 };
-function torrentHashes(bytes) {
+function torrentHashes(bytes, metadata = null) {
   const invalid = () => Error("种子文件响应无效");
   const string = (start) => {
     const colon = bytes.indexOf(58, start);
@@ -3477,6 +3477,20 @@ function torrentHashes(bytes) {
     info = bytes.subarray(value, cursor);
   }
   if (!info || cursor !== bytes.length - 1) throw invalid();
+  if (metadata) {
+    let pos = info.byteOffset - bytes.byteOffset + 1;
+    while (bytes[pos] !== 101) {
+      const [start, value] = string(pos);
+      const name = bytes.toString("ascii", start, value);
+      pos = skip(value, 0);
+      if (name === "pieces") {
+        const [a,b] = string(value);
+        metadata.pieces = bytes.subarray(a,b);
+      } else if (name === "length" || name === "piece length") {
+        if (bytes[value] === 105) metadata[name] = Number(bytes.toString("ascii",value+1,pos-1));
+      } else if (name === "files") metadata.pack = true;
+    }
+  }
   const v1 = crypto.createHash("sha1").update(info).digest("hex");
   const v2 = crypto.createHash("sha256").update(info).digest("hex");
   return [v1, v2, v2.slice(0, 40)];
@@ -3786,6 +3800,65 @@ AniLink.prototype.downloadEpisode = async function (s, e) {
   }).open();
 };
 
+
+// Recover a completed single-file v1 torrent after the login helper exits.
+// RSS proves the episode, the info hash proves the torrent, pieces prove the file.
+AniLink.prototype.restoreOfflineTasks = async function (show) {
+  const files = (show.unmatched || []).filter(f => f.localOnly && !f.hash && f.localIdentity && f.localExists);
+  if (!files.length || !show.subscription?.feed) return;
+  const rows = await this.cachedArticles(show).catch(() => []);
+  if (!rows.length) return;
+  const { qbProfile, qbExe } = this.state.settings;
+  const root = path.join(qbProfile || path.join(path.dirname(qbExe),"profile"),"qBittorrent","data","BT_backup");
+  const hashes = new Map();
+  for (const row of rows) {
+    const hash = C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link);
+    if (!hash || !/^[a-f0-9]{40}$/i.test(hash)) continue;
+    const id = C.releaseEpisode(show,row);
+    hashes.set(hash,hashes.has(hash) && hashes.get(hash) !== id ? null : id);
+  }
+  for (const [hash,id] of hashes) {
+    const ep = id && show.episodes.find(e => e.id === id);
+    if (!ep || this.disposed || allFiles(show).some(f => f.hash === hash)) continue;
+    try {
+      const filename = path.join(root,hash+".torrent");
+      if ((await fs.stat(filename)).size > 16777216) continue;
+      const meta = {};
+      if (torrentHashes(await fs.readFile(filename),meta)[0] !== hash || meta.pack) continue;
+      const block = meta["piece length"];
+      if (!Number.isSafeInteger(block) || block < 1 || block > 33554432 ||
+          !meta.length || meta.pieces?.length !== 20*Math.ceil(meta.length/block)) continue;
+      const matches = [];
+      for (const file of files) {
+        if (file.hash || (await fs.stat(file.path)).size !== meta.length) continue;
+        const handle = await fs.open(file.path,"r");
+        try {
+          const buffer = Buffer.alloc(block);
+          let offset = 0;
+          while (offset < meta.length && !this.disposed) {
+            const count = Math.min(block,meta.length-offset);
+            const index = 20*(offset/block);
+            if ((await handle.read(buffer,0,count,offset)).bytesRead !== count ||
+                !crypto.createHash("sha1").update(buffer.subarray(0,count)).digest().equals(meta.pieces.subarray(index,index+20))) break;
+            offset += count;
+          }
+          if (offset === meta.length && C.localMediaIdentity(await handle.stat()) === file.localIdentity) matches.push(file);
+        } finally { await handle.close(); }
+      }
+      const file = matches[0];
+      if (matches.length !== 1 || !show.unmatched.includes(file) || !show.episodes.includes(ep) ||
+          this.disposed || C.localMediaIdentity(await fs.stat(file.path)) !== file.localIdentity) continue;
+      Object.assign(file,{hash,index:0,size:meta.length,episodeId:id,localOnly:false});
+      ep.files.push(file);
+      show.unmatched = show.unmatched.filter(f => f !== file);
+      C.rememberMedia(show,file,id);
+      C.rememberRelease(show,[hash],id,true);
+      C.record(this.state,show.title + " · 已通过种子分块校验恢复分集 " + id);
+    } catch (error) {
+      if (error.code !== "ENOENT") C.record(this.state,show.title + " · 离线任务校验失败：" + error.message);
+    }
+  }
+};
 
 // API clients for independently installed upstream services; no upstream source is bundled.
 class AniRssClient {
@@ -4273,7 +4346,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
       },
       "al-episode-tile" +
         (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") +
-        (!downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
+        (!e.watched && !downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
         (downloaded && !e.watched ? " is-ready" : "") +
         (e.watched ? " is-watched" : "") +
         (e.id === selected?.id ? " is-current" : ""),
@@ -4323,7 +4396,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     ),
     airState = C.episodeAirState(e.airdate, today),
       future = airState === "future";
-  if (!Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
+  if (!e.watched && !Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
     button(actions, "重新检查文件", () => p.run(async () => {
       await p.scanLocalVideos([s]);
       await p.persist();
@@ -6119,6 +6192,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     };
     for (const directory of directories) await walk(directory, 0);
     s.unmatched = [...(s.unmatched || []).filter((file) => file.hash || file.remotePath), ...pending.values()];
+    if (pending.size) await this.restoreOfflineTasks(s);
     for (const episode of s.episodes) for (const file of episode.files || []) {
       if (file.remotePath || !file.path || !file.localOnly || file.progress !== 1) continue;
       const stat = await inspect(file.path);
