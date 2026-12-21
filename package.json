@@ -20,7 +20,7 @@
     "prettier": "^3.9.10"
   },
   "description": "AniLink 动画订阅、播放与 Bangumi 进度整合插件",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "engines": {
     "node": ">=22.13"
   },

@@ -132,4 +132,4 @@ Include your plugin and Obsidian versions, reproduction steps, expected behavior
 
 ## License
 
-Released under the [MIT License](LICENSE). External applications and services retain their own licenses and terms.
+Released under the [GNU AGPL-3.0 License](LICENSE). External applications and services retain their own licenses and terms.
