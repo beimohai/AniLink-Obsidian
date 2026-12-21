@@ -192,5 +192,3 @@ npm run package
 ## 开源协议与致谢
 
 本项目采用 [GNU AGPL-3.0 License](LICENSE)。Obsidian、Bangumi、蜜柑、番库、Bilibili、qBittorrent、弹弹play及其他外部服务或软件遵循各自协议。AniLink 是整合工具，不代表这些项目官方，不提供视频资源的版权授权。
-
-_世界因开源更精彩_
