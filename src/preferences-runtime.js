@@ -104,21 +104,29 @@ AniLink.prototype.refreshRssSubscriptions = async function () {
 };
 AniLink.prototype.refreshActiveFeeds = async function () {
   let errors = 0;
-  for (const show of this.state.shows.filter((item) => item.subscription?.enabled && item.subscription.feed)) {
-    try {
-      if ((show.subscription.backend || this.state.settings?.defaultBackend || "native") === "native") {
-        try { await this.queueTaggedRssEpisodes(show); }
-        catch (error) {
-          errors++;
-          C.record(this.state, show.title + " · RSS 检查失败：" + error.message);
+  const active = this.state.shows.filter(item => item.subscription?.enabled && item.subscription.feed);
+  let cursor = 0;
+  const worker = async () => {
+    while (!this.disposed && cursor < active.length) {
+      const show = active[cursor++];
+      const sub = show.subscription;
+      if (!sub.enabled || !sub.feed) continue;
+      try {
+        if ((show.subscription.backend || this.state.settings?.defaultBackend || "native") === "native") {
+          try { await this.queueTaggedRssEpisodes(show); }
+          catch (error) {
+            errors++;
+            C.record(this.state, show.title + " · RSS 检查失败：" + error.message);
+          }
+          if (sub !== show.subscription || !sub.enabled || this.disposed) continue;
+          await this.qb().setRule(show);
         }
-        if (!show.subscription.enabled || this.disposed) continue;
-        await this.qb().setRule(show);
+        await this.qb().call("rss/refreshItem", { itemPath: C.feedPath(show) });
       }
-      await this.qb().call("rss/refreshItem", { itemPath: C.feedPath(show) });
+      catch (error) { errors++; C.record(this.state, `${show.title} · RSS 刷新失败：${error.message}`); }
     }
-    catch (error) { errors++; C.record(this.state, `${show.title} · RSS 刷新失败：${error.message}`); }
-  }
+  };
+  await Promise.all(Array.from({length:Math.min(3,active.length)},worker));
   return errors;
 };
 AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
@@ -162,7 +170,9 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
     for (const { ep, article } of gaps) {
       if (!sub.enabled || sub !== show.subscription || this.disposed) break;
       try {
-        await this.downloadRelease(show, article, false, ep.id);
+        const current = show.episodes.find(e => e.id === ep.id);
+        if (!current || current.watched || current.skipBackfill || current.files?.some(f => f.localExists !== false)) continue;
+        await this.downloadRelease(show, article, false, ep.id, sub);
       } catch (error) {
         failed++;
         C.record(this.state, show.title + " · RSS 入队失败：" + error.message);
@@ -421,7 +431,9 @@ AniLink.prototype.retireRevisions = async function () {
         await this.qb().call("torrents/delete", { hashes: pending.hash, deleteFiles: "false" });
       }
       for (const file of old) {
-        if (episode.watched || C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
+        if (this.disposed || episode.watched || !show.subscription.enabled || episode.pendingRevision !== pending ||
+            !show.episodes.includes(episode) || !episode.files.includes(file) ||
+            C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
         await fs.unlink(file.path);
         episode.files = episode.files.filter(item => item !== file);
       }
@@ -455,12 +467,6 @@ Dashboard.prototype.renderDetail = function (el, show) {
 const settingsOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await settingsOnload.call(this);
-  this.background("启动分集资料", async () => {
-    for (const show of this.state.shows.filter((item) => (item.status === 1 || item.status === 3) && Date.now() - (item.metadataAt || 0) > 6 * 3600000)) {
-      try { await this.updateEpisodes(show); }
-      catch (error) { C.record(this.state, `${show.title} · 启动分集资料更新失败：${error.message}`); }
-    }
-  });
   const synchronize = async () => {
     if (this.settingsSyncRunning || !this.state.settings.bgmToken) return;
     this.settingsSyncRunning = true;

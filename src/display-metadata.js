@@ -17,10 +17,10 @@
  */
 
 // Display data is kept separate from Bangumi identity, progress and media paths.
-AniLink.prototype.displayMetadata = async function (show) {
+AniLink.prototype.displayMetadata = async function (show, cached) {
   const settings = this.state.settings;
   const base = settings.bgmMirror && settings.bgmMirrorData !== false ? "https://api.bgm.lat" : "https://api.bgm.tv";
-  const subject = await new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
+  const subject = cached || await new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
   if (!Array.isArray(show.bangumiAliases) && Number(subject.id) === Number(show.id)) {
     const aliases = C.bangumiAliases(subject);
     if (aliases) show.bangumiAliases = aliases;
@@ -36,11 +36,14 @@ AniLink.prototype.refreshDisplayMetadata = async function () {
   this.redraw();
 };
 const sourceEpisodes = AniLink.prototype.updateEpisodes;
-AniLink.prototype.updateEpisodes = async function (show) {
-  await sourceEpisodes.call(this, show);
-  try { await this.displayMetadata(show); }
+AniLink.prototype.updateEpisodes = async function (show, persist = true) {
+  if (show.demo) return;
+  const settings = this.state.settings;
+  const subject = await sourceEpisodes.call(this, show, false);
+  const sameSource = !settings.bgmMirror || (settings.bgmMirrorApi !== false) === (settings.bgmMirrorData !== false);
+  try { await this.displayMetadata(show, sameSource && subject); }
   catch (error) { C.record(this.state, `${show.title} · 显示数据读取失败：${error.message}`); }
-  await this.persist();
+  if (persist) await this.persist();
 };
 function displayShow(show, settings) {
   const expected = "bangumi";

@@ -253,7 +253,34 @@ function torrentHashes(bytes, metadata = null) {
         metadata.pieces = bytes.subarray(a,b);
       } else if (name === "length" || name === "piece length") {
         if (bytes[value] === 105) metadata[name] = Number(bytes.toString("ascii",value+1,pos-1));
-      } else if (name === "files") metadata.pack = true;
+      } else if (name === "files") {
+        metadata.pack = [];
+        if (bytes[value] !== 108) throw invalid();
+        let row = value + 1, offset = 0, index = 0;
+        while (row < pos - 1) {
+          if (bytes[row++] !== 100) throw invalid();
+          const entry = { offset };
+          while (bytes[row] !== 101) {
+            const [a,b] = string(row);
+            const field = bytes.toString("ascii",a,b);
+            row = skip(b,1);
+            if (field === "length") entry.size = Number(bytes.toString("ascii",b+1,row-1));
+            if (field === "attr" || field === "filehash") {
+              const [first,last] = string(b);
+              if (field === "attr") entry.pad = bytes.toString("ascii",first,last).includes("p");
+              else entry.digest = bytes.subarray(first,last);
+            }
+          }
+          row++;
+          if (!Number.isSafeInteger(entry.size) || entry.size < 0) throw invalid();
+          offset += entry.size;
+          if (!entry.pad) {
+            entry.index = index++;
+            metadata.pack.push(entry);
+          }
+        }
+        metadata.length = offset;
+      }
     }
   }
   const v1 = crypto.createHash("sha1").update(info).digest("hex");
@@ -428,7 +455,11 @@ AniLink.prototype.readDownloadFiles = async function () {
     C.record(this.state, `自动清除下载任务失败：${error.message}`);
   }
 };
-AniLink.prototype.downloadRelease = async function (s, article, allowStart = false, episodeId) {
+AniLink.prototype.downloadRelease = async function (s, article, allowStart = false, episodeId, expectedSubscription) {
+  const obsolete = () => expectedSubscription && (this.disposed || s.subscription !== expectedSubscription ||
+    !expectedSubscription.enabled || !this.state.shows.includes(s) || !s.episodes.some(e => e.id === episodeId &&
+      !e.watched && !e.skipBackfill && !e.files?.some(f => f.localExists !== false)));
+  if (obsolete()) return;
   if (!article.url) throw Error("资源没有 torrent 地址");
   const url = new URL(article.url);
   if (!["https:", "http:", "magnet:"].includes(url.protocol) || url.username || url.password) throw Error("无效种子地址");
@@ -451,11 +482,13 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   if (saved.some((file) => file.episodeId === ep.id && file.localOnly && file.localExists !== false))
     throw Error("此资源已经下载并绑定到本集");
   const tasks = await qb.call("torrents/info");
+  if (obsolete()) return;
   const existing = tasks.find((task) => torrentTaskHashes(task).some((hash) => hashes.includes(hash)));
   if (existing) {
     if (existing.category !== C.feedPath(s)) throw Error("此资源已在其他下载分类中");
     const tags = (existing.tags || "").split(",").map((value) => value.trim()).filter((value) => /^AniLink-\d+-Episode-\d+$/.test(value));
     if (tags.some((value) => value !== tag)) throw Error("此资源已绑定到其他分集");
+    if (tags.includes(tag) && expectedSubscription) return existing.save_path;
     if (tags.includes(tag)) throw Error("此资源已在下载队列");
     await qb.call("torrents/addTags", { hashes: existing.hash, tags: taskTags });
     C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
@@ -499,6 +532,7 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   chunks.push(Buffer.from(`--${boundary}--\r\n`));
   const payload = Buffer.concat(chunks);
   if (!qb.cookie) await qb.login();
+  if (obsolete()) return;
   const response = await this.http.request(
     C.baseUrl(this.state.settings.qbUrl) + "/api/v2/torrents/add",
     "POST",
@@ -566,7 +600,7 @@ AniLink.prototype.downloadEpisode = async function (s, e) {
 };
 
 
-// Recover a completed single-file v1 torrent after the login helper exits.
+// Recover a completed v1 torrent after the login helper exits.
 // RSS proves the episode, the info hash proves the torrent, pieces prove the file.
 AniLink.prototype.restoreOfflineTasks = async function (show) {
   const files = (show.unmatched || []).filter(f => f.localOnly && !f.hash && f.localIdentity && f.localExists);
@@ -584,41 +618,65 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
   }
   for (const [hash,id] of hashes) {
     const ep = id && show.episodes.find(e => e.id === id);
-    if (!ep || this.disposed || allFiles(show).some(f => f.hash === hash)) continue;
+    if (!ep || this.disposed) continue;
     try {
       const filename = path.join(root,hash+".torrent");
       if ((await fs.stat(filename)).size > 16777216) continue;
       const meta = {};
-      if (torrentHashes(await fs.readFile(filename),meta)[0] !== hash || meta.pack) continue;
+      if (torrentHashes(await fs.readFile(filename),meta)[0] !== hash) continue;
       const block = meta["piece length"];
       if (!Number.isSafeInteger(block) || block < 1 || block > 33554432 ||
           !meta.length || meta.pieces?.length !== 20*Math.ceil(meta.length/block)) continue;
-      const matches = [];
-      for (const file of files) {
-        if (file.hash || (await fs.stat(file.path)).size !== meta.length) continue;
-        const handle = await fs.open(file.path,"r");
-        try {
-          const buffer = Buffer.alloc(block);
-          let offset = 0;
-          while (offset < meta.length && !this.disposed) {
-            const count = Math.min(block,meta.length-offset);
-            const index = 20*(offset/block);
-            if ((await handle.read(buffer,0,count,offset)).bytesRead !== count ||
-                !crypto.createHash("sha1").update(buffer.subarray(0,count)).digest().equals(meta.pieces.subarray(index,index+20))) break;
-            offset += count;
-          }
-          if (offset === meta.length && C.localMediaIdentity(await handle.stat()) === file.localIdentity) matches.push(file);
-        } finally { await handle.close(); }
+      if (show.releaseBindings?.[hash] && show.releaseBindings[hash].id !== id) continue;
+      const entries = meta.pack || [{ size:meta.length, index:0, offset:0 }];
+      const variant = rows.some(row => (C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link)) === hash &&
+        /(?:TV|放送).*?(?:无修|無修|解除|uncensored)/i.test(row.title) && C.isSingleRelease(show,row.title,id));
+      for (const entry of entries) {
+        if (allFiles(show).some(f => f.hash === hash && f.index === entry.index)) continue;
+        const binding = show.torrentBindings?.[hash + ":" + entry.index];
+        if (meta.pack && (!variant || entries.length !== 2) && !binding) continue;
+        const target = binding ? show.episodes.find(e => e.id === binding.id) : ep;
+        if (!target || !entry.size) continue;
+        const matches = [];
+        for (const file of files) {
+          if (file.hash || (await fs.stat(file.path)).size !== entry.size) continue;
+          const handle = await fs.open(file.path,"r");
+          try {
+            const next = entries.find(item => item.index === entry.index + 1);
+            const tail = entry.size % block;
+            const padded = tail && entry.offset + entry.size < meta.length &&
+              (next?.offset ?? meta.length) >= entry.offset + entry.size + block - tail;
+            const buffer = Buffer.alloc(padded ? block : Math.min(block,entry.size));
+            const aligned = entry.offset % block === 0 && (!tail || padded || entry.offset + entry.size === meta.length);
+            const digest = !aligned && entry.digest?.length === 20 ? crypto.createHash("sha1") : null;
+            if (!digest && !aligned) continue;
+            let offset = 0;
+            while (offset < entry.size && !this.disposed) {
+              const count = Math.min(block,entry.size-offset);
+              if ((await handle.read(buffer,0,count,offset)).bytesRead !== count) break;
+              if (padded && count < block) buffer.fill(0,count);
+              const chunk = buffer.subarray(0,padded && aligned ? block : count);
+              if (digest) digest.update(chunk);
+              else {
+                const index = 20*((entry.offset+offset)/block);
+                if (!crypto.createHash("sha1").update(chunk).digest().equals(meta.pieces.subarray(index,index+20))) break;
+              }
+              offset += count;
+            }
+            if (offset === entry.size && (!digest || digest.digest().equals(entry.digest)) &&
+                C.localMediaIdentity(await handle.stat()) === file.localIdentity) matches.push(file);
+          } finally { await handle.close(); }
+        }
+        const file = matches[0];
+        if (matches.length !== 1 || !show.unmatched.includes(file) || !show.episodes.includes(target) ||
+            this.disposed || C.localMediaIdentity(await fs.stat(file.path)) !== file.localIdentity) continue;
+        Object.assign(file,{hash,index:entry.index,size:entry.size,episodeId:target.id,localOnly:false});
+        target.files.push(file);
+        show.unmatched = show.unmatched.filter(f => f !== file);
+        C.rememberMedia(show,file,target.id);
+        if (!meta.pack || variant) C.rememberRelease(show,[hash],id,true);
+        C.record(this.state,show.title + " · 已通过种子校验恢复分集 " + target.id);
       }
-      const file = matches[0];
-      if (matches.length !== 1 || !show.unmatched.includes(file) || !show.episodes.includes(ep) ||
-          this.disposed || C.localMediaIdentity(await fs.stat(file.path)) !== file.localIdentity) continue;
-      Object.assign(file,{hash,index:0,size:meta.length,episodeId:id,localOnly:false});
-      ep.files.push(file);
-      show.unmatched = show.unmatched.filter(f => f !== file);
-      C.rememberMedia(show,file,id);
-      C.rememberRelease(show,[hash],id,true);
-      C.record(this.state,show.title + " · 已通过种子分块校验恢复分集 " + id);
     } catch (error) {
       if (error.code !== "ENOENT") C.record(this.state,show.title + " · 离线任务校验失败：" + error.message);
     }

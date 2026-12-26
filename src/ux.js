@@ -372,15 +372,22 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
     if (!checked.has(key)) checked.set(key, fs.stat(filename).catch(() => null));
     return checked.get(key);
   };
-  for (const s of shows) {
-    if (s.status === 0) continue;
+  // Prepare independent directory lookups in bounded batches. Ownership updates remain serial.
+  const folders = new Map();
+  const active = shows.filter(s => s.status !== 0);
+  for (let i = 0; i < active.length; i += 8) {
+    if (this.disposed) return;
+    await Promise.all(active.slice(i,i+8).map(async s => folders.set(s,await this.libraryDirectories(s))));
+  }
+  for (const s of active) {
+    if (this.disposed) return;
     const pending = new Map();
     const history = new Map();
     for (const [coordinate, record] of Object.entries(s.torrentBindings || {})) {
       if (!record.identity) continue;
       history.set(record.identity, history.has(record.identity) ? null : { coordinate, record });
     }
-    const directories = await this.libraryDirectories(s);
+    const directories = folders.get(s);
     const visited = new Set();
     const walk = async (dir, depth) => {
       const folder = C.mediaPathKey(dir);
@@ -457,6 +464,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
       if (file.localExists) file.localIdentity ||= C.localMediaIdentity(stat);
     }
   }
+  return checked;
 };
 AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true } = {}) {
   const exe = this.state.settings.qbExe;
@@ -504,8 +512,9 @@ AniLink.prototype.runScheduler = async function (args = []) {
   if (!exe) throw Error("请先选择 qBittorrent 程序路径");
   await this.prepareSchedulerScripts(root);
   await fs.access(exe);
-  await fs.writeFile(config + ".tmp", JSON.stringify({ dataFile: this.deviceFile, deviceSettingsFile: this.deviceIdentityFile, exe, profile: this.state.settings.qbProfile || "" }), "utf8");
-  await fs.rename(config + ".tmp", config);
+  const temporary = config + "." + crypto.randomBytes(8).toString("hex") + ".tmp";
+  await fs.writeFile(temporary, JSON.stringify({ dataFile: this.deviceFile, deviceSettingsFile: this.deviceIdentityFile, exe, profile: this.state.settings.qbProfile || "" }), "utf8");
+  await fs.rename(temporary, config);
   const powerShell = path.join(process.env.SystemRoot || "C:/Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   await new Promise((resolve, reject) => {
     const child = execFile(powerShell, ["-NoProfile", "-WindowStyle", "Hidden", "-File", script, ...args], { windowsHide: true }, () => {});

@@ -593,7 +593,11 @@ class AniLink extends Plugin {
           Date.now() - (this.lastPoll || 0) >=
             Math.max(1, Number(this.state.settings.rssRefreshMinutes) || 1) * 60000
         )
-          this.run(async () => { await this.refreshRssSubscriptions(); await this.refresh(false); }, true);
+          this.run(async () => {
+            const online = await this.qb().call("app/version").then(() => true, () => false);
+            if (online) await this.refreshRssSubscriptions();
+            await this.refresh(false);
+          }, true);
       }, 10000),
     );
   }

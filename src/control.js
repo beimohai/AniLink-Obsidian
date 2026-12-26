@@ -235,14 +235,14 @@ AniLink.prototype.refreshMedia = async function () {
     ),
   );
   await this.syncDownloadFiles();
-  await this.scanLocalVideos();
+  const checked = await this.scanLocalVideos();
   for (const s of this.state.shows) {
     for (const e of s.episodes)
       for (const f of e.files || []) {
         if (f.progress !== 1 || f.remotePath) continue;
         try {
-          const stat = await fs.stat(f.path);
-          f.localExists = stat.isFile() && (!f.localIdentity || f.localIdentity === C.localMediaIdentity(stat));
+          const stat = await (checked?.get(C.mediaPathKey(f.path)) || fs.stat(f.path));
+          f.localExists = !!stat?.isFile() && (!f.size || stat.size === f.size) && (!f.localIdentity || f.localIdentity === C.localMediaIdentity(stat));
           if (!f.completedAt) f.completedAt = Date.now();
         } catch {
           f.localExists = false;

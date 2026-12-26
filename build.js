@@ -36,7 +36,7 @@ const header = [
 ].join("\n");
 const source = header + fs
   .readFileSync("src/main.js", "utf8")
-  .replace(/^"use strict";\s*/, "")
+  .replace(/^"use strict";\s*/m, "")
   .replace(
     /module\.exports\s*=\s*AniLink\s*;/,
     () =>
@@ -68,7 +68,7 @@ const source = header + fs
             .replace(
               /require\("\.\/sync-model"\)/,
               () =>
-                `(()=>{const module={exports:{}};${fs.readFileSync("src/sync-model.js", "utf8").replace(/^"use strict";/, "")}\nreturn module.exports;})()`,
+                `(()=>{const module={exports:{}};${fs.readFileSync("src/sync-model.js", "utf8").replace(/^"use strict";/m, "")}\nreturn module.exports;})()`,
             ),
         )
         .join("\n") + "\nmodule.exports=Platform?.isMobile ? MobileAniLink : AniLink;",
@@ -77,7 +77,7 @@ fs.writeFileSync(
   "main.js",
   source.replace(/\r\n?/g, "\n").replace(
     /require\((['"])\.\/core\1\)/,
-    () => `(()=>{const module={exports:{}};${core.replace(/^"use strict";/, "").replace(/^const \{ Platform \} = typeof window === "undefined"[^\n]*\n/m, '').replace(/^const path = Platform\.isDesktop[^\n]*\n/m, '')}\nreturn module.exports;})()`,
+    () => `(()=>{const module={exports:{}};${core.replace(/^"use strict";/m, "").replace(/^const \{ Platform \} = typeof window === "undefined"[^\n]*\n/m, '').replace(/^const path = Platform\.isDesktop[^\n]*\n/m, '')}\nreturn module.exports;})()`,
   ),
 );
 console.log("Built main.js (no external runtime dependencies)");

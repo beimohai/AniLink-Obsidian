@@ -1732,3 +1732,58 @@ test("offline recovery verifies every torrent piece, including the final short p
   assert.equal(s.episodes[10].files[0].hash,hash);
   assert.equal(s.unmatched.length,0);
 });
+
+test("offline dual variants verify padded pieces and preserve real file indexes", async t => {
+  const path = require("node:path"), crypto = require("node:crypto");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(),"anilink-dual-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const base = path.join(root,"qBittorrent","data","BT_backup");
+  fs.mkdirSync(base,{recursive:true});
+  const sha = data => crypto.createHash("sha1").update(data).digest();
+  const info = Buffer.concat([Buffer.from("d5:filesld6:lengthi2e4:pathl5:a.mkvee" +
+    "d4:attr1:p6:lengthi1e4:pathl3:padee" +
+    "d6:lengthi3e4:pathl5:b.mkveee4:name4:show12:piece lengthi3e6:pieces40:"),sha(Buffer.from([97,98,0])),sha("xyz"),Buffer.from("e")]);
+  const hash = sha(info).toString("hex");
+  fs.writeFileSync(path.join(base,hash+".torrent"),Buffer.concat([Buffer.from("d4:info"),info,Buffer.from("e")]));
+  const p=plugin(harness().http),s=fixture();
+  p.state.settings.qbProfile=root;
+  s.subscription.feed="https://example.test/feed";
+  let title="Show - 11";
+  p.cachedArticles=async()=>[{url:"magnet:?xt=urn:btih:"+hash,title}];
+  s.unmatched=["xyz","ab","ax"].map(data=>{
+    const filename=path.join(root,data+".mkv");
+    fs.writeFileSync(filename,data);
+    return {path:filename,localOnly:true,localExists:true,localIdentity:C.localMediaIdentity(fs.statSync(filename))};
+  });
+  await p.restoreOfflineTasks(s);
+  assert.equal(s.unmatched.length,3);
+  title="[TV版&无修版] Show - EP11";
+  await p.restoreOfflineTasks(s);
+  assert.deepEqual(s.episodes[10].files.map(f=>f.index),[0,1]);
+  assert.equal(s.unmatched.length,1);
+});
+test("batch metadata refresh bounds parallelism and persists only once",async()=>{
+  const p=plugin(harness().http);
+  let saves=0,active=0,peak=0,calls=0;
+  p.state.shows=Array.from({length:9},(_,i)=>({...fixture(),id:i+1,status:3}));
+  p.persist=async()=>{saves++};
+  p.refreshAccount=async()=>{};
+  p.bgm=()=>({call:async endpoint=>{
+    calls++;peak=Math.max(peak,++active);
+    await new Promise(resolve=>setTimeout(resolve,5));
+    active--;return {id:Number(endpoint.split("/").pop()),name:"Test"};
+  },episodes:async()=>[]});
+  await p.refreshMetadata();
+  assert.equal(calls,9);
+  assert.equal(peak,3);
+  assert.equal(saves,1);
+  assert.ok(p.state.shows.every(s=>s.displayMetadata?.title==="Test"));
+});
+test("paused subscriptions cannot enqueue after a delayed torrent request",async()=>{
+  const p=plugin(harness().http),s=fixture();
+  p.state.shows=[s];
+  s.subscription.enabled=true;
+  p.ensureDownloader=async()=>{s.subscription.enabled=false};
+  p.qb=()=>({call:async endpoint=>{assert.equal(endpoint,"torrents/info");return []}});
+  await p.downloadRelease(s,{url:"magnet:?xt=urn:btih:"+"c".repeat(40),title:"Show - 11"},false,110,s.subscription);
+});

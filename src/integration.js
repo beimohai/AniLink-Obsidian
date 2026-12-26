@@ -42,15 +42,15 @@ AniLink.prototype.removeShow = function (s) {
     s,
   );
 };
-AniLink.prototype.updateEpisodes = async function (s) {
+AniLink.prototype.updateEpisodes = async function (s, persist = true) {
   if (s.demo) return;
   this.metadataRequests ||= new Map();
   if (this.metadataRequests.has(s.id)) return this.metadataRequests.get(s.id);
-  const pending = this.loadEpisodeMetadata(s).finally(() => this.metadataRequests.delete(s.id));
+  const pending = this.loadEpisodeMetadata(s, persist).finally(() => this.metadataRequests.delete(s.id));
   this.metadataRequests.set(s.id, pending);
   return pending;
 };
-AniLink.prototype.loadEpisodeMetadata = async function (s) {
+AniLink.prototype.loadEpisodeMetadata = async function (s, persist) {
   const [subject, rows] = await Promise.all([
     this.bgm().call(`/v0/subjects/${s.id}`),
     this.bgm().episodes(s.id),
@@ -82,7 +82,8 @@ AniLink.prototype.loadEpisodeMetadata = async function (s) {
     subject.total_episodes;
   s.metadataAt = Date.now();
   s.metadataError = "";
-  await this.persist();
+  if (persist) await this.persist();
+  return subject;
 };
 AniLink.prototype.ensureBangumiAliases = function (show) {
   const id = Number(show.id);
@@ -121,22 +122,29 @@ AniLink.prototype.refreshMetadata = async function () {
         }
       }
     } catch  { /* Best-effort optional operation; retain the existing state on failure. */ }
-  for (const s of this.state.shows.filter(
+  const due = this.state.shows.filter(
     (s) =>
       !s.demo &&
       (s.status === 1 || s.status === 3 || s.subscription.enabled) &&
       Date.now() - (s.metadataAttempt || s.metadataAt || 0) >
         6 * 3600000,
-  )) {
-    s.metadataAttempt = Date.now();
-    try {
-      await this.updateEpisodes(s);
-    } catch (e) {
-      s.metadataError = e.message;
-      C.record(this.state, `${s.title}：分集资料更新失败，将自动重试`);
-      s.metadataAttempt = Date.now() - 5 * 3600000;
+  );
+  let cursor = 0;
+  const worker = async () => {
+    while (!this.disposed && cursor < due.length) {
+      const s = due[cursor++];
+      s.metadataAttempt = Date.now();
+      try {
+        await this.updateEpisodes(s, false);
+      } catch (e) {
+        s.metadataError = e.message;
+        C.record(this.state, s.title + " · 分集资料更新失败：" + e.message);
+        s.metadataAttempt = Date.now() - 5 * 3600000;
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({length:Math.min(3,due.length)},worker));
+  if (due.length) await this.persist();
   await this.refreshAccount();
 };
 AniLink.prototype.addWish = async function (subject) {
