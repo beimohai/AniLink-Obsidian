@@ -176,6 +176,7 @@ class Dashboard extends ItemView {
   render() {
     const scroll = this.contentEl.querySelector(".al-cards")?.scrollTop || 0;
     this.applyShelfDefaults();
+    this.contentEl.dataset.columns = this.p.state.settings.shelfColumns || "auto";
     this.renderWithScroll();
     this.bindDashboardActions();
     this.applyShelfControls();
@@ -279,6 +280,8 @@ class Dashboard extends ItemView {
     });
   }
   renderCards(cards) {
+    const top = cards.scrollTop;
+    cards.onscroll = null;
     cards.empty();
     const list = this.p.state.shows.filter((s) => {
       const ready = s.episodes.some(
@@ -301,7 +304,42 @@ class Dashboard extends ItemView {
         text: "这里还没有番剧。",
         cls: "al-empty",
       });
-    for (const s of list) {
+    const virtual = !Platform.isMobile && list.length > 60 && cards.clientHeight > 0;
+    cards.classList.toggle("al-virtual", virtual);
+    let start = 0, end = list.length, remaining = 0;
+    const spacer = height => {
+      if (height > 0) cards.createDiv("al-card-space").style.setProperty("height", height + "px");
+    };
+    if (virtual) {
+      const win = cards.ownerDocument.defaultView;
+      const css = win.getComputedStyle(cards);
+      const columns = css.gridTemplateColumns.split(" ").length;
+      const gap = parseFloat(css.rowGap) || 0;
+      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 166) + gap;
+      const rows = Math.ceil(list.length / columns);
+      const visible = Math.ceil(cards.clientHeight / stride) + 1;
+      const first = scroll => Math.max(0, Math.min(rows-visible, Math.floor(scroll/stride)));
+      const page = scroll => Math.floor(first(scroll)/6);
+      const current = page(top);
+      const from = Math.max(0,current*6-6);
+      const until = Math.min(rows,current*6+visible+12);
+      start = from*columns;
+      end = until*columns;
+      spacer(from*stride-gap);
+      remaining = (rows-until)*stride-gap;
+      let scheduled = false;
+      cards.onscroll = () => {
+        if (scheduled || current === page(cards.scrollTop)) return;
+        scheduled = true;
+        const handler = cards.onscroll;
+        win.requestAnimationFrame(() => {
+          scheduled = false;
+          if (cards.isConnected && cards.onscroll === handler && current !== page(cards.scrollTop))
+            this.renderCards(cards);
+        });
+      };
+    }
+    for (const s of list.slice(start,end)) {
       const card = cards.createEl("button", {
         cls: "al-card" + (this.selected === s.id ? " al-selected" : ""),
       });
@@ -358,9 +396,11 @@ class Dashboard extends ItemView {
       });
       if (s.demo) meta.createEl("span", { text: " 演练", cls: "al-muted" });
     }
+    spacer(remaining);
+    if (virtual) cards.scrollTop = top;
   }
   /** @param {HTMLElement} el @param {AniLinkData.Show} s */
-  renderDetail(el, s) {
+  renderBaseDetail(el, s) {
     const p = this.p;
     const head = el.createDiv("al-detail-head");
     const titleBlock = head.createDiv("al-title-block");

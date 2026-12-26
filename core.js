@@ -637,13 +637,19 @@ class Http {
   }
   /** @param {string} url @param {string} method @param {string | ArrayBuffer} body @param {Record<string, string>} headers */
   async request(url, method = "GET", body, headers = {}) {
-    const r = await this.transport({
-      url,
-      method,
-      body,
-      headers,
-      throw: false,
-    });
+    const read = () => this.transport({ url, method, body, headers, throw: false });
+    const retry = method === "GET" && /^https:\/\//i.test(url) && body == null;
+    let r;
+    try {
+      r = await read();
+    } catch (error) {
+      if (!retry || !/ECONNRESET|EAI_AGAIN|ERR_CONNECTION_RESET/.test(String(error))) throw error;
+    }
+    if (retry && (!r || [502,503,504].includes(r.status))) {
+      await new Promise(resolve => setTimeout(resolve,250));
+      r = await read();
+    }
+    if (!r) throw Error("无响应");
     if (r.status < 200 || r.status >= 300)
       throw Error(`请求失败 HTTP ${r.status}`);
     return r;

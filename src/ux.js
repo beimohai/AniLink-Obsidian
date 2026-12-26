@@ -166,9 +166,8 @@ AniLink.prototype.subscriptionsManager = function () {
     }
   }).open();
 };
-const compactDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  compactDetail.call(this, el, s);
+Dashboard.prototype.renderSubscriptionStrip = function (el, s) {
+  this.renderReviewActions(el, s);
   const head = el.querySelector(".al-detail-head");
   if (head) {
     const row = head.createDiv("al-subscription-strip");
@@ -238,11 +237,10 @@ Dashboard.prototype.renderQuarterControls = function () {
 };
 
 
-const flatDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
+Dashboard.prototype.renderFlatWorkspace = function (el, s) {
   const previous = this.tab;
   this.tab = "episodes";
-  flatDetail.call(this, el, s);
+  this.renderSubscriptionStrip(el, s);
   el.querySelector(".al-tabs")?.remove();
   el.querySelector(".al-subscription-strip")?.remove();
   const body = el.querySelector(".al-tab-body");
@@ -257,7 +255,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   ]) {
     const temp = el.createDiv();
     this.tab = tab;
-    flatDetail.call(this, temp, s);
+    this.renderSubscriptionStrip(temp, s);
     const section = body.createDiv("al-work-section al-section-" + tab);
     section.createEl("h3", { text: title });
     const source = temp.querySelector(".al-tab-body");
@@ -336,12 +334,7 @@ AniLink.prototype.confirm = function (title, text, fn, selected) {
     );
   }).open();
 };
-const polishedDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  polishedDetail.call(this, el, s);
-  const head = el.querySelector(".al-detail-head .al-actions");
-  if (head) button(head, "弹幕", () => this.p.danmakuModal(s));
-};
+
 AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   if (this.state.settings.remoteEnabled) {
     await this.scanRemoteVideos();
@@ -572,9 +565,8 @@ Dashboard.prototype.tidyDashboard = function () {
     if (details) details.remove();
   }
 };
-const mergedDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  mergedDetail.call(this, el, s);
+Dashboard.prototype.renderWatchSection = function (el, s) {
+  this.renderFlatWorkspace(el, s);
   const watch = el.querySelector(".al-watch-section"),
     sub = el.querySelector(".al-section-subscription");
   if (watch && sub) {
@@ -602,8 +594,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
       if (p.textContent === "尚未选择字幕组") p.remove();
   }
 };
-const stableDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
+Dashboard.prototype.renderStableWorkspace = function (el, s) {
   const trend = el.querySelector(".al-section-trend"),
     body = el.querySelector(".al-flat-workspace");
   if (
@@ -615,7 +606,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     const temp = el.ownerDocument.createElement("div");
     this.renderingSections = true;
     try {
-      stableDetail.call(this, temp, s);
+      this.renderWatchSection(temp, s);
     } finally {
       this.renderingSections = false;
     }
@@ -628,7 +619,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
         body.insertBefore(child, trend);
   } else {
     el.empty();
-    stableDetail.call(this, el, s);
+    this.renderWatchSection(el, s);
   }
   this.alignWorkspace?.();
   this.fitInformation?.();
@@ -678,9 +669,8 @@ Dashboard.prototype.alignDashboard = function (scroll) {
   }
   this.alignWorkspace();
 };
-const informationDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  informationDetail.call(this, el, s);
+Dashboard.prototype.renderInformationPanel = function (el, s) {
+  this.renderStableWorkspace(el, s);
   const panel = el.querySelector(".al-section-trend");
   for (const b of el.querySelectorAll(
     ".al-section-review > .al-actions button",
@@ -829,9 +819,8 @@ AniLink.prototype.findSources = async function (show, query) {
   if (failure) throw failure;
   return [];
 };
-const relocatedSubscription = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  relocatedSubscription.call(this, el, show);
+Dashboard.prototype.renderInlineSubscription = function (el, show) {
+  this.renderInformationPanel(el, show);
   const sub = el.querySelector(".al-inline-subscription");
   const state = sub?.querySelector(".al-subscription-state");
   const group = sub?.querySelector(":scope > p");
@@ -995,9 +984,8 @@ Dashboard.prototype.bindRefreshAction = function () {
     this.p.openWebsite(`https://yuc.wiki/${now.getFullYear()}${month}/`);
   });
 };
-const settledDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  settledDetail.call(this, el, show);
+Dashboard.prototype.renderSubscriptionToggle = function (el, show) {
+  this.renderInlineSubscription(el, show);
   const sub = el.querySelector(".al-inline-subscription");
   const state = sub?.querySelector(".al-subscription-state");
   const toggle = [...(sub?.querySelectorAll("button") || [])].find((b) =>
@@ -1036,9 +1024,8 @@ Dashboard.prototype.bindShelfDefaults = function () {
 };
 
 
-const visibleLoadingDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  visibleLoadingDetail.call(this, el, show);
+Dashboard.prototype.renderVisibleTrend = function (el, show) {
+  this.renderSubscriptionToggle(el, show);
   const panel = el.querySelector(".al-section-trend");
   if (!panel || panel.dataset.visibleLoading) return;
   panel.dataset.visibleLoading = "1";
@@ -1222,6 +1209,8 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
   if (shortName && Number(episode.sort) > 0 && Number(episode.sort) !== number)
     queries.set(shortName + " 第" + episode.sort + "话", 1);
   this.biliSearchCache ||= new Map();
+  for (const [key, value] of this.biliSearchCache)
+    if (Date.now() - value.at >= 90000) this.biliSearchCache.delete(key);
   const search = async (keyword, limit) => {
     try {
       for (let page = 1; page <= limit; page++) {
@@ -1295,10 +1284,10 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
             const audioUrl = audio?.baseUrl || audio?.base_url;
             if (!audioUrl) throw Error("来源音轨不可用");
             try {
-              calibration = await this.alignSourceAudio(audioUrl, file.path, { verifyEpisode });
+              calibration = await this.queueAlignment(audioUrl, file.path, { verifyEpisode });
             } catch (error) {
               if (verifyEpisode || !/Opening audio confidence|Ambiguous opening audio/i.test(error.message)) throw error;
-              calibration = await this.alignSourceAudio(audioUrl, file.path, { verifyEpisode: true });
+              calibration = await this.queueAlignment(audioUrl, file.path, { verifyEpisode: true });
             }
           }
           const result = await this.http.request(
@@ -1453,7 +1442,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
           if (this.disposed) break;
           const media = next.files?.find((item) => item.path && item.progress === 1 && item.localExists !== false && !item.remotePath);
           if (!media || (media.danmakuOptions === danmakuOptions(this.state.settings, show, next) && Date.now() - media.danmakuPreparedAt < 6 * 3600000)) continue;
-          try { await this.prepareUploaderDanmaku(show, next, media); }
+          try { await this.prepareUploaderDanmaku(show, next, media, true); }
           catch (error) { C.record(this.state, "预抓取弹幕：" + error.message); }
         }
       } finally { this.danmakuPrefetchRunning = false; }
@@ -1472,9 +1461,8 @@ AniLink.prototype.suspendSearch = function (modal) {
   });
   this.register(() => this.app.workspace.offref(event));
 };
-const cleanDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  cleanDetail.call(this, el, show);
+Dashboard.prototype.renderCleanSubscription = function (el, show) {
+  this.renderVisibleTrend(el, show);
   const sub = el.querySelector(".al-inline-subscription");
   for (const node of sub?.querySelectorAll(
     "p,.al-error,.al-subscription-state",
@@ -1549,7 +1537,7 @@ AniLink.prototype.retryPendingCleanup = async function () {
     }
   }
 };
-AniLink.prototype.settingsModal = function () {
+AniLink.prototype.buildConnectionsModal = function () {
   new Panel(this, "连接配置", (el, modal) => {
     modal.modalEl.addClass("al-connections-flat");
     const inputs = {},
@@ -1658,12 +1646,7 @@ Dashboard.prototype.bindConnections = function () {
     this.app.setting.openTabById(this.p.manifest.id);
   });
 };
-const removeDanmakuButton = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  removeDanmakuButton.call(this, el, show);
-  for (const button of el.querySelectorAll("button"))
-    if (button.textContent === "弹幕") button.remove();
-};
+
 
 
 
@@ -1818,9 +1801,8 @@ Dashboard.prototype.orderToolbar = function () {
 };
 
 
-const refinedConnections = AniLink.prototype.settingsModal;
 AniLink.prototype.settingsModal = function () {
-  refinedConnections.call(this);
+  this.buildConnectionsModal();
   const modal = [...(this.panels || [])].at(-1);
   if (!modal) return;
   modal.titleEl.empty();
@@ -1989,6 +1971,8 @@ Dashboard.prototype.adaptDashboard = function () {
     this.masterDetailCompact = compact;
     this.masterDetailObserver = new ResizeObserver(() => {
       const next = root.clientWidth <= 620;
+      const shelf = root.querySelector(".al-cards.al-virtual");
+      if (shelf && root.isConnected && next === this.masterDetailCompact) this.renderCards(shelf);
       if (root.isConnected && next !== this.masterDetailCompact) {
         this.masterDetailCompact = next;
         this.render();

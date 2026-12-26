@@ -249,10 +249,55 @@ AniLink.prototype.play = async function (show, episode, file) {
   }
 };
 const settingsUploader = AniLink.prototype.prepareUploaderDanmaku;
-AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) {
+AniLink.prototype.queueAlignment = function (...args) {
+  const task = (this.alignmentTail || Promise.resolve()).then(() => {
+    if (this.disposed) throw Error("插件已卸载");
+    return this.alignSourceAudio(...args);
+  });
+  this.alignmentTail = task.then(() => undefined, () => undefined);
+  return task;
+};
+
+AniLink.prototype.prepareUploaderDanmaku = function (show, episode, file, background = false) {
+  if (this.disposed) return Promise.resolve();
+  const jobs = this.danmakuJobs ||= new Map();
+  const key = JSON.stringify([show.id, episode.id, mediaFileKey(file), file.path, file.localIdentity]);
+  const pending = jobs.get(key);
+  if (pending) {
+    if (!background) pending.background = false;
+    this.pumpDanmaku();
+    return pending.promise;
+  }
+  const job = { show, episode, file, background, key };
+  job.promise = new Promise((resolve,reject) => Object.assign(job,{resolve,reject}));
+  jobs.set(key,job);
+  this.pumpDanmaku();
+  return job.promise;
+};
+
+AniLink.prototype.pumpDanmaku = function () {
+  const jobs = [...this.danmakuJobs.values()];
+  const active = jobs.filter(j => j.running);
+  if (this.disposed || active.length >= 2) return;
+  const job = jobs.find(j => !j.running && !j.background) ||
+    (!active.length && jobs.find(j => !j.running));
+  if (!job) return;
+  job.running = true;
+  const finish = () => {
+    this.danmakuJobs.delete(job.key);
+    this.pumpDanmaku();
+  };
+  this.runDanmakuJob(job.show, job.episode, job.file).then(
+    result => { finish(); job.resolve(result); },
+    error => { finish(); job.reject(error); },
+  );
+};
+
+AniLink.prototype.runDanmakuJob = async function (show, episode, file) {
   let uploaderResult;
   try { uploaderResult = await settingsUploader.call(this, show, episode, file); }
   catch (error) { C.record(this.state, `${show.title} 第${episode.sort}集 · UP ${C.biliUploaderIds(this.state.settings.biliUploaders).join(",")} · 弹幕获取失败：${error.message}`); }
+  if (this.disposed) return;
   if (this.state.settings.biliOfficialFirst !== false) {
     try {
       let url = show.biliOfficialUrl;
@@ -453,9 +498,8 @@ AniLink.prototype.openWebsite = function (value) {
   return settingsOpenWebsite.call(this, url.href);
 };
 
-const settingsDetail = Dashboard.prototype.renderDetail;
 Dashboard.prototype.renderDetail = function (el, show) {
-  settingsDetail.call(this, el, show);
+  this.renderCleanSubscription(el, show);
   if (this.p.state.settings.bgmMirror && this.p.state.settings.bgmMirrorWeb !== false) {
     for (const guest of el.querySelectorAll("webview")) {
       const src = guest.getAttribute("src");
@@ -489,6 +533,10 @@ AniLink.prototype.onload = async function () {
 
 const settingsUnload = AniLink.prototype.onunload;
 AniLink.prototype.onunload = function () {
+  for (const job of this.danmakuJobs?.values() || []) if (!job.running) job.resolve();
+  this.danmakuJobs?.clear();
+  for (const cache of [this.aniclipCache,this.biliUploaderCache,this.biliSearchCache,this.rssBindingFeedCache])
+    cache?.clear();
   this.exitSyncRunning = true;
   const finish = async () => {
     await this.cleanupChain;

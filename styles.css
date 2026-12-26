@@ -3411,3 +3411,9 @@ body.is-mobile .mod-settings .al-plugin-settings.al-settings-v2 .al-sync-interva
 @media (prefers-reduced-motion: reduce) {
   .al-root .al-card, .al-root .al-episode-tile { transition: none; }
 }
+
+.al-root .al-cards.al-virtual { --al-row-height: 166px; overflow-anchor: none; }
+.al-root[data-density="compact"] .al-cards.al-virtual { --al-row-height: 136px; }
+.al-root .al-virtual > .al-card { height: var(--al-row-height); min-height: var(--al-row-height); }
+.al-root .al-card-space { grid-column: 1 / -1; pointer-events: none; }
+body.is-mobile .al-mobile-dashboard .al-card { content-visibility: auto; contain-intrinsic-size: auto 150px; }

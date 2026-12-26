@@ -24,7 +24,11 @@ AniLink.prototype.officialCuts = async function (show, episode, sourceCid) {
   const quarter = date.getUTCFullYear() + "." + (Math.floor(date.getUTCMonth() / 3) * 3 + 1);
   this.aniclipCache ||= new Map();
   try {
-    if (!this.aniclipCache.has(quarter)) this.aniclipCache.set(quarter, await this.http.json("https://aniclip.xrzyun.eu.org/timeline/" + quarter + ".json"));
+    if (!this.aniclipCache.has(quarter)) {
+      const data = await this.http.json("https://aniclip.xrzyun.eu.org/timeline/" + quarter + ".json");
+      if (this.aniclipCache.size >= 12) this.aniclipCache.delete(this.aniclipCache.keys().next().value);
+      this.aniclipCache.set(quarter,data);
+    }
     const document = this.aniclipCache.get(quarter);
     const names = C.biliNames(show);
     const entry = Object.values(document.data?.[quarter] || {}).find((item) => item && names.includes(item.title));

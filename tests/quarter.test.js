@@ -1787,3 +1787,47 @@ test("paused subscriptions cannot enqueue after a delayed torrent request",async
   p.qb=()=>({call:async endpoint=>{assert.equal(endpoint,"torrents/info");return []}});
   await p.downloadRelease(s,{url:"magnet:?xt=urn:btih:"+"c".repeat(40),title:"Show - 11"},false,110,s.subscription);
 });
+
+test("cross-file pieces require trusted coordinates and correct boundary bytes", async t => {
+  const path = require("node:path"), crypto = require("node:crypto");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(),"anilink-dual-"));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const base = path.join(root,"qBittorrent","data","BT_backup");
+  fs.mkdirSync(base,{recursive:true});
+  const sha = data => crypto.createHash("sha1").update(data).digest();
+  const info = Buffer.concat([Buffer.from("d5:filesld6:lengthi2e4:pathl5:a.mkvee" +
+    "d6:lengthi3e4:pathl5:b.mkveee4:name4:show12:piece lengthi3e6:pieces40:"),sha("abx"),sha("yz"),Buffer.from("e")]);
+  const hash = sha(info).toString("hex");
+  fs.writeFileSync(path.join(base,hash+".torrent"),Buffer.concat([Buffer.from("d4:info"),info,Buffer.from("e")]));
+  const p=plugin(harness().http),s=fixture();
+  p.state.settings.qbProfile=root;
+  s.torrentBindings={[hash+":0"]:{id:101},[hash+":1"]:{id:100}};
+  for (const bytes of ["qyz","xyz"]) {
+    s.unmatched=[bytes,"ab"].map(data=>{
+      const filename=path.join(root,data+".mkv");
+      fs.writeFileSync(filename,data);
+      return {path:filename,localOnly:true,localExists:true,localIdentity:C.localMediaIdentity(fs.statSync(filename))};
+    });
+    await p.restoreOfflineTasks(s);
+    assert.equal(s.unmatched.length,bytes==="xyz"?0:2);
+  }
+  assert.equal(s.episodes[0].files[0].index,1);
+  assert.equal(s.episodes[1].files[0].index,0);
+});
+
+test("danmaku work coalesces, reserves foreground capacity and serializes alignment", async()=>{
+  const p=plugin(harness().http), s=fixture(), started=[], finish=[];
+  p.runDanmakuJob=async(_,ep)=>new Promise(resolve=>{started.push(ep.id);finish.push(resolve);});
+  const queue=(n,bg)=>p.prepareUploaderDanmaku(s,s.episodes[n],{path:n+".mkv"},bg);
+  const a=queue(0,true), b=queue(1,true);
+  assert.equal(queue(0,true),a);
+  const c=queue(2,false);
+  assert.deepEqual(started,[100,102]);
+  finish.shift()();finish.shift()();
+  await Promise.all([a,c]);
+  finish.shift()();await b;
+  assert.equal(p.danmakuJobs.size,0);
+  let active=0;
+  p.alignSourceAudio=async()=>{assert.equal(++active,1);await Promise.resolve();active--;};
+  await Promise.all([p.queueAlignment(),p.queueAlignment()]);
+});

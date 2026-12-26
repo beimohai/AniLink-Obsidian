@@ -84,6 +84,7 @@ function renderBiliUploaders(p, el) {
       else void p.http.json("https://api.bilibili.com/x/web-interface/card?mid=" + uid, "GET", undefined, { Referer: "https://www.bilibili.com/" })
         .then((response) => {
           if (response.code !== 0 || !response.data?.card) return;
+          if (p.biliUploaderCache.size >= 128) p.biliUploaderCache.delete(p.biliUploaderCache.keys().next().value);
           p.biliUploaderCache.set(uid, response.data.card);
           showUser(response.data.card);
         }).catch(() => { /* UID and actions are available without profile data. */ });
@@ -165,65 +166,72 @@ Connections.prototype.display = function () {
     row.addButton((control) => control.setButtonText(label).onClick(action));
   };
 
-  heading("通用");
-  choice("日期格式", "dateFormat", { "yyyy/mm/dd": "YYYY/MM/DD", "yyyy-mm-dd": "YYYY-MM-DD", "yyyy.mm.dd": "YYYY.MM.DD", "yyyymmdd": "YYYYMMDD",
-    "mm/dd/yyyy": "MM/DD/YYYY", "mm-dd-yyyy": "MM-DD-YYYY",
-    "dd/mm/yyyy": "DD/MM/YYYY", "dd-mm-yyyy": "DD-MM-YYYY", "dd.mm.yyyy": "DD.MM.YYYY",
-    "yyyy年mm月dd日": "YYYY年MM月DD日",
-  }, "yyyy/mm/dd").setClass("al-wide-select-setting");
-  choice("网页打开方式", "browserMode", { external: "默认浏览器", obsidian: "Obsidian 内置" }, "external").setClass("al-wide-select-setting");
-  toggle("默认打开第一个番剧", "openFirstShow", false);
-  new Setting(el).setName("运行日志").setClass("al-log-setting").addButton((b) => b.setButtonText("查看日志").onClick(() => p.logsModal()));
-  choice("日志记录范围", "logScope", { all: "全量操作", errors: "错误信息" }, "all");
-  choice("日志缓存时间", "logRetention", { session: "退出后清除", day: "一天", week: "七天", forever: "长期保留" }, "session");
+  function renderGeneralSettings() {
+    heading("通用");
+    choice("日期格式", "dateFormat", { "yyyy/mm/dd": "YYYY/MM/DD", "yyyy-mm-dd": "YYYY-MM-DD", "yyyy.mm.dd": "YYYY.MM.DD", "yyyymmdd": "YYYYMMDD",
+      "mm/dd/yyyy": "MM/DD/YYYY", "mm-dd-yyyy": "MM-DD-YYYY",
+      "dd/mm/yyyy": "DD/MM/YYYY", "dd-mm-yyyy": "DD-MM-YYYY", "dd.mm.yyyy": "DD.MM.YYYY",
+      "yyyy年mm月dd日": "YYYY年MM月DD日",
+    }, "yyyy/mm/dd").setClass("al-wide-select-setting");
+    choice("网页打开方式", "browserMode", { external: "默认浏览器", obsidian: "Obsidian 内置" }, "external").setClass("al-wide-select-setting");
+    toggle("默认打开第一个番剧", "openFirstShow", false);
+    new Setting(el).setName("运行日志").setClass("al-log-setting").addButton((b) => b.setButtonText("查看日志").onClick(() => p.logsModal()));
+    choice("日志记录范围", "logScope", { all: "全量操作", errors: "错误信息" }, "all");
+    choice("日志缓存时间", "logRetention", { session: "退出后清除", day: "一天", week: "七天", forever: "长期保留" }, "session");
 
-  toggle("启动通知", "startupNotifications", true);
-  if (Platform.isDesktop) toggle("播放准备通知", "playbackNotifications", true);
-  toggle("进度与状态通知", "progressNotifications", true);
-  if (Platform.isDesktop) toggle("下载完成通知", "downloadNotifications", false);
-  toggle("刷新完成通知", "refreshNotifications", true);
-  toggle("同步完成通知", "syncNotifications", true);
-
-  heading("页面设置");
-  choice("默认季度", "shelfQuarterDefault", { all: "全部季度", current: "当前季度", last: "上次设置" }, "all");
-  choice("默认排序", "shelfSort", { ready: "最近更新", title: "名称", progress: "观看进度", added: "最近加入" }, "ready");
-  if (Platform.isDesktop) choice("书架列数", "shelfColumns", { auto: "自动", 1: "单列", 2: "双列" }, "auto");
-  toggle("显示标题原文", "showOriginalName", true);
-  for (const status of [1, 3])
-    new Setting(el).setName("搜索界面按钮展示 · " + C.STATUS[status]).addToggle((control) => control.setValue((s.searchStatuses || [3]).includes(status)).onChange((enabled) => p.run(async () => { const selected = new Set(s.searchStatuses || [3]); if (enabled) selected.add(status); else selected.delete(status); s.searchStatuses = [...selected]; await p.persist(); })));
-  toggle("显示番剧信息面板", "informationPanel", true, "", (value) => { information.settingEl.hidden = !value; });
-  const information = choice("默认番剧信息", "informationPage", { none: "不预览", fanku: "番库", bangumi: "Bangumi", trend: "评分趋势" }, "none");
-  information.settingEl.hidden = s.informationPanel === false;
-
-  heading("Bangumi");
-  const token = text("访问令牌", "bgmToken", "用于同步收藏、进度与评价。", true);
-  sideAction(token.row, "获取 Token", () => p.openWebsite("https://next.bgm.tv/demo/access-token"));
-  toggle("使用镜像网站", "bgmMirror", false, "使用 bgm.lat 镜像。", (enabled) => { mirrorControls.hidden = !enabled; });
-  const mirrorControls = el.createDiv("al-settings-conditional");
-  mirrorControls.hidden = !s.bgmMirror;
-  for (const [name, key] of [["网页使用镜像网站", "bgmMirrorWeb"], ["API使用镜像网站", "bgmMirrorApi"], ["数据源使用镜像网站", "bgmMirrorData"]]) {
-    const control = toggle(name, key, true);
-    mirrorControls.appendChild(control.row.settingEl);
+    toggle("启动通知", "startupNotifications", true);
+    if (Platform.isDesktop) toggle("播放准备通知", "playbackNotifications", true);
+    toggle("进度与状态通知", "progressNotifications", true);
+    if (Platform.isDesktop) toggle("下载完成通知", "downloadNotifications", false);
+    toggle("刷新完成通知", "refreshNotifications", true);
+    toggle("同步完成通知", "syncNotifications", true);
   }
-  const syncInterval = text("自动同步间隔（分钟）", "bgmSyncMinutes", "0 为关闭定时同步。");
-  syncInterval.row.settingEl.addClass("al-sync-interval-setting");
-  syncInterval.input().inputMode = "numeric";
-  toggle("启动时自动同步", "bgmSyncStartup", true);
-  toggle("退出时自动同步", "bgmSyncExit", true);
-  toggle("看到最后一集自动标记看过", "bgmAutoComplete", true);
-  choice("冲突处理", "bgmConflictPolicy", { ask: "询问", remote: "以远端为准", local: "以本地为准" }, "ask");
-  new Setting(el).setName("同步操作").setClass("al-sync-actions")
-    .addButton((b) => b.setButtonText("推送").onClick(() => p.run(async () => { await p.sync(); if (!p.state.syncError) p.notify("sync", "Bangumi 推送完成"); })))
-    .addButton((b) => b.setButtonText("拉取").onClick(() => p.run(async () => { await p.pullAccount(); p.notify("sync", "Bangumi 拉取完成"); })));
-  for (const show of p.state.shows.filter((show) => show.remoteConflict))
-    new Setting(el).setName(show.title).setDesc("本地与远端资料存在差异。")
-      .addButton((b) => b.setButtonText("采用远端").onClick(() => p.run(() => p.resolveConflict(show, true))))
-      .addButton((b) => b.setButtonText("保留本地").onClick(() => p.run(() => p.resolveConflict(show, false))));
+  function renderPageSettings() {
+    heading("页面设置");
+    choice("默认季度", "shelfQuarterDefault", { all: "全部季度", current: "当前季度", last: "上次设置" }, "all");
+    choice("默认排序", "shelfSort", { ready: "最近更新", title: "名称", progress: "观看进度", added: "最近加入" }, "ready");
+    if (Platform.isDesktop) choice("书架列数", "shelfColumns", { auto: "自动", 1: "单列", 2: "双列" }, "auto");
+    toggle("显示标题原文", "showOriginalName", true);
+    for (const status of [1, 3])
+      new Setting(el).setName("搜索界面按钮展示 · " + C.STATUS[status]).addToggle((control) => control.setValue((s.searchStatuses || [3]).includes(status)).onChange((enabled) => p.run(async () => { const selected = new Set(s.searchStatuses || [3]); if (enabled) selected.add(status); else selected.delete(status); s.searchStatuses = [...selected]; await p.persist(); })));
+    toggle("显示番剧信息面板", "informationPanel", true, "", (value) => { information.settingEl.hidden = !value; });
+    const information = choice("默认番剧信息", "informationPage", { none: "不预览", fanku: "番库", bangumi: "Bangumi", trend: "评分趋势" }, "none");
+    information.settingEl.hidden = s.informationPanel === false;
+  }
+  function renderBangumiSettings() {
+    heading("Bangumi");
+    const token = text("访问令牌", "bgmToken", "用于同步收藏、进度与评价。", true);
+    sideAction(token.row, "获取 Token", () => p.openWebsite("https://next.bgm.tv/demo/access-token"));
+    toggle("使用镜像网站", "bgmMirror", false, "使用 bgm.lat 镜像。", (enabled) => { mirrorControls.hidden = !enabled; });
+    const mirrorControls = el.createDiv("al-settings-conditional");
+    mirrorControls.hidden = !s.bgmMirror;
+    for (const [name, key] of [["网页使用镜像网站", "bgmMirrorWeb"], ["API使用镜像网站", "bgmMirrorApi"], ["数据源使用镜像网站", "bgmMirrorData"]]) {
+      const control = toggle(name, key, true);
+      mirrorControls.appendChild(control.row.settingEl);
+    }
+    const syncInterval = text("自动同步间隔（分钟）", "bgmSyncMinutes", "0 为关闭定时同步。");
+    syncInterval.row.settingEl.addClass("al-sync-interval-setting");
+    syncInterval.input().inputMode = "numeric";
+    toggle("启动时自动同步", "bgmSyncStartup", true);
+    toggle("退出时自动同步", "bgmSyncExit", true);
+    toggle("看到最后一集自动标记看过", "bgmAutoComplete", true);
+    choice("冲突处理", "bgmConflictPolicy", { ask: "询问", remote: "以远端为准", local: "以本地为准" }, "ask");
+    new Setting(el).setName("同步操作").setClass("al-sync-actions")
+      .addButton((b) => b.setButtonText("推送").onClick(() => p.run(async () => { await p.sync(); if (!p.state.syncError) p.notify("sync", "Bangumi 推送完成"); })))
+      .addButton((b) => b.setButtonText("拉取").onClick(() => p.run(async () => { await p.pullAccount(); p.notify("sync", "Bangumi 拉取完成"); })));
+    for (const show of p.state.shows.filter((show) => show.remoteConflict))
+      new Setting(el).setName(show.title).setDesc("本地与远端资料存在差异。")
+        .addButton((b) => b.setButtonText("采用远端").onClick(() => p.run(() => p.resolveConflict(show, true))))
+        .addButton((b) => b.setButtonText("保留本地").onClick(() => p.run(() => p.resolveConflict(show, false))));
 
-  new Setting(el).setName("追番后端")
-    .setDesc("配置 ANI-RSS 或 AutoBangumi 的服务地址和 API 凭据。")
-    .addButton((b) => b.setButtonText("配置").onClick(() => p.backendModal()));
+    new Setting(el).setName("追番后端")
+      .setDesc("配置 ANI-RSS 或 AutoBangumi 的服务地址和 API 凭据。")
+      .addButton((b) => b.setButtonText("配置").onClick(() => p.backendModal()));
+  }
 
+  renderGeneralSettings();
+  renderPageSettings();
+  renderBangumiSettings();
   if (Platform.isDesktop) {
   heading("qBittorrent");
   text("WebUI 地址", "qbUrl");

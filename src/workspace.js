@@ -316,6 +316,7 @@ AniLink.prototype.rssFileBindings = async function (show, cached) {
   let reading = this.rssBindingFeedCache.get(feedUrl);
   if (!reading || Date.now() - reading.at >= 60000) {
     reading = { at: Date.now(), articles: this.readFeed(feedUrl).catch(() => []) };
+    if (this.rssBindingFeedCache.size >= 64) this.rssBindingFeedCache.delete(this.rssBindingFeedCache.keys().next().value);
     this.rssBindingFeedCache.set(feedUrl, reading);
   }
   for (const article of [...rows, ...await reading.articles]) {
@@ -600,13 +601,62 @@ AniLink.prototype.downloadEpisode = async function (s, e) {
 };
 
 
+// v1 pieces may span files. Sizes select candidates only, never episode IDs.
+async function verifyJoinedPieces(plugin, meta, files) {
+  const block = meta["piece length"];
+  const candidates = new Map();
+  for (const f of files) {
+    if (!f.path || !f.localIdentity) continue;
+    const stat = await fs.stat(f.path).catch(() => null);
+    if (stat && C.localMediaIdentity(stat) === f.localIdentity)
+      candidates.set(stat.size, candidates.has(stat.size) ? null : f);
+  }
+  const sizes = new Set();
+  for (const entry of meta.pack) {
+    if (!entry.size) continue;
+    if (!candidates.get(entry.size) || sizes.has(entry.size)) return;
+    sizes.add(entry.size);
+  }
+  const buffer = Buffer.alloc(Math.min(block, 1048576));
+  let position = 0, digest = crypto.createHash("sha1");
+  async function consume(end, handle) {
+    while (position < end) {
+      if (plugin.disposed) return false;
+      const n = Math.min(end-position, block-position%block, buffer.length);
+      if (handle) {
+        if ((await handle.read(buffer,0,n,null)).bytesRead !== n) return false;
+      } else buffer.fill(0,0,n);
+      digest.update(buffer.subarray(0,n));
+      position += n;
+      if (position % block === 0 || position === meta.length) {
+        const at = 20*Math.floor((position-1)/block);
+        if (!digest.digest().equals(meta.pieces.subarray(at,at+20))) return false;
+        digest = crypto.createHash("sha1");
+      }
+    }
+    return true;
+  }
+  for (const entry of meta.pack) {
+    if (!entry.size) continue;
+    if (!await consume(entry.offset)) return;
+    const file = candidates.get(entry.size);
+    const handle = await fs.open(file.path,"r");
+    try {
+      if (!await consume(entry.offset+entry.size,handle) ||
+          C.localMediaIdentity(await handle.stat()) !== file.localIdentity) return;
+    } finally { await handle.close(); }
+  }
+  if (await consume(meta.length)) return candidates;
+}
+
 // Recover a completed v1 torrent after the login helper exits.
 // RSS proves the episode, the info hash proves the torrent, pieces prove the file.
 AniLink.prototype.restoreOfflineTasks = async function (show) {
   const files = (show.unmatched || []).filter(f => f.localOnly && !f.hash && f.localIdentity && f.localExists);
-  if (!files.length || !show.subscription?.feed) return;
-  const rows = await this.cachedArticles(show).catch(() => []);
-  if (!rows.length) return;
+  if (!files.length) return;
+  const rows = show.subscription?.feed ? await this.cachedArticles(show).catch(() => []) : [];
+  const saved = new Set(Object.keys(show.torrentBindings || {}).filter(k => /^[a-f0-9]{40}:\d+$/.test(k)).map(k => k.split(":")[0]));
+  if (!rows.length && !saved.size) return;
   const { qbProfile, qbExe } = this.state.settings;
   const root = path.join(qbProfile || path.join(path.dirname(qbExe),"profile"),"qBittorrent","data","BT_backup");
   const hashes = new Map();
@@ -616,9 +666,11 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
     const id = C.releaseEpisode(show,row);
     hashes.set(hash,hashes.has(hash) && hashes.get(hash) !== id ? null : id);
   }
+  for (const hash of saved) if (!hashes.has(hash)) hashes.set(hash,null);
   for (const [hash,id] of hashes) {
     const ep = id && show.episodes.find(e => e.id === id);
-    if (!ep || this.disposed) continue;
+    if (this.disposed) return;
+    if (!ep && !saved.has(hash)) continue;
     try {
       const filename = path.join(root,hash+".torrent");
       if ((await fs.stat(filename)).size > 16777216) continue;
@@ -627,19 +679,31 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
       const block = meta["piece length"];
       if (!Number.isSafeInteger(block) || block < 1 || block > 33554432 ||
           !meta.length || meta.pieces?.length !== 20*Math.ceil(meta.length/block)) continue;
-      if (show.releaseBindings?.[hash] && show.releaseBindings[hash].id !== id) continue;
+      const conflict = show.releaseBindings?.[hash] && show.releaseBindings[hash].id !== id;
       const entries = meta.pack || [{ size:meta.length, index:0, offset:0 }];
-      const variant = rows.some(row => (C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link)) === hash &&
+      const variant = ep && !conflict && rows.some(row => (C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link)) === hash &&
         /(?:TV|放送).*?(?:无修|無修|解除|uncensored)/i.test(row.title) && C.isSingleRelease(show,row.title,id));
+      let joined;
       for (const entry of entries) {
         if (allFiles(show).some(f => f.hash === hash && f.index === entry.index)) continue;
         const binding = show.torrentBindings?.[hash + ":" + entry.index];
+        if (binding?.size && binding.size !== entry.size) continue;
+        if (conflict && !binding) continue;
         if (meta.pack && (!variant || entries.length !== 2) && !binding) continue;
         const target = binding ? show.episodes.find(e => e.id === binding.id) : ep;
         if (!target || !entry.size) continue;
         const matches = [];
-        for (const file of files) {
-          if (file.hash || (await fs.stat(file.path)).size !== entry.size) continue;
+        const end = entry.offset + entry.size;
+        const nextOffset = entries[entry.index+1]?.offset ?? meta.length;
+        if (!entry.digest && (entry.offset % block || (end % block && nextOffset < meta.length && nextOffset < Math.ceil(end/block)*block))) {
+          joined ??= verifyJoinedPieces(this,meta,[
+            ...files.filter(f => !f.hash),
+            ...allFiles(show).filter(f => f.hash === hash),
+          ]);
+          const verified = (await joined)?.get(entry.size);
+          if (verified && !verified.hash && files.includes(verified)) matches.push(verified);
+        } else for (const file of files) {
+          if (file.hash || (await fs.stat(file.path).catch(() => null))?.size !== entry.size) continue;
           const handle = await fs.open(file.path,"r");
           try {
             const next = entries.find(item => item.index === entry.index + 1);
@@ -674,7 +738,7 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
         target.files.push(file);
         show.unmatched = show.unmatched.filter(f => f !== file);
         C.rememberMedia(show,file,target.id);
-        if (!meta.pack || variant) C.rememberRelease(show,[hash],id,true);
+        if (ep && target === ep && (!meta.pack || variant)) C.rememberRelease(show,[hash],id,true);
         C.record(this.state,show.title + " · 已通过种子校验恢复分集 " + target.id);
       }
     } catch (error) {

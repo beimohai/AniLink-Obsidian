@@ -698,13 +698,19 @@ class Http {
   }
   /** @param {string} url @param {string} method @param {string | ArrayBuffer} body @param {Record<string, string>} headers */
   async request(url, method = "GET", body, headers = {}) {
-    const r = await this.transport({
-      url,
-      method,
-      body,
-      headers,
-      throw: false,
-    });
+    const read = () => this.transport({ url, method, body, headers, throw: false });
+    const retry = method === "GET" && /^https:\/\//i.test(url) && body == null;
+    let r;
+    try {
+      r = await read();
+    } catch (error) {
+      if (!retry || !/ECONNRESET|EAI_AGAIN|ERR_CONNECTION_RESET/.test(String(error))) throw error;
+    }
+    if (retry && (!r || [502,503,504].includes(r.status))) {
+      await new Promise(resolve => setTimeout(resolve,250));
+      r = await read();
+    }
+    if (!r) throw Error("无响应");
     if (r.status < 200 || r.status >= 300)
       throw Error(`请求失败 HTTP ${r.status}`);
     return r;
@@ -1571,6 +1577,7 @@ class Dashboard extends ItemView {
   render() {
     const scroll = this.contentEl.querySelector(".al-cards")?.scrollTop || 0;
     this.applyShelfDefaults();
+    this.contentEl.dataset.columns = this.p.state.settings.shelfColumns || "auto";
     this.renderWithScroll();
     this.bindDashboardActions();
     this.applyShelfControls();
@@ -1674,6 +1681,8 @@ class Dashboard extends ItemView {
     });
   }
   renderCards(cards) {
+    const top = cards.scrollTop;
+    cards.onscroll = null;
     cards.empty();
     const list = this.p.state.shows.filter((s) => {
       const ready = s.episodes.some(
@@ -1696,7 +1705,42 @@ class Dashboard extends ItemView {
         text: "这里还没有番剧。",
         cls: "al-empty",
       });
-    for (const s of list) {
+    const virtual = !Platform.isMobile && list.length > 60 && cards.clientHeight > 0;
+    cards.classList.toggle("al-virtual", virtual);
+    let start = 0, end = list.length, remaining = 0;
+    const spacer = height => {
+      if (height > 0) cards.createDiv("al-card-space").style.setProperty("height", height + "px");
+    };
+    if (virtual) {
+      const win = cards.ownerDocument.defaultView;
+      const css = win.getComputedStyle(cards);
+      const columns = css.gridTemplateColumns.split(" ").length;
+      const gap = parseFloat(css.rowGap) || 0;
+      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 166) + gap;
+      const rows = Math.ceil(list.length / columns);
+      const visible = Math.ceil(cards.clientHeight / stride) + 1;
+      const first = scroll => Math.max(0, Math.min(rows-visible, Math.floor(scroll/stride)));
+      const page = scroll => Math.floor(first(scroll)/6);
+      const current = page(top);
+      const from = Math.max(0,current*6-6);
+      const until = Math.min(rows,current*6+visible+12);
+      start = from*columns;
+      end = until*columns;
+      spacer(from*stride-gap);
+      remaining = (rows-until)*stride-gap;
+      let scheduled = false;
+      cards.onscroll = () => {
+        if (scheduled || current === page(cards.scrollTop)) return;
+        scheduled = true;
+        const handler = cards.onscroll;
+        win.requestAnimationFrame(() => {
+          scheduled = false;
+          if (cards.isConnected && cards.onscroll === handler && current !== page(cards.scrollTop))
+            this.renderCards(cards);
+        });
+      };
+    }
+    for (const s of list.slice(start,end)) {
       const card = cards.createEl("button", {
         cls: "al-card" + (this.selected === s.id ? " al-selected" : ""),
       });
@@ -1753,9 +1797,11 @@ class Dashboard extends ItemView {
       });
       if (s.demo) meta.createEl("span", { text: " 演练", cls: "al-muted" });
     }
+    spacer(remaining);
+    if (virtual) cards.scrollTop = top;
   }
   /** @param {HTMLElement} el @param {AniLinkData.Show} s */
-  renderDetail(el, s) {
+  renderBaseDetail(el, s) {
     const p = this.p;
     const head = el.createDiv("al-detail-head");
     const titleBlock = head.createDiv("al-title-block");
@@ -3635,6 +3681,7 @@ AniLink.prototype.rssFileBindings = async function (show, cached) {
   let reading = this.rssBindingFeedCache.get(feedUrl);
   if (!reading || Date.now() - reading.at >= 60000) {
     reading = { at: Date.now(), articles: this.readFeed(feedUrl).catch(() => []) };
+    if (this.rssBindingFeedCache.size >= 64) this.rssBindingFeedCache.delete(this.rssBindingFeedCache.keys().next().value);
     this.rssBindingFeedCache.set(feedUrl, reading);
   }
   for (const article of [...rows, ...await reading.articles]) {
@@ -3919,13 +3966,62 @@ AniLink.prototype.downloadEpisode = async function (s, e) {
 };
 
 
+// v1 pieces may span files. Sizes select candidates only, never episode IDs.
+async function verifyJoinedPieces(plugin, meta, files) {
+  const block = meta["piece length"];
+  const candidates = new Map();
+  for (const f of files) {
+    if (!f.path || !f.localIdentity) continue;
+    const stat = await fs.stat(f.path).catch(() => null);
+    if (stat && C.localMediaIdentity(stat) === f.localIdentity)
+      candidates.set(stat.size, candidates.has(stat.size) ? null : f);
+  }
+  const sizes = new Set();
+  for (const entry of meta.pack) {
+    if (!entry.size) continue;
+    if (!candidates.get(entry.size) || sizes.has(entry.size)) return;
+    sizes.add(entry.size);
+  }
+  const buffer = Buffer.alloc(Math.min(block, 1048576));
+  let position = 0, digest = crypto.createHash("sha1");
+  async function consume(end, handle) {
+    while (position < end) {
+      if (plugin.disposed) return false;
+      const n = Math.min(end-position, block-position%block, buffer.length);
+      if (handle) {
+        if ((await handle.read(buffer,0,n,null)).bytesRead !== n) return false;
+      } else buffer.fill(0,0,n);
+      digest.update(buffer.subarray(0,n));
+      position += n;
+      if (position % block === 0 || position === meta.length) {
+        const at = 20*Math.floor((position-1)/block);
+        if (!digest.digest().equals(meta.pieces.subarray(at,at+20))) return false;
+        digest = crypto.createHash("sha1");
+      }
+    }
+    return true;
+  }
+  for (const entry of meta.pack) {
+    if (!entry.size) continue;
+    if (!await consume(entry.offset)) return;
+    const file = candidates.get(entry.size);
+    const handle = await fs.open(file.path,"r");
+    try {
+      if (!await consume(entry.offset+entry.size,handle) ||
+          C.localMediaIdentity(await handle.stat()) !== file.localIdentity) return;
+    } finally { await handle.close(); }
+  }
+  if (await consume(meta.length)) return candidates;
+}
+
 // Recover a completed v1 torrent after the login helper exits.
 // RSS proves the episode, the info hash proves the torrent, pieces prove the file.
 AniLink.prototype.restoreOfflineTasks = async function (show) {
   const files = (show.unmatched || []).filter(f => f.localOnly && !f.hash && f.localIdentity && f.localExists);
-  if (!files.length || !show.subscription?.feed) return;
-  const rows = await this.cachedArticles(show).catch(() => []);
-  if (!rows.length) return;
+  if (!files.length) return;
+  const rows = show.subscription?.feed ? await this.cachedArticles(show).catch(() => []) : [];
+  const saved = new Set(Object.keys(show.torrentBindings || {}).filter(k => /^[a-f0-9]{40}:\d+$/.test(k)).map(k => k.split(":")[0]));
+  if (!rows.length && !saved.size) return;
   const { qbProfile, qbExe } = this.state.settings;
   const root = path.join(qbProfile || path.join(path.dirname(qbExe),"profile"),"qBittorrent","data","BT_backup");
   const hashes = new Map();
@@ -3935,9 +4031,11 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
     const id = C.releaseEpisode(show,row);
     hashes.set(hash,hashes.has(hash) && hashes.get(hash) !== id ? null : id);
   }
+  for (const hash of saved) if (!hashes.has(hash)) hashes.set(hash,null);
   for (const [hash,id] of hashes) {
     const ep = id && show.episodes.find(e => e.id === id);
-    if (!ep || this.disposed) continue;
+    if (this.disposed) return;
+    if (!ep && !saved.has(hash)) continue;
     try {
       const filename = path.join(root,hash+".torrent");
       if ((await fs.stat(filename)).size > 16777216) continue;
@@ -3946,19 +4044,31 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
       const block = meta["piece length"];
       if (!Number.isSafeInteger(block) || block < 1 || block > 33554432 ||
           !meta.length || meta.pieces?.length !== 20*Math.ceil(meta.length/block)) continue;
-      if (show.releaseBindings?.[hash] && show.releaseBindings[hash].id !== id) continue;
+      const conflict = show.releaseBindings?.[hash] && show.releaseBindings[hash].id !== id;
       const entries = meta.pack || [{ size:meta.length, index:0, offset:0 }];
-      const variant = rows.some(row => (C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link)) === hash &&
+      const variant = ep && !conflict && rows.some(row => (C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link)) === hash &&
         /(?:TV|放送).*?(?:无修|無修|解除|uncensored)/i.test(row.title) && C.isSingleRelease(show,row.title,id));
+      let joined;
       for (const entry of entries) {
         if (allFiles(show).some(f => f.hash === hash && f.index === entry.index)) continue;
         const binding = show.torrentBindings?.[hash + ":" + entry.index];
+        if (binding?.size && binding.size !== entry.size) continue;
+        if (conflict && !binding) continue;
         if (meta.pack && (!variant || entries.length !== 2) && !binding) continue;
         const target = binding ? show.episodes.find(e => e.id === binding.id) : ep;
         if (!target || !entry.size) continue;
         const matches = [];
-        for (const file of files) {
-          if (file.hash || (await fs.stat(file.path)).size !== entry.size) continue;
+        const end = entry.offset + entry.size;
+        const nextOffset = entries[entry.index+1]?.offset ?? meta.length;
+        if (!entry.digest && (entry.offset % block || (end % block && nextOffset < meta.length && nextOffset < Math.ceil(end/block)*block))) {
+          joined ??= verifyJoinedPieces(this,meta,[
+            ...files.filter(f => !f.hash),
+            ...allFiles(show).filter(f => f.hash === hash),
+          ]);
+          const verified = (await joined)?.get(entry.size);
+          if (verified && !verified.hash && files.includes(verified)) matches.push(verified);
+        } else for (const file of files) {
+          if (file.hash || (await fs.stat(file.path).catch(() => null))?.size !== entry.size) continue;
           const handle = await fs.open(file.path,"r");
           try {
             const next = entries.find(item => item.index === entry.index + 1);
@@ -3993,7 +4103,7 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
         target.files.push(file);
         show.unmatched = show.unmatched.filter(f => f !== file);
         C.rememberMedia(show,file,target.id);
-        if (!meta.pack || variant) C.rememberRelease(show,[hash],id,true);
+        if (ep && target === ep && (!meta.pack || variant)) C.rememberRelease(show,[hash],id,true);
         C.record(this.state,show.title + " · 已通过种子校验恢复分集 " + target.id);
       }
     } catch (error) {
@@ -4497,9 +4607,8 @@ AniLink.prototype.persist = function () {
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-const fullDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  fullDetail.call(this, el, s);
+Dashboard.prototype.renderFullDetail = function (el, s) {
+  this.renderBaseDetail(el, s);
   if (this.tab !== "episodes") return;
   const p = this.p,
     body = el.querySelector(".al-tab-body");
@@ -5155,9 +5264,8 @@ AniLink.prototype.remoteShowModal = function (s) {
     );
   }).open();
 };
-const renderWorkflow = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  renderWorkflow.call(this, el, s);
+Dashboard.prototype.renderReviewActions = function (el, s) {
+  this.renderFullDetail(el, s);
   if (this.tab === "review")
     button(
       el.querySelector(".al-tab-body"),
@@ -6232,9 +6340,8 @@ AniLink.prototype.subscriptionsManager = function () {
     }
   }).open();
 };
-const compactDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  compactDetail.call(this, el, s);
+Dashboard.prototype.renderSubscriptionStrip = function (el, s) {
+  this.renderReviewActions(el, s);
   const head = el.querySelector(".al-detail-head");
   if (head) {
     const row = head.createDiv("al-subscription-strip");
@@ -6304,11 +6411,10 @@ Dashboard.prototype.renderQuarterControls = function () {
 };
 
 
-const flatDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
+Dashboard.prototype.renderFlatWorkspace = function (el, s) {
   const previous = this.tab;
   this.tab = "episodes";
-  flatDetail.call(this, el, s);
+  this.renderSubscriptionStrip(el, s);
   el.querySelector(".al-tabs")?.remove();
   el.querySelector(".al-subscription-strip")?.remove();
   const body = el.querySelector(".al-tab-body");
@@ -6323,7 +6429,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
   ]) {
     const temp = el.createDiv();
     this.tab = tab;
-    flatDetail.call(this, temp, s);
+    this.renderSubscriptionStrip(temp, s);
     const section = body.createDiv("al-work-section al-section-" + tab);
     section.createEl("h3", { text: title });
     const source = temp.querySelector(".al-tab-body");
@@ -6402,12 +6508,7 @@ AniLink.prototype.confirm = function (title, text, fn, selected) {
     );
   }).open();
 };
-const polishedDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  polishedDetail.call(this, el, s);
-  const head = el.querySelector(".al-detail-head .al-actions");
-  if (head) button(head, "弹幕", () => this.p.danmakuModal(s));
-};
+
 AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
   if (this.state.settings.remoteEnabled) {
     await this.scanRemoteVideos();
@@ -6638,9 +6739,8 @@ Dashboard.prototype.tidyDashboard = function () {
     if (details) details.remove();
   }
 };
-const mergedDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  mergedDetail.call(this, el, s);
+Dashboard.prototype.renderWatchSection = function (el, s) {
+  this.renderFlatWorkspace(el, s);
   const watch = el.querySelector(".al-watch-section"),
     sub = el.querySelector(".al-section-subscription");
   if (watch && sub) {
@@ -6668,8 +6768,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
       if (p.textContent === "尚未选择字幕组") p.remove();
   }
 };
-const stableDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
+Dashboard.prototype.renderStableWorkspace = function (el, s) {
   const trend = el.querySelector(".al-section-trend"),
     body = el.querySelector(".al-flat-workspace");
   if (
@@ -6681,7 +6780,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
     const temp = el.ownerDocument.createElement("div");
     this.renderingSections = true;
     try {
-      stableDetail.call(this, temp, s);
+      this.renderWatchSection(temp, s);
     } finally {
       this.renderingSections = false;
     }
@@ -6694,7 +6793,7 @@ Dashboard.prototype.renderDetail = function (el, s) {
         body.insertBefore(child, trend);
   } else {
     el.empty();
-    stableDetail.call(this, el, s);
+    this.renderWatchSection(el, s);
   }
   this.alignWorkspace?.();
   this.fitInformation?.();
@@ -6744,9 +6843,8 @@ Dashboard.prototype.alignDashboard = function (scroll) {
   }
   this.alignWorkspace();
 };
-const informationDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  informationDetail.call(this, el, s);
+Dashboard.prototype.renderInformationPanel = function (el, s) {
+  this.renderStableWorkspace(el, s);
   const panel = el.querySelector(".al-section-trend");
   for (const b of el.querySelectorAll(
     ".al-section-review > .al-actions button",
@@ -6895,9 +6993,8 @@ AniLink.prototype.findSources = async function (show, query) {
   if (failure) throw failure;
   return [];
 };
-const relocatedSubscription = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  relocatedSubscription.call(this, el, show);
+Dashboard.prototype.renderInlineSubscription = function (el, show) {
+  this.renderInformationPanel(el, show);
   const sub = el.querySelector(".al-inline-subscription");
   const state = sub?.querySelector(".al-subscription-state");
   const group = sub?.querySelector(":scope > p");
@@ -7061,9 +7158,8 @@ Dashboard.prototype.bindRefreshAction = function () {
     this.p.openWebsite(`https://yuc.wiki/${now.getFullYear()}${month}/`);
   });
 };
-const settledDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  settledDetail.call(this, el, show);
+Dashboard.prototype.renderSubscriptionToggle = function (el, show) {
+  this.renderInlineSubscription(el, show);
   const sub = el.querySelector(".al-inline-subscription");
   const state = sub?.querySelector(".al-subscription-state");
   const toggle = [...(sub?.querySelectorAll("button") || [])].find((b) =>
@@ -7102,9 +7198,8 @@ Dashboard.prototype.bindShelfDefaults = function () {
 };
 
 
-const visibleLoadingDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  visibleLoadingDetail.call(this, el, show);
+Dashboard.prototype.renderVisibleTrend = function (el, show) {
+  this.renderSubscriptionToggle(el, show);
   const panel = el.querySelector(".al-section-trend");
   if (!panel || panel.dataset.visibleLoading) return;
   panel.dataset.visibleLoading = "1";
@@ -7288,6 +7383,8 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
   if (shortName && Number(episode.sort) > 0 && Number(episode.sort) !== number)
     queries.set(shortName + " 第" + episode.sort + "话", 1);
   this.biliSearchCache ||= new Map();
+  for (const [key, value] of this.biliSearchCache)
+    if (Date.now() - value.at >= 90000) this.biliSearchCache.delete(key);
   const search = async (keyword, limit) => {
     try {
       for (let page = 1; page <= limit; page++) {
@@ -7361,10 +7458,10 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
             const audioUrl = audio?.baseUrl || audio?.base_url;
             if (!audioUrl) throw Error("来源音轨不可用");
             try {
-              calibration = await this.alignSourceAudio(audioUrl, file.path, { verifyEpisode });
+              calibration = await this.queueAlignment(audioUrl, file.path, { verifyEpisode });
             } catch (error) {
               if (verifyEpisode || !/Opening audio confidence|Ambiguous opening audio/i.test(error.message)) throw error;
-              calibration = await this.alignSourceAudio(audioUrl, file.path, { verifyEpisode: true });
+              calibration = await this.queueAlignment(audioUrl, file.path, { verifyEpisode: true });
             }
           }
           const result = await this.http.request(
@@ -7519,7 +7616,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
           if (this.disposed) break;
           const media = next.files?.find((item) => item.path && item.progress === 1 && item.localExists !== false && !item.remotePath);
           if (!media || (media.danmakuOptions === danmakuOptions(this.state.settings, show, next) && Date.now() - media.danmakuPreparedAt < 6 * 3600000)) continue;
-          try { await this.prepareUploaderDanmaku(show, next, media); }
+          try { await this.prepareUploaderDanmaku(show, next, media, true); }
           catch (error) { C.record(this.state, "预抓取弹幕：" + error.message); }
         }
       } finally { this.danmakuPrefetchRunning = false; }
@@ -7538,9 +7635,8 @@ AniLink.prototype.suspendSearch = function (modal) {
   });
   this.register(() => this.app.workspace.offref(event));
 };
-const cleanDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  cleanDetail.call(this, el, show);
+Dashboard.prototype.renderCleanSubscription = function (el, show) {
+  this.renderVisibleTrend(el, show);
   const sub = el.querySelector(".al-inline-subscription");
   for (const node of sub?.querySelectorAll(
     "p,.al-error,.al-subscription-state",
@@ -7615,7 +7711,7 @@ AniLink.prototype.retryPendingCleanup = async function () {
     }
   }
 };
-AniLink.prototype.settingsModal = function () {
+AniLink.prototype.buildConnectionsModal = function () {
   new Panel(this, "连接配置", (el, modal) => {
     modal.modalEl.addClass("al-connections-flat");
     const inputs = {},
@@ -7724,12 +7820,7 @@ Dashboard.prototype.bindConnections = function () {
     this.app.setting.openTabById(this.p.manifest.id);
   });
 };
-const removeDanmakuButton = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, show) {
-  removeDanmakuButton.call(this, el, show);
-  for (const button of el.querySelectorAll("button"))
-    if (button.textContent === "弹幕") button.remove();
-};
+
 
 
 
@@ -7884,9 +7975,8 @@ Dashboard.prototype.orderToolbar = function () {
 };
 
 
-const refinedConnections = AniLink.prototype.settingsModal;
 AniLink.prototype.settingsModal = function () {
-  refinedConnections.call(this);
+  this.buildConnectionsModal();
   const modal = [...(this.panels || [])].at(-1);
   if (!modal) return;
   modal.titleEl.empty();
@@ -8055,6 +8145,8 @@ Dashboard.prototype.adaptDashboard = function () {
     this.masterDetailCompact = compact;
     this.masterDetailObserver = new ResizeObserver(() => {
       const next = root.clientWidth <= 620;
+      const shelf = root.querySelector(".al-cards.al-virtual");
+      if (shelf && root.isConnected && next === this.masterDetailCompact) this.renderCards(shelf);
       if (root.isConnected && next !== this.masterDetailCompact) {
         this.masterDetailCompact = next;
         this.render();
@@ -8166,6 +8258,7 @@ function renderBiliUploaders(p, el) {
       else void p.http.json("https://api.bilibili.com/x/web-interface/card?mid=" + uid, "GET", undefined, { Referer: "https://www.bilibili.com/" })
         .then((response) => {
           if (response.code !== 0 || !response.data?.card) return;
+          if (p.biliUploaderCache.size >= 128) p.biliUploaderCache.delete(p.biliUploaderCache.keys().next().value);
           p.biliUploaderCache.set(uid, response.data.card);
           showUser(response.data.card);
         }).catch(() => { /* UID and actions are available without profile data. */ });
@@ -8247,65 +8340,72 @@ Connections.prototype.display = function () {
     row.addButton((control) => control.setButtonText(label).onClick(action));
   };
 
-  heading("通用");
-  choice("日期格式", "dateFormat", { "yyyy/mm/dd": "YYYY/MM/DD", "yyyy-mm-dd": "YYYY-MM-DD", "yyyy.mm.dd": "YYYY.MM.DD", "yyyymmdd": "YYYYMMDD",
-    "mm/dd/yyyy": "MM/DD/YYYY", "mm-dd-yyyy": "MM-DD-YYYY",
-    "dd/mm/yyyy": "DD/MM/YYYY", "dd-mm-yyyy": "DD-MM-YYYY", "dd.mm.yyyy": "DD.MM.YYYY",
-    "yyyy年mm月dd日": "YYYY年MM月DD日",
-  }, "yyyy/mm/dd").setClass("al-wide-select-setting");
-  choice("网页打开方式", "browserMode", { external: "默认浏览器", obsidian: "Obsidian 内置" }, "external").setClass("al-wide-select-setting");
-  toggle("默认打开第一个番剧", "openFirstShow", false);
-  new Setting(el).setName("运行日志").setClass("al-log-setting").addButton((b) => b.setButtonText("查看日志").onClick(() => p.logsModal()));
-  choice("日志记录范围", "logScope", { all: "全量操作", errors: "错误信息" }, "all");
-  choice("日志缓存时间", "logRetention", { session: "退出后清除", day: "一天", week: "七天", forever: "长期保留" }, "session");
+  function renderGeneralSettings() {
+    heading("通用");
+    choice("日期格式", "dateFormat", { "yyyy/mm/dd": "YYYY/MM/DD", "yyyy-mm-dd": "YYYY-MM-DD", "yyyy.mm.dd": "YYYY.MM.DD", "yyyymmdd": "YYYYMMDD",
+      "mm/dd/yyyy": "MM/DD/YYYY", "mm-dd-yyyy": "MM-DD-YYYY",
+      "dd/mm/yyyy": "DD/MM/YYYY", "dd-mm-yyyy": "DD-MM-YYYY", "dd.mm.yyyy": "DD.MM.YYYY",
+      "yyyy年mm月dd日": "YYYY年MM月DD日",
+    }, "yyyy/mm/dd").setClass("al-wide-select-setting");
+    choice("网页打开方式", "browserMode", { external: "默认浏览器", obsidian: "Obsidian 内置" }, "external").setClass("al-wide-select-setting");
+    toggle("默认打开第一个番剧", "openFirstShow", false);
+    new Setting(el).setName("运行日志").setClass("al-log-setting").addButton((b) => b.setButtonText("查看日志").onClick(() => p.logsModal()));
+    choice("日志记录范围", "logScope", { all: "全量操作", errors: "错误信息" }, "all");
+    choice("日志缓存时间", "logRetention", { session: "退出后清除", day: "一天", week: "七天", forever: "长期保留" }, "session");
 
-  toggle("启动通知", "startupNotifications", true);
-  if (Platform.isDesktop) toggle("播放准备通知", "playbackNotifications", true);
-  toggle("进度与状态通知", "progressNotifications", true);
-  if (Platform.isDesktop) toggle("下载完成通知", "downloadNotifications", false);
-  toggle("刷新完成通知", "refreshNotifications", true);
-  toggle("同步完成通知", "syncNotifications", true);
-
-  heading("页面设置");
-  choice("默认季度", "shelfQuarterDefault", { all: "全部季度", current: "当前季度", last: "上次设置" }, "all");
-  choice("默认排序", "shelfSort", { ready: "最近更新", title: "名称", progress: "观看进度", added: "最近加入" }, "ready");
-  if (Platform.isDesktop) choice("书架列数", "shelfColumns", { auto: "自动", 1: "单列", 2: "双列" }, "auto");
-  toggle("显示标题原文", "showOriginalName", true);
-  for (const status of [1, 3])
-    new Setting(el).setName("搜索界面按钮展示 · " + C.STATUS[status]).addToggle((control) => control.setValue((s.searchStatuses || [3]).includes(status)).onChange((enabled) => p.run(async () => { const selected = new Set(s.searchStatuses || [3]); if (enabled) selected.add(status); else selected.delete(status); s.searchStatuses = [...selected]; await p.persist(); })));
-  toggle("显示番剧信息面板", "informationPanel", true, "", (value) => { information.settingEl.hidden = !value; });
-  const information = choice("默认番剧信息", "informationPage", { none: "不预览", fanku: "番库", bangumi: "Bangumi", trend: "评分趋势" }, "none");
-  information.settingEl.hidden = s.informationPanel === false;
-
-  heading("Bangumi");
-  const token = text("访问令牌", "bgmToken", "用于同步收藏、进度与评价。", true);
-  sideAction(token.row, "获取 Token", () => p.openWebsite("https://next.bgm.tv/demo/access-token"));
-  toggle("使用镜像网站", "bgmMirror", false, "使用 bgm.lat 镜像。", (enabled) => { mirrorControls.hidden = !enabled; });
-  const mirrorControls = el.createDiv("al-settings-conditional");
-  mirrorControls.hidden = !s.bgmMirror;
-  for (const [name, key] of [["网页使用镜像网站", "bgmMirrorWeb"], ["API使用镜像网站", "bgmMirrorApi"], ["数据源使用镜像网站", "bgmMirrorData"]]) {
-    const control = toggle(name, key, true);
-    mirrorControls.appendChild(control.row.settingEl);
+    toggle("启动通知", "startupNotifications", true);
+    if (Platform.isDesktop) toggle("播放准备通知", "playbackNotifications", true);
+    toggle("进度与状态通知", "progressNotifications", true);
+    if (Platform.isDesktop) toggle("下载完成通知", "downloadNotifications", false);
+    toggle("刷新完成通知", "refreshNotifications", true);
+    toggle("同步完成通知", "syncNotifications", true);
   }
-  const syncInterval = text("自动同步间隔（分钟）", "bgmSyncMinutes", "0 为关闭定时同步。");
-  syncInterval.row.settingEl.addClass("al-sync-interval-setting");
-  syncInterval.input().inputMode = "numeric";
-  toggle("启动时自动同步", "bgmSyncStartup", true);
-  toggle("退出时自动同步", "bgmSyncExit", true);
-  toggle("看到最后一集自动标记看过", "bgmAutoComplete", true);
-  choice("冲突处理", "bgmConflictPolicy", { ask: "询问", remote: "以远端为准", local: "以本地为准" }, "ask");
-  new Setting(el).setName("同步操作").setClass("al-sync-actions")
-    .addButton((b) => b.setButtonText("推送").onClick(() => p.run(async () => { await p.sync(); if (!p.state.syncError) p.notify("sync", "Bangumi 推送完成"); })))
-    .addButton((b) => b.setButtonText("拉取").onClick(() => p.run(async () => { await p.pullAccount(); p.notify("sync", "Bangumi 拉取完成"); })));
-  for (const show of p.state.shows.filter((show) => show.remoteConflict))
-    new Setting(el).setName(show.title).setDesc("本地与远端资料存在差异。")
-      .addButton((b) => b.setButtonText("采用远端").onClick(() => p.run(() => p.resolveConflict(show, true))))
-      .addButton((b) => b.setButtonText("保留本地").onClick(() => p.run(() => p.resolveConflict(show, false))));
+  function renderPageSettings() {
+    heading("页面设置");
+    choice("默认季度", "shelfQuarterDefault", { all: "全部季度", current: "当前季度", last: "上次设置" }, "all");
+    choice("默认排序", "shelfSort", { ready: "最近更新", title: "名称", progress: "观看进度", added: "最近加入" }, "ready");
+    if (Platform.isDesktop) choice("书架列数", "shelfColumns", { auto: "自动", 1: "单列", 2: "双列" }, "auto");
+    toggle("显示标题原文", "showOriginalName", true);
+    for (const status of [1, 3])
+      new Setting(el).setName("搜索界面按钮展示 · " + C.STATUS[status]).addToggle((control) => control.setValue((s.searchStatuses || [3]).includes(status)).onChange((enabled) => p.run(async () => { const selected = new Set(s.searchStatuses || [3]); if (enabled) selected.add(status); else selected.delete(status); s.searchStatuses = [...selected]; await p.persist(); })));
+    toggle("显示番剧信息面板", "informationPanel", true, "", (value) => { information.settingEl.hidden = !value; });
+    const information = choice("默认番剧信息", "informationPage", { none: "不预览", fanku: "番库", bangumi: "Bangumi", trend: "评分趋势" }, "none");
+    information.settingEl.hidden = s.informationPanel === false;
+  }
+  function renderBangumiSettings() {
+    heading("Bangumi");
+    const token = text("访问令牌", "bgmToken", "用于同步收藏、进度与评价。", true);
+    sideAction(token.row, "获取 Token", () => p.openWebsite("https://next.bgm.tv/demo/access-token"));
+    toggle("使用镜像网站", "bgmMirror", false, "使用 bgm.lat 镜像。", (enabled) => { mirrorControls.hidden = !enabled; });
+    const mirrorControls = el.createDiv("al-settings-conditional");
+    mirrorControls.hidden = !s.bgmMirror;
+    for (const [name, key] of [["网页使用镜像网站", "bgmMirrorWeb"], ["API使用镜像网站", "bgmMirrorApi"], ["数据源使用镜像网站", "bgmMirrorData"]]) {
+      const control = toggle(name, key, true);
+      mirrorControls.appendChild(control.row.settingEl);
+    }
+    const syncInterval = text("自动同步间隔（分钟）", "bgmSyncMinutes", "0 为关闭定时同步。");
+    syncInterval.row.settingEl.addClass("al-sync-interval-setting");
+    syncInterval.input().inputMode = "numeric";
+    toggle("启动时自动同步", "bgmSyncStartup", true);
+    toggle("退出时自动同步", "bgmSyncExit", true);
+    toggle("看到最后一集自动标记看过", "bgmAutoComplete", true);
+    choice("冲突处理", "bgmConflictPolicy", { ask: "询问", remote: "以远端为准", local: "以本地为准" }, "ask");
+    new Setting(el).setName("同步操作").setClass("al-sync-actions")
+      .addButton((b) => b.setButtonText("推送").onClick(() => p.run(async () => { await p.sync(); if (!p.state.syncError) p.notify("sync", "Bangumi 推送完成"); })))
+      .addButton((b) => b.setButtonText("拉取").onClick(() => p.run(async () => { await p.pullAccount(); p.notify("sync", "Bangumi 拉取完成"); })));
+    for (const show of p.state.shows.filter((show) => show.remoteConflict))
+      new Setting(el).setName(show.title).setDesc("本地与远端资料存在差异。")
+        .addButton((b) => b.setButtonText("采用远端").onClick(() => p.run(() => p.resolveConflict(show, true))))
+        .addButton((b) => b.setButtonText("保留本地").onClick(() => p.run(() => p.resolveConflict(show, false))));
 
-  new Setting(el).setName("追番后端")
-    .setDesc("配置 ANI-RSS 或 AutoBangumi 的服务地址和 API 凭据。")
-    .addButton((b) => b.setButtonText("配置").onClick(() => p.backendModal()));
+    new Setting(el).setName("追番后端")
+      .setDesc("配置 ANI-RSS 或 AutoBangumi 的服务地址和 API 凭据。")
+      .addButton((b) => b.setButtonText("配置").onClick(() => p.backendModal()));
+  }
 
+  renderGeneralSettings();
+  renderPageSettings();
+  renderBangumiSettings();
   if (Platform.isDesktop) {
   heading("qBittorrent");
   text("WebUI 地址", "qbUrl");
@@ -9056,10 +9156,55 @@ AniLink.prototype.play = async function (show, episode, file) {
   }
 };
 const settingsUploader = AniLink.prototype.prepareUploaderDanmaku;
-AniLink.prototype.prepareUploaderDanmaku = async function (show, episode, file) {
+AniLink.prototype.queueAlignment = function (...args) {
+  const task = (this.alignmentTail || Promise.resolve()).then(() => {
+    if (this.disposed) throw Error("插件已卸载");
+    return this.alignSourceAudio(...args);
+  });
+  this.alignmentTail = task.then(() => undefined, () => undefined);
+  return task;
+};
+
+AniLink.prototype.prepareUploaderDanmaku = function (show, episode, file, background = false) {
+  if (this.disposed) return Promise.resolve();
+  const jobs = this.danmakuJobs ||= new Map();
+  const key = JSON.stringify([show.id, episode.id, mediaFileKey(file), file.path, file.localIdentity]);
+  const pending = jobs.get(key);
+  if (pending) {
+    if (!background) pending.background = false;
+    this.pumpDanmaku();
+    return pending.promise;
+  }
+  const job = { show, episode, file, background, key };
+  job.promise = new Promise((resolve,reject) => Object.assign(job,{resolve,reject}));
+  jobs.set(key,job);
+  this.pumpDanmaku();
+  return job.promise;
+};
+
+AniLink.prototype.pumpDanmaku = function () {
+  const jobs = [...this.danmakuJobs.values()];
+  const active = jobs.filter(j => j.running);
+  if (this.disposed || active.length >= 2) return;
+  const job = jobs.find(j => !j.running && !j.background) ||
+    (!active.length && jobs.find(j => !j.running));
+  if (!job) return;
+  job.running = true;
+  const finish = () => {
+    this.danmakuJobs.delete(job.key);
+    this.pumpDanmaku();
+  };
+  this.runDanmakuJob(job.show, job.episode, job.file).then(
+    result => { finish(); job.resolve(result); },
+    error => { finish(); job.reject(error); },
+  );
+};
+
+AniLink.prototype.runDanmakuJob = async function (show, episode, file) {
   let uploaderResult;
   try { uploaderResult = await settingsUploader.call(this, show, episode, file); }
   catch (error) { C.record(this.state, `${show.title} 第${episode.sort}集 · UP ${C.biliUploaderIds(this.state.settings.biliUploaders).join(",")} · 弹幕获取失败：${error.message}`); }
+  if (this.disposed) return;
   if (this.state.settings.biliOfficialFirst !== false) {
     try {
       let url = show.biliOfficialUrl;
@@ -9260,9 +9405,8 @@ AniLink.prototype.openWebsite = function (value) {
   return settingsOpenWebsite.call(this, url.href);
 };
 
-const settingsDetail = Dashboard.prototype.renderDetail;
 Dashboard.prototype.renderDetail = function (el, show) {
-  settingsDetail.call(this, el, show);
+  this.renderCleanSubscription(el, show);
   if (this.p.state.settings.bgmMirror && this.p.state.settings.bgmMirrorWeb !== false) {
     for (const guest of el.querySelectorAll("webview")) {
       const src = guest.getAttribute("src");
@@ -9296,6 +9440,10 @@ AniLink.prototype.onload = async function () {
 
 const settingsUnload = AniLink.prototype.onunload;
 AniLink.prototype.onunload = function () {
+  for (const job of this.danmakuJobs?.values() || []) if (!job.running) job.resolve();
+  this.danmakuJobs?.clear();
+  for (const cache of [this.aniclipCache,this.biliUploaderCache,this.biliSearchCache,this.rssBindingFeedCache])
+    cache?.clear();
   this.exitSyncRunning = true;
   const finish = async () => {
     await this.cleanupChain;
@@ -9379,7 +9527,11 @@ AniLink.prototype.officialCuts = async function (show, episode, sourceCid) {
   const quarter = date.getUTCFullYear() + "." + (Math.floor(date.getUTCMonth() / 3) * 3 + 1);
   this.aniclipCache ||= new Map();
   try {
-    if (!this.aniclipCache.has(quarter)) this.aniclipCache.set(quarter, await this.http.json("https://aniclip.xrzyun.eu.org/timeline/" + quarter + ".json"));
+    if (!this.aniclipCache.has(quarter)) {
+      const data = await this.http.json("https://aniclip.xrzyun.eu.org/timeline/" + quarter + ".json");
+      if (this.aniclipCache.size >= 12) this.aniclipCache.delete(this.aniclipCache.keys().next().value);
+      this.aniclipCache.set(quarter,data);
+    }
     const document = this.aniclipCache.get(quarter);
     const names = C.biliNames(show);
     const entry = Object.values(document.data?.[quarter] || {}).find((item) => item && names.includes(item.title));

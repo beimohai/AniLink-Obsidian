@@ -97,9 +97,8 @@ AniLink.prototype.remoteShowModal = function (s) {
     );
   }).open();
 };
-const renderWorkflow = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  renderWorkflow.call(this, el, s);
+Dashboard.prototype.renderReviewActions = function (el, s) {
+  this.renderFullDetail(el, s);
   if (this.tab === "review")
     button(
       el.querySelector(".al-tab-body"),

@@ -16,9 +16,8 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-const fullDetail = Dashboard.prototype.renderDetail;
-Dashboard.prototype.renderDetail = function (el, s) {
-  fullDetail.call(this, el, s);
+Dashboard.prototype.renderFullDetail = function (el, s) {
+  this.renderBaseDetail(el, s);
   if (this.tab !== "episodes") return;
   const p = this.p,
     body = el.querySelector(".al-tab-body");
