@@ -17,13 +17,13 @@ AniLink is an anime management plugin for [Obsidian](https://obsidian.md/). It b
 - Update watched progress manually, save ratings and reviews, and push changes through the Bangumi task queue.
 - Preview Bangumi, Fanku and rating trends, or open their websites.
 
-Current release **1.0.16**, updated **2026-11-29**.
+Current release **1.0.17**, updated **2026-12-26**.
 
-### Changes in 1.0.16
+### Changes in 1.0.17
 
-- Link downloaded video files by Bangumi episode ID and torrent file index. Files with insufficient metadata can be assigned once from the unrecognized files dialog.
-- Use Bangumi aliases and Bilibili multipart metadata to find candidate sources, then verify ambiguous matches against audio from separate scenes.
-- On Windows, DanDanPlay receives the XML for the selected video and prefers identifiable Simplified Chinese subtitles, then Traditional Chinese.
+- Recover episode links from saved torrent records and verified pieces after qBittorrent exits or RSS entries expire. Verification supports pieces spanning multiple files and two versions of one episode.
+- Track films and specials separately. Unwatched specials remain eligible for download after the film is marked watched. Cleanup removes empty torrent subfolders.
+- Large desktop libraries render in batches as you scroll. Batch refreshes share a save, and duplicate danmaku requests share one job so playback can take priority over prefetching.
 
 Mobile WebDAV playback depends on supported device formats. Authenticated media opens in a browser for login and playback. Mobile information tabs open websites directly because sites such as Fanku restrict iframe embedding. Physical iOS and Android testing remains necessary.
 
