@@ -15,22 +15,74 @@ const manifest = {
   ...require("../manifest.json"),
   id: "anilink-lab",
   name: "AniLink 2.0 · 测试版",
-  version: "2.0.0-alpha.1",
-  description: "独立测试书架与本地媒体校验。仅处理测试目录。",
-  isDesktopOnly: true,
+  version: "2.0.0-alpha.2",
+  description: "完整追番中心、独立设置与 Rust 媒体引擎。",
+  isDesktopOnly: false,
 };
 fs.writeFileSync(dir + "/manifest.json", JSON.stringify(manifest, null, 2));
-fs.copyFileSync("v2/styles.css", dir + "/styles.css");
-esbuild.buildSync({
-  entryPoints: ["v2/main.ts"],
+// Reuse the production implementation, keeping CSS, webview sessions, device
+// secrets, login tasks and qBittorrent namespaces separate for side-by-side use.
+const scope = (input) =>
+  input
+    .replace(/\bal-/g, "al2-")
+    .replaceAll("anilink-dashboard", "anilink-lab-dashboard");
+const legacy = scope(fs.readFileSync("main.js", "utf8"))
+  .replaceAll("anilink-mobile-", "anilink-lab-mobile-")
+  .replaceAll("anilink-logo", "anilink-lab-logo")
+  .replaceAll("persist:anilink-", "persist:anilink-lab-")
+  .replaceAll(
+    "desktop.remote.session.defaultSession",
+    'desktop.remote.session.fromPartition("persist:anilink-lab-login")',
+  )
+  .replaceAll(
+    "attr: { src: urls[service] }",
+    'attr: { partition: "persist:anilink-lab-login", src: urls[service] }',
+  )
+  .replaceAll("anilink-preview-v2", "anilink-lab-preview-v2")
+  .replaceAll("anilink-subtitles", "anilink-lab-subtitles")
+  .replaceAll("AniLink-downloads.lnk", "AniLinkLab-downloads.lnk")
+  .replaceAll("AniLinkDownloadScheduler", "AniLinkLabDownloadScheduler")
+  .replaceAll("AniLink*", "LabAniLink-*")
+  .replaceAll("AniLink\\\\services", "AniLinkLab\\\\services")
+  .replaceAll('os.homedir(), "AniLink"', 'os.homedir(), "AniLinkLab"')
+  .replaceAll(
+    'process.env.LOCALAPPDATA, "AniLink"',
+    'process.env.LOCALAPPDATA, "AniLinkLab"',
+  )
+  .replace(/AniLink-(?=\$\{|\\d|\(\\d|SingleEpisode)/g, "LabAniLink-")
+  .replaceAll('打开 AniLink"', '打开 AniLink 2.0 测试版"')
+  .replace('return "AniLink";', 'return "AniLink 2.0 · 测试";');
+if (
+  !legacy.includes('os.homedir(), "AniLinkLab"') ||
+  legacy.includes("AniLink-downloads.lnk") ||
+  legacy.includes("session.defaultSession") ||
+  !legacy.includes('partition: "persist:anilink-lab-login"') ||
+  !legacy.includes('const VIEW = "anilink-lab-dashboard"')
+)
+  throw Error("lab namespace missing");
+fs.writeFileSync(
+  dir + "/styles.css",
+  scope(fs.readFileSync("styles.css", "utf8")) +
+    "\n" +
+    fs.readFileSync("v2/styles.css", "utf8"),
+);
+const wrapper = esbuild.buildSync({
+  entryPoints: ["v2/runtime.ts"],
   platform: "node",
   format: "cjs",
   bundle: true,
   target: "node20",
   external: ["obsidian"],
-  outfile: dir + "/main.js",
+  write: false,
   define: { ENGINE_HASH: JSON.stringify(hash) },
-});
+}).outputFiles[0].text;
+// The mobile entry point never loads a Node module or the desktop worker.
+const bundle =
+  legacy +
+  "\nif(Platform.isDesktop){((Base,core)=>{\n" +
+  wrapper +
+  "\n})(module.exports,C); }\n";
+fs.writeFileSync(dir + "/main.js", bundle);
 esbuild.buildSync({
   entryPoints: ["v2/test.ts"],
   platform: "node",

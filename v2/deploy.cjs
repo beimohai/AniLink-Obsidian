@@ -38,7 +38,10 @@ for (const name of [
   if (!fs.readFileSync(to).equals(fs.readFileSync(from))) throw Error(name);
 }
 const config = path.join(target, "data.json");
-if (!fs.existsSync(config)) {
+if (
+  !fs.existsSync(config) ||
+  !fs.existsSync(path.join(target, "metadata.json"))
+) {
   const state = JSON.parse(
     fs.readFileSync(
       path.join(main, ".obsidian/plugins/anilink/data.json"),
@@ -67,9 +70,32 @@ if (!fs.existsSync(config)) {
         watched: false,
       })),
     }));
-  fs.writeFileSync(config, JSON.stringify({ settings, shows }, null, 2), {
-    flag: "wx",
-  });
+  const metadata = Object.fromEntries(
+    state.shows
+      .filter((s) => shows.some((item) => s.id === item.id))
+      .map((s) => [
+        s.id,
+        {
+          name: s.name,
+          cover: s.cover,
+          date: s.date,
+          episodes: Object.fromEntries(
+            s.episodes.map((e) => [
+              e.id,
+              { title: e.title, airdate: e.airdate },
+            ]),
+          ),
+        },
+      ]),
+  );
+  fs.writeFileSync(
+    path.join(target, "metadata.json"),
+    JSON.stringify(metadata),
+  );
+  if (!fs.existsSync(config))
+    fs.writeFileSync(config, JSON.stringify({ settings, shows }, null, 2), {
+      flag: "wx",
+    });
 }
 cli("eval", "code=app.plugins.loadManifests()");
 console.log(cli("plugin:enable", "id=anilink-lab"));

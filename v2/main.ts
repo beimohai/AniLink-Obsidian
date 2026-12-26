@@ -1,38 +1,27 @@
 import { queue, progress, flush, sandbox, restore, review } from "./sync";
-import {
-  Plugin,
-  ItemView,
-  WorkspaceLeaf,
-  FileSystemAdapter,
-  Notice,
-} from "obsidian";
+import { Plugin, ItemView, WorkspaceLeaf, Notice } from "obsidian";
 import { join } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { Engine } from "./engine";
 import { Library, Show, mark, ingest, label, undo } from "./domain";
-declare const ENGINE_HASH: string;
 const VIEW = "anilink-lab-shelf";
-class Lab extends Plugin {
-  engine!: Engine;
-  library!: Library;
-  base!: string;
+class Lab {
   private saves = Promise.resolve();
-  async onload() {
-    if (
-      !(this.app.vault.adapter instanceof FileSystemAdapter) ||
-      !this.manifest.dir
-    )
-      throw Error("需要桌面版");
-    this.base = join(this.app.vault.adapter.getBasePath(), this.manifest.dir);
-    this.library = (await this.loadData()) ?? { settings: {}, shows: [] };
+  constructor(
+    readonly host: Plugin,
+    readonly engine: Engine,
+    readonly library: Library,
+    readonly base: string,
+    readonly persist: () => Promise<void>,
+  ) {}
+  async attach() {
     if (Object.keys(this.library.pending ?? {}).length) {
       await flush(this.library, sandbox(this.library));
       await this.save();
     }
-    this.engine = new Engine(this.base, ENGINE_HASH);
-    this.register(() => this.engine.close());
+
     let polling = false;
-    this.registerInterval(
+    this.host.registerInterval(
       window.setInterval(async () => {
         if (polling || !this.library.shows.some((s) => s.subscribed)) return;
         polling = true;
@@ -50,16 +39,19 @@ class Lab extends Plugin {
         }
       }, 30000),
     );
-    this.registerView(VIEW, (leaf) => new Shelf(leaf, this));
+    this.host.registerView(VIEW, (leaf) => new Shelf(leaf, this));
     const open = async () => {
-      const ws = this.app.workspace;
+      const ws = this.host.app.workspace;
       const leaf = ws.getLeavesOfType(VIEW)[0] ?? ws.getLeaf("tab");
       if (leaf.view.getViewType() !== VIEW)
         await leaf.setViewState({ type: VIEW, active: true });
       await ws.revealLeaf(leaf);
     };
-    this.addCommand({ id: "open", name: "打开独立测试书架", callback: open });
-    this.addRibbonIcon("flask-conical", "AniLink 2.0 测试书架", open);
+    this.host.addCommand({
+      id: "test-console",
+      name: "打开离线测试台",
+      callback: open,
+    });
   }
   private syncTail = Promise.resolve();
   async modify(show: Show, fn: () => void) {
@@ -76,8 +68,7 @@ class Lab extends Plugin {
     return this.syncTail;
   }
   save() {
-    const snapshot = structuredClone(this.library);
-    this.saves = this.saves.catch(() => {}).then(() => this.saveData(snapshot));
+    this.saves = this.saves.catch(() => {}).then(() => this.persist());
     return this.saves;
   }
 }
@@ -94,7 +85,7 @@ class Shelf extends ItemView {
     return VIEW;
   }
   getDisplayText() {
-    return "AniLink 2.0 · 测试";
+    return "AniLink · 离线测试台";
   }
   async onOpen() {
     this.render();

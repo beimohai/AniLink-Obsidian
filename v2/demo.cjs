@@ -51,9 +51,8 @@ const info = Buffer.concat([
   Buffer.from("e"),
 ]);
 const hash = sha(info).toString("hex");
-const show = JSON.parse(
-  fs.readFileSync(path.join(dir, "../data.json")),
-).shows.find((s) => s.id === 665390);
+const document = JSON.parse(fs.readFileSync(path.join(dir, "../data.json")));
+const show = (document.state ?? document).shows.find((s) => s.id === 665390);
 const jobs = show.episodes
   .filter((e) => e.type === 0)
   .slice(0, 2)

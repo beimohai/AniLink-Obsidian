@@ -100,9 +100,11 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
 // Download decisions use a fresh subscription snapshot. Existing files may
 // still be verified after a show is marked watched.
 fn eligible(data: &Value, jobs: &[Value]) -> bool {
+    let data = data.get("state").unwrap_or(data);
     data["shows"].as_array().is_some_and(|shows| {
         shows.iter().any(|show| {
-            show["subscribed"] == true
+            (show["subscription"]["enabled"] == true
+                || (show.get("subscription").is_none() && show["subscribed"] == true))
                 && matches!(show["status"].as_u64(), Some(1 | 3))
                 && show["episodes"].as_array().is_some_and(|episodes| {
                     jobs.iter().all(|job| {
@@ -122,6 +124,8 @@ mod tests {
         let jobs = [json!({"episode":12})];
         let mut data = json!({"shows":[{"subscribed":true,"status":3,"episodes":[{"id":12,"watched":false}]}]});
         assert!(eligible(&data, &jobs));
+        let vault = json!({"state":{"shows":[{"subscription":{"enabled":true},"status":3,"episodes":[{"id":12,"watched":false}]}]}});
+        assert!(eligible(&vault, &jobs));
         data["shows"][0]["status"] = json!(2);
         assert!(!eligible(&data, &jobs));
         data["shows"][0]["status"] = json!(3);
