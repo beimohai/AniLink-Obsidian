@@ -1,0 +1,70 @@
+.anilab .anilab-top,
+.anilab .anilab-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.anilab .anilab-top span,
+.anilab small {
+  color: var(--text-muted);
+}
+.anilab .anilab-body {
+  display: grid;
+  grid-template-columns: minmax(200px, 36%) minmax(0, 1fr);
+  gap: 20px;
+  height: calc(100% - 96px);
+}
+.anilab .anilab-body > div {
+  min-height: 0;
+  overflow: auto;
+}
+.anilab input {
+  width: 100%;
+  margin-bottom: 12px;
+}
+.anilab .anilab-list {
+  height: calc(100% - 48px);
+  overflow: auto;
+}
+.anilab .anilab-list button {
+  width: 100%;
+  height: auto;
+  text-align: left;
+  padding: 14px 10px;
+  box-shadow: none;
+  display: flex;
+  justify-content: space-between;
+  background: transparent;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+.anilab .anilab-list button.compact {
+  padding: 8px;
+}
+.anilab .anilab-list button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.anilab .anilab-list button.is-active,
+.anilab .anilab-list button:hover {
+  background: var(--background-modifier-hover);
+}
+.anilab .anilab-row {
+  margin: 16px 0;
+}
+.anilab pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--background-secondary);
+  padding: 14px;
+}
+.anilab .anilab-detail {
+  padding: 0 14px;
+}
+.anilab textarea {
+  width: 100%;
+  min-height: 72px;
+}
+.anilab .anilab-row button {
+  min-width: 36px;
+}

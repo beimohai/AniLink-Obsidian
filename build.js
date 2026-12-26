@@ -19,7 +19,15 @@
 "use strict";
 const fs = require("fs");
 const releaseDate = JSON.parse(fs.readFileSync("package.json", "utf8")).releaseDate;
-const core = fs.readFileSync("core.js", "utf8").replace(/\r\n?/g, "\n");
+// Use the same strict domain rules in the legacy bundle and the isolated desktop lab.
+const shared = require("esbuild").transformSync(["v2/shared.ts","v2/clients.ts"].map(name=>fs.readFileSync(name,"utf8")).join("\n"), {
+  loader: "ts", target: "es2022", format: "esm"
+}).code.replace(/export \{[^}]*\};\s*$/, "");
+const core = fs.readFileSync("core.js", "utf8").replace(/\r\n?/g, "\n").replace(
+  /\/\/ BEGIN GENERATED SHARED TS[^]*?\/\/ END GENERATED SHARED TS/,
+  () => "// BEGIN GENERATED SHARED TS — edit v2/shared.ts and v2/clients.ts\n" + shared + "// END GENERATED SHARED TS"
+);
+fs.writeFileSync("core.js", core);
 const icon = fs.readFileSync("assets/branding/anilink-icon-white.svg", "utf8").replace(/\r\n?/g, "\n").replace(/#fff/g, "currentColor");
 const iconBody = '<g transform="scale(0.09765625)">' + icon.replace(/<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '') + '</g>';
 const communityImages = {

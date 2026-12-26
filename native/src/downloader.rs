@@ -1,0 +1,135 @@
+use super::*;
+/// A separate, explicitly configured loopback Web UI. Never inherit desktop credentials.
+pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
+    if !std::env::args().any(|s| s == "--daemon") {
+        return Ok(true);
+    }
+    let Some(port) = std::env::var("ANILINK_LAB_QB_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return Ok(true);
+    };
+    let jobs = task["jobs"].as_array().ok_or("jobs")?;
+    let hash = jobs[0]["hash"].as_str().ok_or("hash")?;
+    if jobs.iter().any(|j| j["hash"] != hash) {
+        return Err("mixed task hashes".into());
+    }
+    let api = format!("http://127.0.0.1:{port}/api/v2/torrents");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(6)))
+        .build()
+        .into();
+    let get = |url: String| -> R<Value> {
+        let mut r = client.get(url).call()?;
+        Ok(serde_json::from_str(&r.body_mut().read_to_string()?)?)
+    };
+    let torrents = get(format!("{api}/info?hashes={hash}"))?;
+    let rows = torrents.as_array().ok_or("bad response")?;
+    if rows.is_empty() {
+        if !eligible(&serde_json::from_slice(&fs::read("data.json")?)?, jobs) {
+            return Ok(false);
+        }
+        if torrent::identity(root, task)? != hash {
+            return Err("task hash mismatch".into());
+        }
+        let bytes = fs::read(local(root, task["torrent"].as_str().ok_or("torrent")?)?)?;
+        let tag = format!("AniLinkLab-{hash}");
+        let boundary = format!("lab{hash}");
+        let mut data = Vec::new();
+        for (key, value) in [
+            ("tags", tag.as_str()),
+            (
+                "savepath",
+                root.to_str()
+                    .ok_or("media path")?
+                    .trim_start_matches(r"\\?\"),
+            ),
+        ] {
+            write!(
+                data,
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
+            )?;
+        }
+        write!(
+            data,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"lab.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+        )?;
+        data.extend_from_slice(&bytes);
+        write!(data, "\r\n--{boundary}--\r\n")?;
+        // Claim before submission. Never blindly retry an uncertain POST.
+        if db.execute(
+            "UPDATE jobs SET state='submitted' WHERE hash=? AND state='queued'",
+            [hash],
+        )? > 0
+        {
+            let mut response = client
+                .post(format!("{api}/add"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .send(data.as_slice())?;
+            if response.body_mut().read_to_string()?.trim() != "Ok." {
+                return Err("download not accepted".into());
+            }
+        }
+        return Ok(false);
+    }
+    if rows.len() != 1 || rows[0]["hash"] != hash || rows[0]["progress"].as_f64() != Some(1.) {
+        return Ok(false);
+    }
+    let list = get(format!("{api}/files?hash={hash}"))?;
+    let mut paths = vec![Value::Null; jobs.len()];
+    for file in list.as_array().ok_or("bad files")? {
+        let i = file["index"].as_u64().ok_or("index")? as usize;
+        if i >= paths.len() || !paths[i].is_null() || file["progress"].as_f64() != Some(1.) {
+            return Ok(false);
+        }
+        paths[i] = file["name"].clone();
+    }
+    if paths.contains(&Value::Null) {
+        return Ok(false);
+    }
+    task["paths"] = Value::Array(paths);
+    Ok(true)
+}
+
+// Download decisions use a fresh subscription snapshot. Existing files may
+// still be verified after a show is marked watched.
+fn eligible(data: &Value, jobs: &[Value]) -> bool {
+    data["shows"].as_array().is_some_and(|shows| {
+        shows.iter().any(|show| {
+            show["subscribed"] == true
+                && matches!(show["status"].as_u64(), Some(1 | 3))
+                && show["episodes"].as_array().is_some_and(|episodes| {
+                    jobs.iter().all(|job| {
+                        episodes
+                            .iter()
+                            .any(|ep| ep["id"] == job["episode"] && ep["watched"] == false)
+                    })
+                })
+        })
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn respects_retirement_and_missing_data() {
+        let jobs = [json!({"episode":12})];
+        let mut data = json!({"shows":[{"subscribed":true,"status":3,"episodes":[{"id":12,"watched":false}]}]});
+        assert!(eligible(&data, &jobs));
+        data["shows"][0]["status"] = json!(2);
+        assert!(!eligible(&data, &jobs));
+        data["shows"][0]["status"] = json!(3);
+        data["shows"][0]["subscribed"] = json!(false);
+        assert!(!eligible(&data, &jobs));
+        data["shows"][0]["subscribed"] = json!(true);
+        data["shows"][0]["episodes"][0]["watched"] = json!(true);
+        assert!(!eligible(&data, &jobs));
+        assert!(!eligible(&Value::Null, &jobs));
+    }
+}

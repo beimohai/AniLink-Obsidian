@@ -80,6 +80,388 @@ const C = /** @type {typeof import("./core")} */ ((()=>{const module={exports:{}
  */
 
 
+// BEGIN GENERATED SHARED TS — edit v2/shared.ts and v2/clients.ts
+function feedPath(show) {
+  return `AniLink-${show.id}`;
+}
+function ruleName(show) {
+  return `AniLink-${show.id}`;
+}
+function episodeRanges(values) {
+  const numbers = [...new Set(values)].sort((a, b) => a - b);
+  const ranges = [];
+  for (let i = 0; i < numbers.length; i++) {
+    const first = numbers[i];
+    let last = first;
+    while (i + 1 < numbers.length && numbers[i + 1] === last + 1)
+      last = numbers[++i];
+    ranges.push(first === last ? String(first) : first + "-" + last);
+  }
+  return ranges.join("\u3001");
+}
+function episodeDownloadTag(showId, episodeId) {
+  return `AniLink-${showId}-Episode-${episodeId}`;
+}
+function queueJob(state, job) {
+  const found = state.queue.find((x) => x.key === job.key);
+  if (found) {
+    found.payload = { ...found.payload, ...job.payload };
+    found.error = "";
+    found.attempts = 0;
+    found.updated = Date.now();
+    found.revision = (found.revision || 0) + 1;
+    return found;
+  }
+  const item = {
+    ...job,
+    attempts: 0,
+    error: "",
+    updated: Date.now(),
+    revision: 1
+  };
+  state.queue.push(item);
+  return item;
+}
+function rssTorrentHash(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "magnet:") {
+      let v2;
+      for (const topic of url.searchParams.getAll("xt")) {
+        const hash = topic.match(
+          /^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i
+        )?.[1];
+        if (hash?.length === 40) return hash.toLowerCase();
+        if (hash) {
+          const bits = [...hash.toUpperCase()].map(
+            (char) => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char).toString(2).padStart(5, "0")
+          ).join("");
+          return bits.match(/.{8}/g).map((byte) => parseInt(byte, 2).toString(16).padStart(2, "0")).join("");
+        }
+        v2 ||= topic.match(/^urn:btmh:1220([a-f0-9]{64})$/i)?.[1].toLowerCase();
+      }
+      return v2;
+    }
+    if (["https:", "http:"].includes(url.protocol) && ["mikanani.me", "mikanime.tv"].includes(url.hostname))
+      return (url.pathname.match(
+        /^\/Download\/\d{8}\/([a-f0-9]{40})\.torrent$/i
+      ) || url.pathname.match(
+        /^\/Home\/Episode\/([a-f0-9]{40})\/?$/i
+      ))?.[1].toLowerCase();
+  } catch {
+    return void 0;
+  }
+}
+function rssEpisodeId(show, article) {
+  const ids = /* @__PURE__ */ new Set();
+  const explicit = String(article.bangumiEpisodeId ?? "");
+  if (/^[1-9]\d*$/.test(explicit)) ids.add(Number(explicit));
+  for (const value of [article.link, article.id]) {
+    try {
+      const url = new URL(String(value));
+      if (!["http:", "https:"].includes(url.protocol) || !["bgm.tv", "bangumi.tv", "chii.in"].includes(url.hostname))
+        continue;
+      const id2 = url.pathname.match(/^\/ep\/([1-9]\d*)\/?$/)?.[1];
+      if (id2) ids.add(Number(id2));
+    } catch {
+      continue;
+    }
+  }
+  if (!ids.size) return void 0;
+  if (ids.size !== 1) return null;
+  const id = [...ids][0];
+  return show.episodes.some((episode) => episode.id === id) ? id : null;
+}
+function rememberMedia(show, file, id, manual = false) {
+  if (!id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(file.hash || "") || !Number.isInteger(file.index) || file.index < 0)
+    return;
+  const history = show.torrentBindings ??= {};
+  const key = file.hash.toLowerCase() + ":" + file.index;
+  if (history[key]?.manual && !manual) {
+    if (history[key].id === id && file.localIdentity)
+      history[key].identity = file.localIdentity;
+    return;
+  }
+  history[key] = {
+    id,
+    size: file.size || 0,
+    manual,
+    identity: file.localIdentity || history[key]?.identity
+  };
+}
+function rememberRelease(show, hashes, id, single) {
+  for (const hash of hashes) {
+    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash)) continue;
+    const key = hash.toLowerCase();
+    const history = show.releaseBindings ??= {};
+    const old = history[key];
+    history[key] = old && old.id !== id ? { id: null } : { id, single };
+  }
+}
+function localMediaIdentity(stat) {
+  return stat?.ino && stat.birthtimeMs ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}` : "";
+}
+class Http {
+  timeoutMs;
+  transport;
+  constructor(transport, timeoutMs = 2e4) {
+    this.timeoutMs = timeoutMs;
+    this.transport = this.withTimeout(transport);
+  }
+  withTimeout(transport) {
+    return async (request) => {
+      if (!this.timeoutMs || !["GET", "HEAD", "PROPFIND"].includes(request.method || "GET") && !request.url.includes("/search/subjects"))
+        return transport(request);
+      const schedule = typeof setTimeout === "function" ? setTimeout : window.setTimeout.bind(window);
+      const cancel = typeof clearTimeout === "function" ? clearTimeout : window.clearTimeout.bind(window);
+      let timer;
+      try {
+        return await Promise.race([
+          transport(request),
+          /** @type {Promise<never>} */
+          new Promise((_, reject) => {
+            timer = schedule(
+              () => reject(Error("\u8BFB\u53D6\u8D85\u65F6\uFF0C\u53EF\u91CD\u8BD5")),
+              this.timeoutMs
+            );
+          })
+        ]);
+      } finally {
+        if (timer !== void 0) cancel(timer);
+      }
+    };
+  }
+  async request(url, method = "GET", body, headers = {}) {
+    const read = () => this.transport({ url, method, body, headers, throw: false });
+    const retry = method === "GET" && /^https:\/\//i.test(url) && body == null;
+    let r;
+    try {
+      r = await read();
+    } catch (error) {
+      if (!retry || !/ECONNRESET|EAI_AGAIN|ERR_CONNECTION_RESET/.test(String(error)))
+        throw error;
+    }
+    if (retry && (!r || [502, 503, 504].includes(r.status))) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      r = await read();
+    }
+    if (!r) throw Error("\u65E0\u54CD\u5E94");
+    if (r.status < 200 || r.status >= 300)
+      throw Error(`\u8BF7\u6C42\u5931\u8D25 HTTP ${r.status}`);
+    return r;
+  }
+  async json(url, method = "GET", body, headers = {}) {
+    const r = await this.request(
+      url,
+      method,
+      body === void 0 ? void 0 : JSON.stringify(body),
+      { "Content-Type": "application/json", ...headers }
+    );
+    return r.text ? JSON.parse(r.text) : null;
+  }
+}
+class Bangumi {
+  http;
+  token;
+  baseUrl;
+  constructor(http, token, baseUrl2 = "https://api.bgm.tv") {
+    this.http = http;
+    this.token = token;
+    this.baseUrl = baseUrl2;
+  }
+  async call(endpoint, method = "GET", body) {
+    const headers = {
+      "User-Agent": "AniLink/0.1.0 (Obsidian desktop integration)",
+      ...this.token ? { Authorization: `Bearer ${this.token}` } : {}
+    };
+    try {
+      return await this.http.json(
+        this.baseUrl + endpoint,
+        method,
+        body,
+        headers
+      );
+    } catch (error) {
+      const readOnly = method === "GET" || method === "POST" && endpoint.startsWith("/v0/search/subjects?");
+      const missingRoute = /HTTP 404\b/.test(String(error)) && (method === "POST" && /^\/v0\/users\/-\/collections\/\d+$/.test(endpoint) || method === "PUT" && /^\/v0\/users\/-\/collections\/-\/episodes\/\d+$/.test(endpoint));
+      if (!readOnly && !missingRoute || !["https://api.bgm.lat", "https://api.bangumi.lat"].includes(
+        this.baseUrl
+      ))
+        throw error;
+      return this.http.json(
+        "https://api.bgm.tv" + endpoint,
+        method,
+        body,
+        headers
+      );
+    }
+  }
+  search(keyword, offset = 0, sort = "match") {
+    return this.call(`/v0/search/subjects?limit=20&offset=${offset}`, "POST", {
+      keyword,
+      sort,
+      filter: { type: [2] }
+    });
+  }
+  async pages(endpoint) {
+    const out = [];
+    for (let offset = 0; offset < 1e4; offset += 100) {
+      const r = await this.call(
+        endpoint + (endpoint.includes("?") ? "&" : "?") + `limit=100&offset=${offset}`
+      );
+      if (!r || !Array.isArray(r.data)) throw Error("Invalid Bangumi page");
+      out.push(...r.data);
+      if (out.length >= r.total || r.data.length < 100) return out;
+    }
+    throw Error("\u5206\u9875\u6570\u91CF\u5F02\u5E38\uFF0C\u8BF7\u7F29\u5C0F\u8303\u56F4");
+  }
+  episodes(id) {
+    return this.pages(`/v0/episodes?subject_id=${id}`);
+  }
+  collection(id) {
+    return this.call(`/v0/users/-/collections/${id}`, "POST", {});
+  }
+  async send(job) {
+    if (!this.token) throw Error("\u8BF7\u5728\u8FDE\u63A5\u8BBE\u7F6E\u4E2D\u586B\u5199 Bangumi Access Token");
+    if (job.kind === "collection")
+      return this.call(
+        `/v0/users/-/collections/${job.showId}`,
+        "POST",
+        job.payload
+      );
+    if (job.kind === "episode")
+      return this.call(
+        `/v0/users/-/collections/-/episodes/${job.episodeId}`,
+        "PUT",
+        job.payload
+      );
+    throw Error("\u672A\u77E5\u540C\u6B65\u4EFB\u52A1");
+  }
+}
+class QBittorrent {
+  http;
+  settings;
+  cookie;
+  constructor(http, settings) {
+    this.http = http;
+    this.settings = {
+      qbUrl: settings.qbUrl,
+      qbUser: settings.qbUser,
+      qbPassword: settings.qbPassword
+    };
+    this.cookie = "";
+  }
+  async login() {
+    const s = this.settings;
+    const r = await this.http.request(
+      baseUrl(s.qbUrl) + "/api/v2/auth/login",
+      "POST",
+      new URLSearchParams({
+        username: s.qbUser,
+        password: s.qbPassword
+      }).toString(),
+      {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Referer: baseUrl(s.qbUrl)
+      }
+    );
+    if (r.status !== 204 && r.text.trim() !== "Ok.")
+      throw Error("qBittorrent \u767B\u5F55\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 Web UI \u7528\u6237\u540D\u548C\u5BC6\u7801");
+    const raw = Object.entries(r.headers || {}).find(
+      ([k]) => k.toLowerCase() === "set-cookie"
+    )?.[1];
+    this.cookie = (Array.isArray(raw) ? raw : [raw]).filter(Boolean).map((v) => String(v).split(";")[0]).join("; ");
+  }
+  async call(endpoint, params, again = true) {
+    if (!this.cookie) await this.login();
+    const headers = {
+      Referer: baseUrl(this.settings.qbUrl),
+      Cookie: this.cookie
+    };
+    if (params) headers["Content-Type"] = "application/x-www-form-urlencoded";
+    const r = await this.http.transport({
+      url: baseUrl(this.settings.qbUrl) + "/api/v2/" + endpoint,
+      method: params ? "POST" : "GET",
+      body: params ? new URLSearchParams(params).toString() : void 0,
+      headers,
+      throw: false
+    });
+    if (r.status === 403 && again) {
+      this.cookie = "";
+      return this.call(endpoint, params, false);
+    }
+    if (r.status < 200 || r.status >= 300)
+      throw Error(`qBittorrent HTTP ${r.status}`);
+    try {
+      return JSON.parse(r.text);
+    } catch {
+      return r.text;
+    }
+  }
+  async feed(show, sub = show.subscription) {
+    feedUrl(sub.feed);
+    const items = await this.call("rss/items");
+    const key = feedPath(show);
+    if (!items[key])
+      await this.call("rss/addFeed", { url: sub.feed, path: key });
+    else if ((typeof items[key] === "string" ? items[key] : items[key].url) !== sub.feed)
+      throw Error("\u8BE5\u756A\u5267\u5DF2\u7ED1\u5B9A\u53E6\u4E00 RSS\uFF0C\u8BF7\u5148\u505C\u7528\u5E76\u79FB\u9664\u65E7\u8BA2\u9605");
+    await this.call("rss/refreshItem", { itemPath: key });
+    return key;
+  }
+  async install(show, sub = show.subscription) {
+    const rule = buildRule(show, sub);
+    await this.feed(show, sub);
+    const prefs = await this.call("app/preferences");
+    if (!prefs.rss_processing_enabled || !prefs.rss_auto_downloading_enabled)
+      throw Error(
+        "\u8BF7\u5148\u5728 qBittorrent \u4E2D\u542F\u7528 RSS \u83B7\u53D6\u4E0E RSS \u81EA\u52A8\u4E0B\u8F7D\uFF0C\u518D\u4FDD\u5B58\u8BA2\u9605"
+      );
+    const cats = await this.call(
+      "torrents/categories"
+    );
+    if (!cats[feedPath(show)])
+      await this.call("torrents/createCategory", {
+        category: feedPath(show),
+        savePath: sub.savePath || ""
+      });
+    await this.call("rss/setRule", {
+      ruleName: ruleName(show),
+      ruleDef: JSON.stringify(rule)
+    });
+  }
+  async setRule(show, sub = show.subscription) {
+    await this.call("rss/setRule", {
+      ruleName: ruleName(show),
+      ruleDef: JSON.stringify(buildRule(show, sub))
+    });
+  }
+  async removeSubscription(show) {
+    const rules = await this.call("rss/rules");
+    if (rules[ruleName(show)])
+      await this.call("rss/removeRule", { ruleName: ruleName(show) });
+    const items = await this.call("rss/items");
+    if (items[feedPath(show)])
+      await this.call("rss/removeItem", { path: feedPath(show) });
+  }
+  async articles(show, sub) {
+    await this.feed(show, sub);
+    const data = await this.call("rss/items?withData=true");
+    return data[feedPath(show)]?.articles || [];
+  }
+  torrents(show) {
+    return this.call(
+      "torrents/info?category=" + encodeURIComponent(feedPath(show))
+    );
+  }
+  files(hash) {
+    return this.call("torrents/files?hash=" + encodeURIComponent(hash));
+  }
+  delete(hash) {
+    return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
+  }
+}
+// END GENERATED SHARED TS
 // Standalone Node tests have no window; the Obsidian bundle uses its SDK Platform.
 const VIDEO = /\.(mkv|mp4|avi|webm|mov|m4v|ts)$/i;
 const SINGLE_EPISODE_TASK_TAG = "AniLink-SingleEpisode";
@@ -290,26 +672,6 @@ function parseEpisode(name) {
     if (m) return Number(m[1]);
   }
   return null;
-}
-/** @param {Pick<AniLinkData.Show, 'id'>} show */
-function feedPath(show) {
-  return `AniLink-${show.id}`;
-}
-/** @param {number[]} values */
-function episodeRanges(values) {
-  const numbers = [...new Set(values)].sort((a,b) => a-b);
-  const ranges = [];
-  for (let i = 0; i < numbers.length; i++) {
-    const first = numbers[i];
-    let last = first;
-    while (i + 1 < numbers.length && numbers[i + 1] === last + 1) last = numbers[++i];
-    ranges.push(first === last ? String(first) : first + "-" + last);
-  }
-  return ranges.join("、");
-}
-/** @param {Pick<AniLinkData.Show, 'id'>} show */
-function ruleName(show) {
-  return `AniLink-${show.id}`;
 }
 /** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub */
 function buildRule(show, sub = show.subscription, requireEpisode = true) {
@@ -588,27 +950,6 @@ function biliMatchingPages(show, episode, video) {
     return [{ page, verifyEpisode: rank < 2 || !scoped || overlapping || conflicting }];
   });
 }
-/** @param {AniLinkData.State} state @param {AniLinkData.Job} job */
-function queueJob(state, job) {
-  const found = state.queue.find((x) => x.key === job.key);
-  if (found) {
-    found.payload = { ...found.payload, ...job.payload };
-    found.error = "";
-    found.attempts = 0;
-    found.updated = Date.now();
-    found.revision = (found.revision || 0) + 1;
-    return found;
-  }
-  const item = {
-    ...job,
-    attempts: 0,
-    error: "",
-    updated: Date.now(),
-    revision: 1,
-  };
-  state.queue.push(item);
-  return item;
-}
 /** @param {AniLinkData.State} state @param {string} message */
 function record(state, message) {
   message = String(message);
@@ -674,261 +1015,7 @@ function newShow(subject, episodes = []) {
     lastSync: null,
   };
 }
-class Http {
-  /** @param {AniLinkData.Transport} transport @param {number} timeoutMs */
-  constructor(transport, timeoutMs = 20000) {
-    this.timeoutMs = timeoutMs;
-    this.transport = this.withTimeout(transport);
-  }
-  /** @param {AniLinkData.Transport} transport @returns {AniLinkData.Transport} */
-  withTimeout(transport) {
-    return async (request) => {
-      if (!this.timeoutMs || (!["GET", "HEAD", "PROPFIND"].includes(request.method || "GET") && !request.url.includes("/search/subjects")))
-        return transport(request);
-      const schedule = typeof setTimeout === "function" ? setTimeout : window.setTimeout.bind(window);
-      const cancel = typeof clearTimeout === "function" ? clearTimeout : window.clearTimeout.bind(window);
-      let timer;
-      try {
-        return await Promise.race([
-          transport(request),
-          /** @type {Promise<never>} */ (new Promise((_, reject) => { timer = schedule(() => reject(Error("读取超时，可重试")), this.timeoutMs); })),
-        ]);
-      } finally { cancel(timer); }
-    };
-  }
-  /** @param {string} url @param {string} method @param {string | ArrayBuffer} body @param {Record<string, string>} headers */
-  async request(url, method = "GET", body, headers = {}) {
-    const read = () => this.transport({ url, method, body, headers, throw: false });
-    const retry = method === "GET" && /^https:\/\//i.test(url) && body == null;
-    let r;
-    try {
-      r = await read();
-    } catch (error) {
-      if (!retry || !/ECONNRESET|EAI_AGAIN|ERR_CONNECTION_RESET/.test(String(error))) throw error;
-    }
-    if (retry && (!r || [502,503,504].includes(r.status))) {
-      await new Promise(resolve => setTimeout(resolve,250));
-      r = await read();
-    }
-    if (!r) throw Error("无响应");
-    if (r.status < 200 || r.status >= 300)
-      throw Error(`请求失败 HTTP ${r.status}`);
-    return r;
-  }
-  /** @param {string} url @param {string} method @param {unknown} body @param {Record<string, string>} headers */
-  async json(url, method = "GET", body, headers = {}) {
-    const r = await this.request(
-      url,
-      method,
-      body === undefined ? undefined : JSON.stringify(body),
-      { "Content-Type": "application/json", ...headers },
-    );
-    return r.text ? JSON.parse(r.text) : null;
-  }
-}
-class Bangumi {
-  /** @param {Http} http @param {string} token @param {string} baseUrl */
-  constructor(http, token, baseUrl = "https://api.bgm.tv") {
-    this.http = http;
-    this.token = token;
-    this.baseUrl = baseUrl;
-  }
-  /** @param {string} endpoint @param {string} method @param {unknown} body */
-  async call(endpoint, method = "GET", body) {
-    const headers = {
-      "User-Agent": "AniLink/0.1.0 (Obsidian desktop integration)",
-      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
-    };
-    try {
-      return await this.http.json(this.baseUrl + endpoint, method, body, headers);
-    } catch (error) {
-      const readOnly = method === "GET" || (method === "POST" && endpoint.startsWith("/v0/search/subjects?"));
-      // Only retry an explicit missing mirror route for idempotent collection updates.
-      const missingRoute = /HTTP 404\b/.test(error.message) &&
-        ((method === "POST" && /^\/v0\/users\/-\/collections\/\d+$/.test(endpoint)) ||
-         (method === "PUT" && /^\/v0\/users\/-\/collections\/-\/episodes\/\d+$/.test(endpoint)));
-      if ((!readOnly && !missingRoute) || !["https://api.bgm.lat", "https://api.bangumi.lat"].includes(this.baseUrl)) throw error;
-      return this.http.json("https://api.bgm.tv" + endpoint, method, body, headers);
-    }
-  }
-  /** @param {string} keyword @param {number} offset @param {string} sort */
-  search(keyword, offset = 0, sort = "match") {
-    return this.call(`/v0/search/subjects?limit=20&offset=${offset}`, "POST", {
-      keyword,
-      sort,
-      filter: { type: [2] },
-    });
-  }
-  /** @param {string} endpoint */
-  async pages(endpoint) {
-    let out = [];
-    for (let offset = 0; offset < 10000; offset += 100) {
-      const r = await this.call(
-        endpoint +
-          (endpoint.includes("?") ? "&" : "?") +
-          `limit=100&offset=${offset}`,
-      );
-      out.push(...r.data);
-      if (out.length >= r.total || r.data.length < 100) return out;
-    }
-    throw Error("分页数量异常，请缩小范围");
-  }
-  /** @param {number} id */
-  episodes(id) {
-    return this.pages(`/v0/episodes?subject_id=${id}`);
-  }
-  /** @param {number} id */
-  collection(id) {
-    return this.call(`/v0/users/-/collections/${id}`, "POST", {});
-  }
-  /** @param {AniLinkData.Job} job */
-  async send(job) {
-    if (!this.token) throw Error("请在连接设置中填写 Bangumi Access Token");
-    if (job.kind === "collection")
-      return this.call(
-        `/v0/users/-/collections/${job.showId}`,
-        "POST",
-        job.payload,
-      );
-    if (job.kind === "episode")
-      return this.call(
-        `/v0/users/-/collections/-/episodes/${job.episodeId}`,
-        "PUT",
-        job.payload,
-      );
-    throw Error("未知同步任务");
-  }
-}
-class QBittorrent {
-  /** @param {Http} http @param {AniLinkData.Settings} settings */
-  constructor(http, settings) {
-    this.http = http;
-    this.settings = { qbUrl: settings.qbUrl, qbUser: settings.qbUser, qbPassword: settings.qbPassword };
-    this.cookie = "";
-  }
-  async login() {
-    const s = this.settings;
-    const r = await this.http.request(
-      baseUrl(s.qbUrl) + "/api/v2/auth/login",
-      "POST",
-      new URLSearchParams({
-        username: s.qbUser,
-        password: s.qbPassword,
-      }).toString(),
-      {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Referer: baseUrl(s.qbUrl),
-      },
-    );
-    if (r.status !== 204 && r.text.trim() !== "Ok.")
-      throw Error("qBittorrent 登录失败，请检查 Web UI 用户名和密码");
-    const raw = Object.entries(r.headers || {}).find(
-      ([k]) => k.toLowerCase() === "set-cookie",
-    )?.[1];
-    this.cookie = (Array.isArray(raw) ? raw : [raw])
-      .filter(Boolean)
-      .map((v) => String(v).split(";")[0])
-      .join("; ");
-  }
-  /** @param {string} endpoint @param {Record<string, string>} params @param {boolean} again */
-  async call(endpoint, params, again = true) {
-    if (!this.cookie) await this.login();
-    const headers = {
-      Referer: baseUrl(this.settings.qbUrl),
-      Cookie: this.cookie,
-    };
-    if (params) headers["Content-Type"] = "application/x-www-form-urlencoded";
-    const r = await this.http.transport({
-      url: baseUrl(this.settings.qbUrl) + "/api/v2/" + endpoint,
-      method: params ? "POST" : "GET",
-      body: params ? new URLSearchParams(params).toString() : undefined,
-      headers,
-      throw: false,
-    });
-    if (r.status === 403 && again) {
-      this.cookie = "";
-      return this.call(endpoint, params, false);
-    }
-    if (r.status < 200 || r.status >= 300)
-      throw Error(`qBittorrent HTTP ${r.status}`);
-    try {
-      return JSON.parse(r.text);
-    } catch {
-      return r.text;
-    }
-  }
-  /** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub */
-  async feed(show, sub = show.subscription) {
-    feedUrl(sub.feed);
-    const items = await this.call("rss/items");
-    const key = feedPath(show);
-    if (!items[key])
-      await this.call("rss/addFeed", { url: sub.feed, path: key });
-    else if (
-      (typeof items[key] === "string" ? items[key] : items[key].url) !==
-      sub.feed
-    )
-      throw Error("该番剧已绑定另一 RSS，请先停用并移除旧订阅");
-    await this.call("rss/refreshItem", { itemPath: key });
-    return key;
-  }
-  /** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub */
-  async install(show, sub = show.subscription) {
-    const rule = buildRule(show, sub);
-    await this.feed(show, sub);
-    const prefs = await this.call("app/preferences");
-    if (!prefs.rss_processing_enabled || !prefs.rss_auto_downloading_enabled)
-      throw Error(
-        "请先在 qBittorrent 中启用 RSS 获取与 RSS 自动下载，再保存订阅",
-      );
-    const cats = await this.call("torrents/categories");
-    if (!cats[feedPath(show)])
-      await this.call("torrents/createCategory", {
-        category: feedPath(show),
-        savePath: sub.savePath || "",
-      });
-    await this.call("rss/setRule", {
-      ruleName: ruleName(show),
-      ruleDef: JSON.stringify(rule),
-    });
-  }
-  /** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub */
-  async setRule(show, sub = show.subscription) {
-    await this.call("rss/setRule", {
-      ruleName: ruleName(show),
-      ruleDef: JSON.stringify(buildRule(show, sub)),
-    });
-  }
-  /** @param {AniLinkData.Show} show */
-  async removeSubscription(show) {
-    const rules = await this.call("rss/rules");
-    if (rules[ruleName(show)])
-      await this.call("rss/removeRule", { ruleName: ruleName(show) });
-    const items = await this.call("rss/items");
-    if (items[feedPath(show)])
-      await this.call("rss/removeItem", { path: feedPath(show) });
-  }
-  /** @param {AniLinkData.Show} show @param {AniLinkData.Subscription} sub */
-  async articles(show, sub) {
-    await this.feed(show, sub);
-    const data = await this.call("rss/items?withData=true");
-    return data[feedPath(show)]?.articles || [];
-  }
-  /** @param {AniLinkData.Show} show */
-  torrents(show) {
-    return this.call(
-      "torrents/info?category=" + encodeURIComponent(feedPath(show)),
-    );
-  }
-  /** @param {string} hash */
-  files(hash) {
-    return this.call("torrents/files?hash=" + encodeURIComponent(hash));
-  }
-  /** @param {string} hash */
-  delete(hash) {
-    return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
-  }
-}
+
 /** @param {AniLinkData.Show} show */
 function singleMain(show) {
   const eps = show.episodes?.filter(e => e.type === 0);
@@ -1111,55 +1198,6 @@ function matchesSourceSearch(tags, search) {
     return !selected.length || selected.some((value) => field === "quality" ? tags[field].includes(value) : tags[field] === (value === "多语" ? "双语" : value));
   });
 }
-/** @param {number} showId @param {number} episodeId */
-function episodeDownloadTag(showId, episodeId) {
-  return `AniLink-${showId}-Episode-${episodeId}`;
-}
-/** @param {string} value */
-function rssTorrentHash(value) {
-  try {
-    const url = new URL(value);
-    if (url.protocol === "magnet:") {
-      let v2;
-      for (const topic of url.searchParams.getAll("xt")) {
-        const hash = topic.match(/^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i)?.[1];
-        if (hash?.length === 40) return hash.toLowerCase();
-        if (hash) {
-          const bits = [...hash.toUpperCase()].map((char) =>
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char).toString(2).padStart(5, "0")).join("");
-          return bits.match(/.{8}/g).map((byte) => parseInt(byte, 2).toString(16).padStart(2, "0")).join("");
-        }
-        v2 ||= topic.match(/^urn:btmh:1220([a-f0-9]{64})$/i)?.[1].toLowerCase();
-      }
-      return v2;
-    }
-    // Mikan permalinks and enclosure paths expose the v1 info hash.
-    if (["https:", "http:"].includes(url.protocol) && ["mikanani.me", "mikanime.tv"].includes(url.hostname))
-      return (url.pathname.match(/^\/Download\/\d{8}\/([a-f0-9]{40})\.torrent$/i) ||
-        url.pathname.match(/^\/Home\/Episode\/([a-f0-9]{40})\/?$/i))?.[1].toLowerCase();
-  } catch {
-    return undefined;
-  }
-}
-/** @param {AniLinkData.Show} show @param {AniLinkData.Article} article */
-function rssEpisodeId(show, article) {
-  const ids = new Set();
-  const explicit = String(article.bangumiEpisodeId ?? "");
-  if (/^[1-9]\d*$/.test(explicit)) ids.add(Number(explicit));
-  for (const value of [article.link, article.id]) {
-    try {
-      const url = new URL(String(value));
-      if (!["http:", "https:"].includes(url.protocol) ||
-        !["bgm.tv", "bangumi.tv", "chii.in"].includes(url.hostname)) continue;
-      const id = url.pathname.match(/^\/ep\/([1-9]\d*)\/?$/)?.[1];
-      if (id) ids.add(Number(id));
-    } catch { /* Unrelated RSS link or GUID. */ }
-  }
-  if (!ids.size) return undefined;
-  if (ids.size !== 1) return null;
-  const id = [...ids][0];
-  return show.episodes.some((episode) => episode.id === id) ? id : null;
-}
 /** @param {string} file */
 function mediaPathKey(file) {
   if (!file || !path) return "";
@@ -1173,10 +1211,6 @@ function torrentFilePath(directory, name, settings) {
     ? path.win32.join(directory, ...relative)
     : path.posix.join(directory || "", ...relative);
   return localPath(fsPath, settings);
-}
-/** @param {import('node:fs').Stats} stat */
-function localMediaIdentity(stat) {
-  return stat?.ino && stat.birthtimeMs ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}` : "";
 }
 /** @param {AniLinkData.Settings} settings */
 function remoteMediaStore(settings) {
@@ -1309,26 +1343,6 @@ function formatDate(value, format = "yyyy/mm/dd") {
 }
 
 // Persist stable torrent coordinates independently of the active media list.
-function rememberMedia(show, file, id, manual = false) {
-  if (!id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(file.hash || "") ||
-      !Number.isInteger(file.index) || file.index < 0) return;
-  const history = show.torrentBindings ||= {};
-  const key = file.hash.toLowerCase() + ":" + file.index;
-  if (history[key]?.manual && !manual) {
-    if (history[key].id === id && file.localIdentity) history[key].identity = file.localIdentity;
-    return;
-  }
-  history[key] = { id, size: file.size || 0, manual, identity: file.localIdentity || history[key]?.identity };
-}
-function rememberRelease(show, hashes, id, single) {
-  for (const hash of hashes) {
-    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash)) continue;
-    const key = hash.toLowerCase();
-    const history = show.releaseBindings ||= {};
-    const old = history[key];
-    history[key] = old && old.id !== id ? { id: null } : { id, single };
-  }
-}
 function releaseEpisode(show, row) {
   const explicit = rssEpisodeId(show, row);
   if (explicit !== undefined) return explicit;

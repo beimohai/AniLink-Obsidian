@@ -101,19 +101,19 @@ test('build output is identical with LF and CRLF source inputs', (t) => {
   assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep + 'anilink-repro-'));
   fs.rmSync(root, { recursive: true, force: true });
  });
- for (const name of ['src', 'scripts', 'assets']) fs.cpSync(name, path.join(root, name), { recursive: true });
+ for (const name of ['src', 'scripts', 'assets','v2']) fs.cpSync(name, path.join(root, name), { recursive: true });
  for (const name of ['build.js', 'core.js', 'package.json']) fs.copyFileSync(name, path.join(root, name));
- for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1']) {
+ for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','v2/shared.ts']) {
   const file = path.join(root, name);
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n'));
  }
- cp.execFileSync(process.execPath, ['build.js'], { cwd: root });
+ cp.execFileSync(process.execPath, ['build.js'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
  const lf = fs.readFileSync(path.join(root, 'main.js'));
- for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1']) {
+ for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','v2/shared.ts']) {
   const file = path.join(root, name);
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\n/g, '\r\n'));
  }
- cp.execFileSync(process.execPath, ['build.js'], { cwd: root });
+ cp.execFileSync(process.execPath, ['build.js'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
  assert.deepEqual(fs.readFileSync(path.join(root, 'main.js')), lf);
  assert.deepEqual(fs.readFileSync('main.js'), lf);
 });

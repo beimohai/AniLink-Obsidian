@@ -1,0 +1,417 @@
+mod audio;
+mod downloader;
+mod torrent;
+use notify::Watcher;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
+};
+type R<T> = Result<T, Box<dyn std::error::Error>>;
+fn local(root: &Path, name: &str) -> R<PathBuf> {
+    let path = root.join(name).canonicalize()?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err("outside media root".into());
+    }
+    Ok(path)
+}
+fn scan(dir: &Path, root: &Path, db: &Connection) -> R<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            scan(&path, root, db)?;
+            continue;
+        }
+        stage(&path, root, db)?;
+    }
+    Ok(())
+}
+fn stage(path: &Path, root: &Path, db: &Connection) -> R<()> {
+    if !path.is_file()
+        || !["mp4", "mkv", "webm", "avi", "mov", "m4v"].contains(
+            &path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+                .as_str(),
+        )
+    {
+        return Ok(());
+    }
+    let m = path.metadata()?;
+    let name = path.strip_prefix(root)?.to_str().ok_or("invalid path")?;
+    let stamp = m
+        .modified()?
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .to_string();
+    db.execute(
+        "INSERT INTO seen VALUES(?,?,?)",
+        params![name, m.len(), stamp],
+    )?;
+
+    Ok(())
+}
+enum Input {
+    Request(String),
+    Change(Vec<PathBuf>),
+    End,
+}
+fn delta(db: &mut Connection, root: &Path, changed: &std::collections::HashSet<PathBuf>) -> R<()> {
+    let tx = db.transaction()?;
+    tx.execute_batch("DELETE FROM seen")?;
+    for path in changed {
+        let name = path.strip_prefix(root)?.to_str().ok_or("invalid name")?;
+        if path.is_dir() || path.is_symlink() || name.is_empty() {
+            drop(tx);
+            return refresh(db, root).map(|_| ());
+        }
+        if path.try_exists()? {
+            if !path.canonicalize()?.starts_with(root) {
+                return Err("outside media root".into());
+            }
+            stage(path, root, &tx)?;
+        } else {
+            let prefix = format!("{}{}", name, std::path::MAIN_SEPARATOR);
+            tx.execute(
+                "DELETE FROM files WHERE substr(path,1,length(?1))=?1",
+                [prefix],
+            )?;
+        }
+        tx.execute("DELETE FROM files WHERE path=? AND NOT EXISTS(SELECT 1 FROM seen WHERE seen.path=files.path AND seen.size=files.size AND seen.stamp=files.stamp)",[name])?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO files(path,size,stamp) SELECT * FROM seen",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+fn refresh(db: &mut Connection, root: &Path) -> R<Value> {
+    let tx = db.transaction()?;
+    tx.execute_batch("DELETE FROM seen;")?;
+    scan(root, root, &tx)?;
+    let removed=tx.execute("DELETE FROM files WHERE NOT EXISTS(SELECT 1 FROM seen WHERE seen.path=files.path AND seen.size=files.size AND seen.stamp=files.stamp)",[])?;
+    let added = tx.execute(
+        "INSERT OR IGNORE INTO files(path,size,stamp) SELECT * FROM seen",
+        [],
+    )?;
+    let count: i64 = tx.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+    tx.commit()?;
+    Ok(json!({"count":count,"added":added,"removed":removed}))
+}
+fn xml(req: &Value) -> R<Value> {
+    let text = req["xml"].as_str().ok_or("xml")?;
+    if text.len() > 16777216 {
+        return Err("oversized XML".into());
+    }
+    let doc = roxmltree::Document::parse(text)?;
+    let mut rows = vec![];
+    let mut seen = std::collections::HashSet::new();
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        if n.has_tag_name("item") {
+            let child = |k: &str| {
+                n.children()
+                    .find(|x| x.has_tag_name(k))
+                    .and_then(|x| x.text())
+                    .unwrap_or("")
+            };
+            let url = n
+                .children()
+                .find(|x| x.has_tag_name("enclosure"))
+                .and_then(|x| x.attribute("url"))
+                .unwrap_or("");
+            rows.push(
+                json!({"title":child("title"),"link":child("link"),"url":url,"id":child("guid")}),
+            );
+        } else if n.has_tag_name("d") {
+            let p = n.attribute("p").unwrap_or("");
+            let message = n.text().unwrap_or("").trim();
+            let Some(time) = p.split(',').next().and_then(|x| x.parse::<f64>().ok()) else {
+                continue;
+            };
+            let at = time + req["offset"].as_f64().unwrap_or_default();
+            if !at.is_finite()
+                || at < 0.
+                || message.is_empty()
+                || req["blocked"].as_array().is_some_and(|a| {
+                    a.iter().any(|v| {
+                        v.as_str()
+                            .is_some_and(|s| !s.is_empty() && message.contains(s))
+                    })
+                })
+            {
+                continue;
+            }
+            if seen.insert(((at * 1000.).round() as i64, message)) {
+                rows.push(json!({"at":at,"text":message,"p":p}))
+            }
+        }
+    }
+    Ok(Value::Array(rows))
+}
+fn merge(q: &Value) -> R<Value> {
+    let sources = q["sources"].as_array().ok_or("missing sources")?;
+    if sources.len() > 32 {
+        return Err("too many sources".into());
+    }
+    let mut rows = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for src in sources {
+        bytes += src["xml"].as_str().ok_or("missing XML")?.len();
+        if bytes > 16777216 {
+            return Err("combined size limit".into());
+        }
+        let parsed = xml(&json!({"xml":src["xml"],"offset":src["offset"],"blocked":q["blocked"]}))?;
+        for row in parsed.as_array().ok_or("rows")? {
+            if let (Some(at), Some(text)) = (row["at"].as_f64(), row["text"].as_str())
+                && seen.insert(((at * 1000.).round() as i64, text.to_owned()))
+            {
+                rows.push(row.clone());
+            }
+        }
+    }
+    rows.sort_by(|x, y| {
+        x["at"]
+            .as_f64()
+            .unwrap()
+            .total_cmp(&y["at"].as_f64().unwrap())
+    });
+    Ok(Value::Array(rows))
+}
+fn enqueue(db: &Connection, q: &Value) -> R<usize> {
+    let id = q["episode"].as_i64().filter(|x| *x > 0).ok_or("episode")?;
+    let hash = q["hash"]
+        .as_str()
+        .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("hash")?;
+    let added = db.execute(
+        "INSERT OR IGNORE INTO jobs VALUES(?,?,?, 'queued')",
+        params![hash, id, q["index"].as_u64().ok_or("index")?],
+    )?;
+    let prior: i64 = db.query_row(
+        "SELECT episode FROM jobs WHERE hash=? AND idx=?",
+        params![hash, q["index"].as_u64()],
+        |r| r.get(0),
+    )?;
+    if prior != id {
+        return Err("conflicting episode".into());
+    }
+
+    Ok(added)
+}
+fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
+    let hash = torrent::identity(root, task)?;
+    let jobs = task["jobs"].as_array().ok_or("missing jobs")?;
+    if jobs.is_empty() {
+        return Err("empty task".into());
+    }
+    let tx = db.transaction()?;
+    let mut complete = true;
+    let mut indices = std::collections::HashSet::new();
+    for job in jobs {
+        let index = job["index"].as_u64().ok_or("missing file index")?;
+        if job["hash"] != hash || index >= jobs.len() as u64 || !indices.insert(index) {
+            return Err("invalid task coordinates".into());
+        }
+        enqueue(&tx, job)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE hash=? AND idx=? AND episode=?)",
+            params![hash, index, job["episode"].as_i64()],
+            |r| r.get(0),
+        )?;
+        complete &= exists;
+    }
+    tx.commit()?;
+    Ok(complete)
+}
+fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
+    match q["op"].as_str().unwrap_or("") {
+        "scan" => refresh(db, root),
+        "list" => {
+            let mut s = db.prepare("SELECT path,size,episode,hash,idx FROM files ORDER BY path")?;
+            let rows=s.query_map([],|r|Ok(json!({"path":r.get::<_,String>(0)?,"size":r.get::<_,i64>(1)?,"episode":r.get::<_,Option<i64>>(2)?,"hash":r.get::<_,Option<String>>(3)?,"index":r.get::<_,Option<i64>>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+            Ok(json!(rows))
+        }
+        "xml" => xml(&q),
+        "merge" => merge(&q),
+        "bind" => torrent::bind(db, root, &q),
+        "verifyTask" => {
+            plan(db, root, &q)?;
+            torrent::bind(db, root, &q)
+        }
+        "align" => audio::align(
+            &local(root, q["source"].as_str().ok_or("source")?)?,
+            &local(root, q["target"].as_str().ok_or("target")?)?,
+            q["verify"] == true,
+        ),
+        "release" => {
+            let id = q["episode"].as_i64().filter(|n| *n > 0).ok_or("episode")?;
+            let hash = q["hash"]
+                .as_str()
+                .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("hash")?;
+            let added = db.execute(
+                "INSERT OR IGNORE INTO releases VALUES(?,?)",
+                params![hash, id],
+            )?;
+            Ok(json!(added))
+        }
+        "enqueue" => {
+            let added = enqueue(db, &q)?;
+            Ok(json!(added))
+        }
+        _ => Err("unknown operation".into()),
+    }
+}
+fn main() -> R<()> {
+    let base = std::env::current_dir()?;
+    fs::create_dir_all("media")?;
+    let root = base.join("media").canonicalize()?;
+    if !root.starts_with(base.canonicalize()?) {
+        return Err("unsafe media root".into());
+    }
+    let mut db = Connection::open("library.sqlite")?;
+    db.busy_timeout(Duration::from_secs(4))?;
+    db.execute_batch("PRAGMA journal_mode=WAL;
+ CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT,episode INTEGER,hash TEXT,idx INTEGER);
+ CREATE TEMP TABLE seen(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT);
+ CREATE TABLE IF NOT EXISTS releases(hash TEXT, episode INTEGER, PRIMARY KEY(hash,episode));
+ CREATE TABLE IF NOT EXISTS jobs(hash TEXT,episode INTEGER,idx INTEGER,state TEXT,PRIMARY KEY(hash,idx));")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher({
+        let tx = tx.clone();
+        move |event: notify::Result<notify::Event>| {
+            let paths = match event {
+                Ok(e) if e.need_rescan() => vec![],
+                Ok(e) if e.kind.is_access() => return,
+                Ok(e) => e.paths,
+                Err(_) => vec![],
+            };
+            let _ = tx.send(Input::Change(paths));
+        }
+    })?;
+    watcher.watch(&root, notify::RecursiveMode::Recursive)?;
+    let standalone = std::env::args().any(|v| v == "--daemon");
+    if !standalone {
+        std::thread::spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send(Input::Request(line)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Input::End);
+        });
+    }
+    use std::time::Instant;
+    let mut deadline = Instant::now();
+    let mut next_full = deadline;
+    let mut changes = std::collections::HashSet::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let index = if now >= next_full {
+                next_full = now + Duration::from_secs(300);
+                refresh(&mut db, &root).map(|_| ())
+            } else if changes.is_empty() {
+                Ok(())
+            } else {
+                delta(&mut db, &root, &changes)
+            };
+            changes.clear();
+            if let Err(e) = index {
+                eprintln!("{e}");
+                next_full = now
+            } else if let Err(e) = process_tasks(&mut db, &root) {
+                eprintln!("{e}")
+            }
+            deadline = Instant::now() + Duration::from_secs(30);
+        }
+        let line = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Input::End) => break,
+            Ok(Input::Change(paths)) => {
+                if paths.is_empty() || paths.len() + changes.len() > 1024 {
+                    next_full = Instant::now();
+                    changes.clear()
+                } else {
+                    changes.extend(paths)
+                }
+                deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+                continue;
+            }
+            Ok(Input::Request(s)) => s,
+            Err(_) => continue,
+        };
+        let req: Value = serde_json::from_str(&line)?;
+        let id = req["id"].clone();
+        let response = match handle(&mut db, &root, req) {
+            Ok(value) => json!({"id":id,"value":value}),
+            Err(e) => json!({"id":id,"error":e.to_string()}),
+        };
+        writeln!(io::stdout(), "{}", response)?;
+    }
+    Ok(())
+}
+
+// Offline spool for the isolated downloader. An intent is accepted before any
+// content is verified. Failed verifications remain retryable after restart.
+fn process_tasks(db: &mut Connection, root: &Path) -> R<()> {
+    for file in fs::read_dir(root)? {
+        let name = file?.file_name().to_string_lossy().to_string();
+        if name.ends_with(".torrent")
+            && std::env::var_os("ANILINK_LAB_QB_PORT").is_some()
+            && std::env::args().any(|s| s == "--daemon")
+        {
+            let result = (|| -> R<()> {
+                let mut task = json!({"torrent":name});
+                let Some(hash) = torrent::single(root, &task)? else {
+                    return Ok(());
+                };
+                let episode: Option<i64> = db.query_row(
+                    "SELECT CASE WHEN COUNT(*)=1 THEN MIN(episode) END FROM releases WHERE hash=?",
+                    [&hash],
+                    |r| r.get(0),
+                )?;
+                if let Some(ep) = episode {
+                    task["jobs"] = json!([{"hash":hash,"index":0,"episode":ep}]);
+                    if !plan(db, root, &task)? && downloader::tick(db, root, &mut task)? {
+                        torrent::bind(db, root, &task)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                eprintln!("release {name}: {e}")
+            }
+        }
+        if !name.ends_with(".task.json") {
+            continue;
+        }
+        let result = (|| -> R<()> {
+            let path = local(root, &name)?;
+            if path.metadata()?.len() > 1048576 {
+                return Err("oversized task".into());
+            }
+            let mut task: Value = serde_json::from_slice(&fs::read(path)?)?;
+            let complete = plan(db, root, &task)?;
+            if !complete && downloader::tick(db, root, &mut task)? {
+                torrent::bind(db, root, &task)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("task {name}: {e}")
+        }
+    }
+    Ok(())
+}

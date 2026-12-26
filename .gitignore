@@ -17,3 +17,5 @@ AniLink-sync/
 .env.*
 __pycache__/
 *.pyc
+native/target/
+lab-dist/

@@ -1,0 +1,285 @@
+import { queue, progress, flush, sandbox, restore } from "./sync";
+import { Library, label, undo } from "./domain";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { Engine } from "./engine";
+import { mark, ingest, Show } from "./domain";
+import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  readFileSync,
+  copyFileSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+const sha = (b: Buffer | string) => createHash("sha1").update(b).digest();
+const root = mkdtempSync(join(tmpdir(), "anilink-test-"));
+const media = join(root, "media");
+mkdirSync(media);
+const exe = "anilink-engine" + (process.platform === "win32" ? ".exe" : "");
+copyFileSync(join("lab-dist", exe), join(root, exe));
+const hash = createHash("sha256")
+  .update(readFileSync(join(root, exe)))
+  .digest("hex");
+const write = (name: string, b: string | Buffer) =>
+  writeFileSync(join(media, name), b);
+const pause = (n: number) => new Promise((resolve) => setTimeout(resolve, n));
+let engine = new Engine(root, hash);
+async function test() {
+  const show: Show = {
+    id: 10,
+    title: "Test",
+    subscribed: true,
+    total: 2,
+    status: 3,
+    episodes: [1, 2, 3].map((id) => ({
+      id,
+      type: id === 3 ? 1 : 0,
+      watched: false,
+      sort: id,
+    })),
+  };
+  const sample = structuredClone(show);
+  const library: Library = {
+    shows: [sample],
+    settings: {
+      showOriginalName: false,
+      dateFormat: "",
+      shelfColumns: "1",
+      cardDensity: "compact",
+    },
+  };
+  assert.equal(label({ ...sample.episodes[0], ep: 1, sort: 15 }), "1");
+  const before = progress(sample);
+  mark(sample, sample.episodes[1]);
+  sample.review = { rate: 9, private: true, comment: "test" };
+  queue(library, sample, before);
+  let calls = 0;
+  await flush(library, async () => {
+    calls++;
+    throw Error("offline");
+  });
+  assert.equal(calls, 1);
+  assert.equal(Object.keys(library.pending!).length, 3);
+  await flush(library, sandbox(library));
+  assert.equal(Object.keys(library.pending!).length, 0);
+  undo(sample, sample.episodes[1]);
+  sample.review.rate = 2;
+  restore(library, sample);
+  assert.equal(sample.status, 2);
+  assert.equal(sample.review.rate, 9);
+  assert.equal(sample.episodes[1].watched, true);
+  assert.equal(sample.episodes[2].watched, false);
+  const info = Buffer.concat([
+    Buffer.from(
+      "d5:filesld6:lengthi2e4:pathl5:a.mkveed6:lengthi3e4:pathl5:b.mkveee4:name4:show12:piece lengthi3e6:pieces40:",
+    ),
+    sha("abx"),
+    sha("yz"),
+    Buffer.from("e"),
+  ]);
+  const torrent = Buffer.concat([
+    Buffer.from("d4:info"),
+    info,
+    Buffer.from("e"),
+  ]);
+  const h = sha(info).toString("hex");
+  const feed =
+    '<rss><channel><item><link>https://bgm.tv/ep/2</link><enclosure url="magnet:?xt=urn:btih:' +
+    h +
+    '"/></item></channel></rss>';
+  assert.equal(await ingest(engine, show, feed), 1);
+  assert.equal(await ingest(engine, show, feed), 0);
+  // A feed association cannot claim file zero of a multi-file torrent.
+  assert.equal(
+    await engine.call("enqueue", { episode: 2, hash: h, index: 0 }),
+    1,
+  );
+  await assert.rejects(
+    engine.call("enqueue", { episode: 1, hash: h, index: 0 }),
+    /conflicting/,
+  );
+  const job = { episode: 1, hash: h, index: 1 };
+  await engine.call("enqueue", job);
+  write("pack.torrent", torrent);
+  write("foo.mkv", "ab");
+  write("bar.mkv", "qyz");
+  const task = { torrent: "pack.torrent", paths: ["foo.mkv", "bar.mkv"] };
+  await engine.call("scan", {});
+  await assert.rejects(engine.call("bind", task), /piece mismatch/);
+  assert.ok((await engine.call("list", {})).every((x) => !x.episode));
+  write("bar.mkv", "xyz");
+  await engine.call("scan", {});
+  assert.equal((await engine.call("bind", task)).verified, 2);
+  engine.close();
+  await pause(300);
+  engine = new Engine(root, hash);
+  assert.deepEqual(
+    (await engine.call("list", {})).map((x) => x.episode),
+    [1, 2],
+  );
+  await assert.rejects(
+    engine.call("bind", { ...task, torrent: "../library.sqlite" }),
+    /outside/,
+  );
+  write("bar.mkv", "replaced");
+  for (let i = 0; i < 24; i++) {
+    await pause(125);
+    if (!(await engine.call("list", {}))[0].episode) break;
+  }
+  assert.equal((await engine.call("list", {}))[0].episode, null);
+  mark(show, show.episodes[1]);
+  assert.equal(show.subscribed, false);
+  assert.equal(show.episodes[2].watched, false);
+  assert.equal(await ingest(engine, show, feed), 0);
+  const rows = await engine.call("xml", {
+    xml: '<i><d p="1,0">Hi</d><d p="1,0">Hi</d><d p="2">mute</d></i>',
+    blocked: ["mute"],
+    offset: 2,
+  });
+  assert.deepEqual(rows, [{ at: 3, text: "Hi", p: "1,0" }]);
+  const merged = await engine.call("merge", {
+    sources: [
+      { xml: '<i><d p="4">B</d><d p="5">spam</d></i>', offset: 0 },
+      { xml: '<i><d p="3">B</d><d p="1">A</d></i>', offset: 1 },
+    ],
+    blocked: ["spam"],
+  });
+  assert.deepEqual(
+    merged.map((x) => [x.at, x.text]),
+    [
+      [2, "A"],
+      [4, "B"],
+    ],
+  );
+  const pcm = Buffer.alloc(2000 * 32 * 2);
+  let seed = 77;
+  for (let i = 0; i < pcm.length; i += 2) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    pcm.writeInt16LE(seed >> 16, i);
+  }
+  write("source.raw", pcm);
+  write("target.raw", Buffer.concat([Buffer.alloc(8000), pcm]));
+  for (const name of ["source", "target"])
+    execFileSync(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        "-ar",
+        "2000",
+        "-f",
+        "s16le",
+        "-i",
+        name + ".raw",
+        name + ".wav",
+      ],
+      { cwd: media },
+    );
+  const pair = { source: "source.wav", target: "target.wav" };
+  const result = await engine.call("align", { ...pair, verify: false });
+  assert.equal(result.offsetSeconds, 2);
+  await assert.rejects(
+    engine.call("align", { ...pair, verify: true }),
+    /weak match/,
+  );
+  engine.close();
+  let posts = 0,
+    filesRead = 0;
+  const server = createServer((req, res) => {
+    const url = req.url || "";
+    if (url.startsWith("/api/v2/torrents/info?hashes=" + h))
+      res.end(JSON.stringify(posts ? [{ hash: h, progress: 1 }] : []));
+    else if (url === "/api/v2/torrents/add" && req.method === "POST") {
+      const chunks: Buffer[] = [];
+      req.on("data", (x) => chunks.push(x));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        if (!body.includes(torrent) || !body.includes("AniLinkLab-" + h)) {
+          res.end("Fail.");
+          return;
+        }
+        posts++;
+        res.end("Ok.");
+        setTimeout(
+          () => writeFileSync(join(other, "media", "bar.mkv"), "xyz"),
+          300,
+        );
+      });
+    } else if (url.startsWith("/api/v2/torrents/files?hash=" + h)) {
+      filesRead++;
+      res.end(
+        JSON.stringify([
+          { index: 1, name: "bar.mkv", progress: 1 },
+          { index: 0, name: "foo.mkv", progress: 1 },
+        ]),
+      );
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw Error("server");
+  const other = join(root, "worker");
+  mkdirSync(join(other, "media"), { recursive: true });
+  for (const file of ["foo.mkv", "pack.torrent"])
+    copyFileSync(join(media, file), join(other, "media", file));
+  writeFileSync(
+    join(other, "media", "auto.task.json"),
+    JSON.stringify({ ...task, jobs: [job, { episode: 2, index: 0, hash: h }] }),
+  );
+  writeFileSync(
+    join(other, "data.json"),
+    JSON.stringify({
+      shows: [
+        {
+          ...show,
+          subscribed: true,
+          status: 3,
+          episodes: show.episodes.map((ep) => ({ ...ep, watched: false })),
+        },
+      ],
+    }),
+  );
+  const daemon = spawn(join(root, exe), ["--daemon"], {
+    cwd: other,
+    windowsHide: true,
+    env: { ...process.env, ANILINK_LAB_QB_PORT: String(addr.port) },
+  });
+  try {
+    for (let i = 0; i < 64 && !filesRead; i++) await pause(100);
+    assert.equal(posts, 1);
+    assert.ok(filesRead);
+    await pause(400);
+  } finally {
+    daemon.kill();
+    server.close();
+    server.closeAllConnections();
+    await pause(300);
+  }
+  copyFileSync(join(root, exe), join(other, exe));
+  rmSync(join(other, "media", "auto.task.json"));
+  engine = new Engine(other, hash);
+  assert.deepEqual(
+    (await engine.call("list", {})).map((x) => x.episode),
+    [1, 2],
+  );
+  console.log("Standalone daemon + loopback qBittorrent fixture OK");
+  console.log(
+    "RSS / conflict / verification / watcher / restart / isolation / SP / XML / audio OK",
+  );
+}
+test().finally(async () => {
+  engine.close();
+  await pause(350);
+  rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+});
