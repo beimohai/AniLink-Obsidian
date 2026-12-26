@@ -28,7 +28,8 @@ const C = require("../core");
 const M = require("../src/sync-model");
 async function fixture(t, saved, legacy) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "anilink-storage-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Windows can briefly retain handles after the atomic identity-file rename.
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 }));
   const vault = path.join(root, "vault");
   const id = crypto
     .createHash("sha256")

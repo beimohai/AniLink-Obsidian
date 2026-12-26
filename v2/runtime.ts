@@ -2,8 +2,9 @@ import { SubjectView, webType } from "./browser";
 import { subjectUrl } from "./navigation";
 import Lab from "./main";
 import { Plugin, Modal, Notice, FileSystemAdapter } from "obsidian";
-import { join, relative, isAbsolute, basename } from "node:path";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { join, relative, isAbsolute } from "node:path";
+import { readFile, readdir } from "node:fs/promises";
+import { bindingState, readBindings, mergeBindings } from "./bindings";
 import { Engine } from "./engine";
 import type { Library } from "./domain";
 
@@ -104,6 +105,9 @@ class Desktop extends (Base as new (
   engine?: Engine;
   dir = "";
   private lastIndex = "";
+  private checkAfter = 0;
+  private rescanRequested = false;
+  private pendingIndexSave = false;
   private joining?: Promise<void>;
   async loadData() {
     const raw = await super.loadData();
@@ -217,112 +221,55 @@ class Desktop extends (Base as new (
     if (!this.engine || this.disposed) return;
     try {
       await this.engine.call("scan", {});
-      this.lastIndex = "";
-      await this.reconcile();
+      await this.reconcile(true);
     } catch (error) {
       console.warn("AniLink Lab 索引不可用", error);
     }
   }
-  reconcile() {
-    if (!this.joining)
-      this.joining = this.applyIndex().finally(() => {
-        this.joining = undefined;
-      });
-    return this.joining;
+  reconcile(force = false) {
+    if (force) this.rescanRequested = true;
+    return (this.joining ??= this.drainIndex());
+  }
+  private async drainIndex() {
+    try {
+      do {
+        if (this.rescanRequested) this.lastIndex = "";
+        this.rescanRequested = false;
+        await this.applyIndex();
+      } while (this.rescanRequested && !this.disposed);
+    } finally {
+      this.joining = undefined;
+    }
   }
   private async applyIndex() {
     if (!this.engine) return;
-    const list = await this.engine.call("list", {});
-    const files = list.filter((f) => f.hash && f.episode && f.index !== null);
-    const signature = JSON.stringify([
-      files,
-      this.state.shows.map((s) => s.episodes.map((e) => e.id)),
-    ]);
-    if (this.lastIndex === signature) return;
-    const media = join(this.dir, "media");
-    const verified = new Map<string, AniLinkData.MediaFile>();
-    const groups = new Map<number, AniLinkData.MediaFile[]>();
-    const occupied = new Set<string>();
-    for (const show of this.state.shows)
-      for (const ep of show.episodes)
-        for (const file of ep.files) {
-          if (file.labVerified) continue;
-          if (file.hash) occupied.add(file.hash + ":" + file.index);
-          if (file.path) occupied.add(file.path);
-        }
-    let retry = false;
-
-    for (const f of files) {
-      const path = join(media, f.path);
-      const key = f.hash + ":" + f.index;
-      const rel = relative(media, path);
-      if (
-        rel.startsWith("..") ||
-        isAbsolute(rel) ||
-        occupied.has(key) ||
-        occupied.has(path)
-      )
-        continue;
-      const info = await stat(path).catch(() => null);
-      if (!info?.isFile() || info.size !== f.size) {
-        retry = true;
-        continue;
-      }
-      const file: AniLinkData.MediaFile = {
-        hash: f.hash!,
-        index: f.index!,
-        path,
-        name: basename(path),
-        size: f.size,
-        progress: 1,
-        localExists: true,
-        episodeId: f.episode,
-        labVerified: true,
-        localOnly: true,
-        localIdentity: core.localMediaIdentity(info),
-      };
-      verified.set(key, file);
-      const group = groups.get(f.episode!) ?? [];
-      group.push(file);
-      groups.set(f.episode!, group);
-    }
+    const files = await this.engine.call("bindings", {});
     if (this.disposed) return;
-    let changed = false;
-    for (const show of this.state.shows)
-      for (const ep of show.episodes) {
-        const retained = ep.files.filter(
-          (f) =>
-            !f.labVerified ||
-            verified.get(f.hash + ":" + f.index)?.episodeId === ep.id,
-        );
-        if (retained.length !== ep.files.length) {
-          ep.files = retained;
-          changed = true;
-        }
-        for (const file of groups.get(ep.id) ?? []) {
-          const old = ep.files.find(
-            (f) => f.hash === file.hash && f.index === file.index,
-          );
-          if (!old) {
-            ep.files.push(file);
-            changed = true;
-          } else if (
-            old.labVerified &&
-            (!old.localOnly ||
-              old.path !== file.path ||
-              old.localIdentity !== file.localIdentity ||
-              old.localExists === false)
-          ) {
-            Object.assign(old, file);
-            changed = true;
-          }
-        }
-      }
-    if (changed) {
+    const snapshot = JSON.stringify(files);
+    const signature = () => snapshot + bindingState(this.state.shows);
+    // Recheck disk periodically in case a filesystem notification was lost.
+    if (
+      !this.pendingIndexSave &&
+      Date.now() < this.checkAfter &&
+      this.lastIndex === signature()
+    )
+      return;
+    const { valid, retry } = await readBindings(
+      join(this.dir, "media"),
+      files,
+      core.localMediaIdentity,
+    );
+    if (this.disposed) return;
+    const changed = mergeBindings(this.state.shows, valid);
+    const next = retry ? "" : signature();
+    this.pendingIndexSave ||= changed;
+    if (this.pendingIndexSave) {
       await this.persist();
-      this.redraw(true);
+      this.pendingIndexSave = false;
+      if (!this.disposed) this.redraw(true);
     }
-    this.lastIndex = retry ? "" : signature;
+    this.lastIndex = next;
+    this.checkAfter = Date.now() + 60000;
   }
   async alignSourceAudio(
     source: string,

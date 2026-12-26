@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 export type Job = { episode: number; hash: string; index: number };
+export type Binding = Job & { path: string; size: number; stamp: string };
 type Files = {
+  stamp: string;
   path: string;
   episode: number | null;
   size: number;
@@ -15,6 +17,7 @@ export type Article = { link: string; id: string; title: string; url: string };
 type Operations = {
   scan: [{}, { added: number; removed: number; count: number }];
   list: [{}, Files];
+  bindings: [{}, Binding[]];
   enqueue: [Job, number];
   release: [Omit<Job, "index">, number];
   verifyTask: [

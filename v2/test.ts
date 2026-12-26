@@ -1,3 +1,4 @@
+import { bindingState, mergeBindings, readBindings } from "./bindings";
 import { queue, progress, flush, sandbox, restore } from "./sync";
 import { Library, label, undo } from "./domain";
 import { createServer } from "node:http";
@@ -114,6 +115,7 @@ async function test() {
   await engine.call("scan", {});
   await assert.rejects(engine.call("bind", task), /piece mismatch/);
   assert.ok((await engine.call("list", {})).every((x) => !x.episode));
+  assert.deepEqual(await engine.call("bindings", {}), []);
   write("bar.mkv", "xyz");
   await engine.call("scan", {});
   assert.equal((await engine.call("bind", task)).verified, 2);
@@ -128,6 +130,52 @@ async function test() {
     engine.call("bind", { ...task, torrent: "../library.sqlite" }),
     /outside/,
   );
+  {
+    const rows = await engine.call("bindings", {});
+    assert.equal(rows.length, 2);
+    const identify = (info: import("node:fs").Stats) => String(info.mtimeMs);
+    const result = await readBindings(media, rows, identify);
+    assert.equal(result.retry, false);
+    const episodes = [1, 2].map((id) => ({
+      id,
+      files: [] as AniLinkData.MediaFile[],
+    }));
+    const shelf = [{ episodes }];
+    assert.equal(mergeBindings(shelf, result.valid), true);
+    assert.deepEqual(
+      episodes.map((ep) => ep.files[0].name),
+      ["bar.mkv", "foo.mkv"],
+    );
+    assert.equal(mergeBindings(shelf, result.valid), false);
+    const before = bindingState(shelf);
+    const manual = {
+      ...episodes[0].files[0],
+      hash: h.toUpperCase(),
+      labVerified: false,
+      episodeId: 2,
+    };
+    episodes[1].files.push(manual);
+    assert.notEqual(bindingState(shelf), before);
+    assert.equal(mergeBindings(shelf, result.valid), true);
+    assert.equal(episodes[0].files.length, 0);
+    assert.ok(episodes[1].files.includes(manual));
+    episodes[1].files.pop();
+    assert.equal(mergeBindings(shelf, result.valid), true);
+    assert.equal(episodes[0].files.length, 1);
+    await pause(30);
+    write("bar.mkv", "abc");
+    const stale = await readBindings(media, rows, identify);
+    assert.equal(stale.retry, true);
+    assert.deepEqual(
+      stale.valid.map((f) => f.name),
+      ["foo.mkv"],
+    );
+    assert.equal(mergeBindings(shelf, stale.valid), true);
+    assert.equal(episodes[0].files.length, 0);
+    console.log(
+      "Native task bindings, manual conflict and same-size replacement OK",
+    );
+  }
   write("bar.mkv", "replaced");
   for (let i = 0; i < 24; i++) {
     await pause(125);

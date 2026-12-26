@@ -238,10 +238,27 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
 fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     match q["op"].as_str().unwrap_or("") {
         "scan" => refresh(db, root),
-        "list" => {
-            let mut s = db.prepare("SELECT path,size,episode,hash,idx FROM files ORDER BY path")?;
-            let rows=s.query_map([],|r|Ok(json!({"path":r.get::<_,String>(0)?,"size":r.get::<_,i64>(1)?,"episode":r.get::<_,Option<i64>>(2)?,"hash":r.get::<_,Option<String>>(3)?,"index":r.get::<_,Option<i64>>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
-            Ok(json!(rows))
+        "list" | "bindings" => {
+            let sql = if q["op"] == "bindings" {
+                "SELECT path,size,episode,hash,idx,stamp FROM files
+                 WHERE episode>0 AND hash IS NOT NULL AND idx>=0 ORDER BY path"
+            } else {
+                "SELECT path,size,episode,hash,idx,stamp FROM files ORDER BY path"
+            };
+            let mut stmt = db.prepare(sql)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(json!({
+                        "path": row.get::<_,String>(0)?,
+                        "size": row.get::<_,i64>(1)?,
+                        "episode": row.get::<_,Option<i64>>(2)?,
+                        "hash": row.get::<_,Option<String>>(3)?,
+                        "index": row.get::<_,Option<i64>>(4)?,
+                        "stamp": row.get::<_,String>(5)?
+                    }))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Array(rows))
         }
         "xml" => xml(&q),
         "merge" => merge(&q),
