@@ -60,6 +60,7 @@ test("opening the downloader waits for Web UI and refreshes subscriptions even w
     if (!spawned || probes < 3) throw Error("ECONNREFUSED");
     return "v5.3.0";
   } });
+  p.retryFeedRemovals = () => events.push("retire");
   p.refreshRssSubscriptions = async () => {
     assert.ok(spawned && probes >= 3);
     events.push("refresh");
@@ -68,7 +69,7 @@ test("opening the downloader waits for Web UI and refreshes subscriptions even w
   p.persist = async () => events.push("save");
   p.armIdleShutdown = async () => events.push("idle");
   await p.openDownloader();
-  assert.deepEqual(events, ["refresh", "associate", "save", "idle"]);
+  assert.deepEqual(events, ["retire", "refresh", "associate", "save", "idle"]);
   assert.equal(p.downloaderStartedByAniLink, true);
 });
 

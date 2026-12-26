@@ -419,8 +419,10 @@ AniLink.prototype.prepareRevisions = async function (show, sub, feedRows) {
   sub.appliedRevisionPolicy = policy;
 };
 AniLink.prototype.installSubscription = async function (show, sub) {
+  await this.backgroundTasks?.get("清理完结订阅 " + show.id);
   await this.prepareRevisions(show, sub);
   const result = await settingsInstallSubscription.call(this, show, sub);
+  delete show.pendingFeedRemoval;
   return result;
 };
 const revisionRefresh = async function (manual) {
@@ -443,6 +445,7 @@ AniLink.prototype.refresh = function (manual) {
   return this.activeRefresh;
 };
 AniLink.prototype.runRefresh = async function (manual) {
+  this.retryFeedRemovals();
   const message = await revisionRefresh.call(this, manual);
   await this.refreshMedia();
   await this.refreshMappedDanmaku();

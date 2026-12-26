@@ -402,7 +402,8 @@ test("complete 12-week quarter: subscribe, download, watch, outage retry, delete
   await p.changeStatus(s, 2);
   await Promise.all([...p.backgroundTasks.values()]);
   assert.ok(!s.subscription.enabled);
-  assert.ok(!h.state.rules["AniLink-42"].enabled);
+  assert.equal(h.state.rules["AniLink-42"], undefined);
+  assert.equal(s.subscription.feed, "");
   assert.equal(h.state.collections["42"].type, 2);
   C.queueJob(p.state, {
     key: "collection:42",
@@ -414,7 +415,6 @@ test("complete 12-week quarter: subscribe, download, watch, outage retry, delete
   assert.equal(h.state.collections["42"].rate, 8);
   assert.equal(h.state.collections["42"].comment, "一季度追番结束。");
   assert.equal(h.state.collections["42"].private, true);
-  await p.qb().removeSubscription(s);
   assert.equal(Object.keys(h.state.rules).length, 0);
   assert.equal(Object.keys(h.state.feeds).length, 0);
   assert.equal(s.episodes.filter((e) => e.watched).length, 12);
@@ -1830,4 +1830,28 @@ test("danmaku work coalesces, reserves foreground capacity and serializes alignm
   let active=0;
   p.alignSourceAudio=async()=>{assert.equal(++active,1);await Promise.resolve();active--;};
   await Promise.all([p.queueAlignment(),p.queueAlignment()]);
+});
+
+test("completed shows detach offline, keep ratings editable and retry cleanup on reconnect", async () => {
+  const h=harness(), p=plugin(h.http), s=fixture();
+  p.state.shows=[s];
+  s.subscription.feed="https://example.test/rss";
+  s.ruleError="net::ERR_CONNECTION_REFUSED";
+  s.status=2;
+  let online=false, removed=0;
+  p.qb=()=>({removeSubscription:async()=>{if(!online) throw Error("ECONNREFUSED"); removed++;}});
+  await p.persist();
+  await Promise.all([...p.backgroundTasks.values()]);
+  assert.equal(s.subscription.feed,"");
+  assert.equal(s.ruleError,undefined);
+  assert.ok(s.pendingFeedRemoval);
+  s.rate=9;
+  await p.changeStatus(s,2);
+  await Promise.all([...p.backgroundTasks.values()]);
+  assert.equal(h.state.collections[42].rate,9);
+  online=true;
+  p.retryFeedRemovals();
+  await Promise.all([...p.backgroundTasks.values()]);
+  assert.equal(removed,1);
+  assert.equal(s.pendingFeedRemoval,undefined);
 });

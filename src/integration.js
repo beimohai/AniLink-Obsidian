@@ -455,6 +455,8 @@ AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
     delete show.subscription.singleTargets;
     delete show.subscription.verifiedSubject;
     delete show.subscription.backendId;
+    delete show.ruleError;
+    delete show.rssError;
     await this.persist();
     onRemoved?.();
     return `已移除《${show.title}》的订阅，已下载文件保留`;

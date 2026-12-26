@@ -132,6 +132,8 @@ const baseTaskOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await baseTaskOnload.call(this);
   this.disposed = false;
+  this.retryFeedRemovals();
+  if (this.state.shows.some(s => s.status === 2 && (s.subscription?.feed || s.ruleError))) await this.persist();
 };
 AniLink.prototype.onunload = function () {
   this.disposed = true;
@@ -139,5 +141,11 @@ AniLink.prototype.onunload = function () {
 };
 const beforePersist = AniLink.prototype.persist;
 AniLink.prototype.persist = function () {
-  return this.disposed && !this.exitSyncRunning ? Promise.resolve() : beforePersist.call(this);
+  if (this.disposed && !this.exitSyncRunning) return Promise.resolve();
+  const retired = this.state.shows.filter(s => this.retireCompletedFeed(s));
+  const saved = beforePersist.call(this);
+  if (!retired.length) return saved;
+  return saved.then(() => {
+    for (const show of retired) this.flushFeedRemoval(show);
+  });
 };

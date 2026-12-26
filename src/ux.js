@@ -474,6 +474,7 @@ AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true
   if (!wasRunning) this.downloaderStartedByAniLink = true;
   if (refreshSubscriptions) {
     await this.waitForDownloader();
+    this.retryFeedRemovals();
     await this.refreshRssSubscriptions();
     await this.syncDownloadFiles();
     await this.persist();

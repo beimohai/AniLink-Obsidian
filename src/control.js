@@ -134,6 +134,14 @@ AniLink.prototype.changeStatus = async function (s, status) {
   if ([4, 5].includes(status) || (status === 2 && !C.hasPendingSpecials(s))) await this.pauseCompletedSubscription(s);
 };
 AniLink.prototype.pauseCompletedSubscription = async function (s) {
+  if (s.status === 2) {
+    if (this.retireCompletedFeed(s)) {
+      await this.persist();
+      this.flushFeedRemoval(s);
+    }
+    this.redraw();
+    return;
+  }
   if (s.subscription.enabled) {
     s.subscription.enabled = false;
     await this.persist();
@@ -148,6 +156,44 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
       await this.persist();
     });
   }
+};
+// Keep downloader cleanup separate from Bangumi jobs and media cleanup.
+AniLink.prototype.retireCompletedFeed = function (s) {
+  const sub = s.subscription;
+  if (s.status !== 2 || !sub || C.hasPendingSpecials(s)) return false;
+  if (!sub.feed && !sub.enabled && !s.ruleError && !s.rssError) return false;
+  if (sub.feed || sub.backendId || s.ruleError)
+    s.pendingFeedRemoval = { backend: sub.backend, backendId: sub.backendId };
+  Object.assign(sub, { enabled:false, feed:"", group:"" });
+  for (const key of ["sourceGroup","profile","specialTitles","singleTitles","singleTargets","verifiedSubject","backendId"])
+    delete sub[key];
+  delete s.ruleError;
+  delete s.rssError;
+  return true;
+};
+AniLink.prototype.flushFeedRemoval = function (show) {
+  const pending = show.pendingFeedRemoval;
+  if (!pending || this.disposed) return;
+  return this.background("清理完结订阅 " + show.id, async () => {
+    if (show.pendingFeedRemoval !== pending || show.subscription.feed) return;
+    try {
+      if (pending.backendId && ["ani","ab"].includes(pending.backend)) {
+        await this[pending.backend]().remove(pending.backendId);
+        delete pending.backendId;
+      }
+      if (this.disposed || show.subscription.feed || show.pendingFeedRemoval !== pending) return;
+      await this.qb().removeSubscription(show);
+    } catch (error) {
+      if (!/ERR_CONNECTION_REFUSED|ECONNREFUSED/.test(error.message))
+        C.record(this.state, show.title + " · 完结订阅清理待重试：" + error.message);
+      return;
+    }
+    if (show.pendingFeedRemoval === pending) delete show.pendingFeedRemoval;
+    await this.persist();
+  });
+};
+AniLink.prototype.retryFeedRemovals = function () {
+  for (const show of this.state.shows) if (show.pendingFeedRemoval) this.flushFeedRemoval(show);
 };
 const pullLocalFirst = AniLink.prototype.pullAccount;
 AniLink.prototype.pullAccount = async function () {

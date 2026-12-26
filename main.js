@@ -1716,7 +1716,7 @@ class Dashboard extends ItemView {
       const css = win.getComputedStyle(cards);
       const columns = css.gridTemplateColumns.split(" ").length;
       const gap = parseFloat(css.rowGap) || 0;
-      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 166) + gap;
+      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 141) + gap;
       const rows = Math.ceil(list.length / columns);
       const visible = Math.ceil(cards.clientHeight / stride) + 1;
       const first = scroll => Math.max(0, Math.min(rows-visible, Math.floor(scroll/stride)));
@@ -2998,6 +2998,8 @@ AniLink.prototype.removeSubscriptionWithFeedback = function (show, onRemoved) {
     delete show.subscription.singleTargets;
     delete show.subscription.verifiedSubject;
     delete show.subscription.backendId;
+    delete show.ruleError;
+    delete show.rssError;
     await this.persist();
     onRemoved?.();
     return `已移除《${show.title}》的订阅，已下载文件保留`;
@@ -4579,6 +4581,8 @@ const baseTaskOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await baseTaskOnload.call(this);
   this.disposed = false;
+  this.retryFeedRemovals();
+  if (this.state.shows.some(s => s.status === 2 && (s.subscription?.feed || s.ruleError))) await this.persist();
 };
 AniLink.prototype.onunload = function () {
   this.disposed = true;
@@ -4586,7 +4590,13 @@ AniLink.prototype.onunload = function () {
 };
 const beforePersist = AniLink.prototype.persist;
 AniLink.prototype.persist = function () {
-  return this.disposed && !this.exitSyncRunning ? Promise.resolve() : beforePersist.call(this);
+  if (this.disposed && !this.exitSyncRunning) return Promise.resolve();
+  const retired = this.state.shows.filter(s => this.retireCompletedFeed(s));
+  const saved = beforePersist.call(this);
+  if (!retired.length) return saved;
+  return saved.then(() => {
+    for (const show of retired) this.flushFeedRemoval(show);
+  });
 };
 
 /*
@@ -4917,6 +4927,14 @@ AniLink.prototype.changeStatus = async function (s, status) {
   if ([4, 5].includes(status) || (status === 2 && !C.hasPendingSpecials(s))) await this.pauseCompletedSubscription(s);
 };
 AniLink.prototype.pauseCompletedSubscription = async function (s) {
+  if (s.status === 2) {
+    if (this.retireCompletedFeed(s)) {
+      await this.persist();
+      this.flushFeedRemoval(s);
+    }
+    this.redraw();
+    return;
+  }
   if (s.subscription.enabled) {
     s.subscription.enabled = false;
     await this.persist();
@@ -4931,6 +4949,44 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
       await this.persist();
     });
   }
+};
+// Keep downloader cleanup separate from Bangumi jobs and media cleanup.
+AniLink.prototype.retireCompletedFeed = function (s) {
+  const sub = s.subscription;
+  if (s.status !== 2 || !sub || C.hasPendingSpecials(s)) return false;
+  if (!sub.feed && !sub.enabled && !s.ruleError && !s.rssError) return false;
+  if (sub.feed || sub.backendId || s.ruleError)
+    s.pendingFeedRemoval = { backend: sub.backend, backendId: sub.backendId };
+  Object.assign(sub, { enabled:false, feed:"", group:"" });
+  for (const key of ["sourceGroup","profile","specialTitles","singleTitles","singleTargets","verifiedSubject","backendId"])
+    delete sub[key];
+  delete s.ruleError;
+  delete s.rssError;
+  return true;
+};
+AniLink.prototype.flushFeedRemoval = function (show) {
+  const pending = show.pendingFeedRemoval;
+  if (!pending || this.disposed) return;
+  return this.background("清理完结订阅 " + show.id, async () => {
+    if (show.pendingFeedRemoval !== pending || show.subscription.feed) return;
+    try {
+      if (pending.backendId && ["ani","ab"].includes(pending.backend)) {
+        await this[pending.backend]().remove(pending.backendId);
+        delete pending.backendId;
+      }
+      if (this.disposed || show.subscription.feed || show.pendingFeedRemoval !== pending) return;
+      await this.qb().removeSubscription(show);
+    } catch (error) {
+      if (!/ERR_CONNECTION_REFUSED|ECONNREFUSED/.test(error.message))
+        C.record(this.state, show.title + " · 完结订阅清理待重试：" + error.message);
+      return;
+    }
+    if (show.pendingFeedRemoval === pending) delete show.pendingFeedRemoval;
+    await this.persist();
+  });
+};
+AniLink.prototype.retryFeedRemovals = function () {
+  for (const show of this.state.shows) if (show.pendingFeedRemoval) this.flushFeedRemoval(show);
 };
 const pullLocalFirst = AniLink.prototype.pullAccount;
 AniLink.prototype.pullAccount = async function () {
@@ -5273,7 +5329,7 @@ Dashboard.prototype.renderReviewActions = function (el, s) {
       () => this.p.remoteShowModal(s),
       "al-link",
     );
-  if (s.ruleError)
+  if (this.tab === "subscription" && s.ruleError)
     el.querySelector(".al-tab-body")?.createEl("p", {
       text: "订阅暂停待重试：" + s.ruleError,
       cls: "al-error",
@@ -6648,6 +6704,7 @@ AniLink.prototype.openDownloader = async function ({ refreshSubscriptions = true
   if (!wasRunning) this.downloaderStartedByAniLink = true;
   if (refreshSubscriptions) {
     await this.waitForDownloader();
+    this.retryFeedRemovals();
     await this.refreshRssSubscriptions();
     await this.syncDownloadFiles();
     await this.persist();
@@ -9326,8 +9383,10 @@ AniLink.prototype.prepareRevisions = async function (show, sub, feedRows) {
   sub.appliedRevisionPolicy = policy;
 };
 AniLink.prototype.installSubscription = async function (show, sub) {
+  await this.backgroundTasks?.get("清理完结订阅 " + show.id);
   await this.prepareRevisions(show, sub);
   const result = await settingsInstallSubscription.call(this, show, sub);
+  delete show.pendingFeedRemoval;
   return result;
 };
 const revisionRefresh = async function (manual) {
@@ -9350,6 +9409,7 @@ AniLink.prototype.refresh = function (manual) {
   return this.activeRefresh;
 };
 AniLink.prototype.runRefresh = async function (manual) {
+  this.retryFeedRemovals();
   const message = await revisionRefresh.call(this, manual);
   await this.refreshMedia();
   await this.refreshMappedDanmaku();

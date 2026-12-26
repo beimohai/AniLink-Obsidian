@@ -315,7 +315,7 @@ class Dashboard extends ItemView {
       const css = win.getComputedStyle(cards);
       const columns = css.gridTemplateColumns.split(" ").length;
       const gap = parseFloat(css.rowGap) || 0;
-      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 166) + gap;
+      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 141) + gap;
       const rows = Math.ceil(list.length / columns);
       const visible = Math.ceil(cards.clientHeight / stride) + 1;
       const first = scroll => Math.max(0, Math.min(rows-visible, Math.floor(scroll/stride)));

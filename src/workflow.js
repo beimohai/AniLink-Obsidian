@@ -106,7 +106,7 @@ Dashboard.prototype.renderReviewActions = function (el, s) {
       () => this.p.remoteShowModal(s),
       "al-link",
     );
-  if (s.ruleError)
+  if (this.tab === "subscription" && s.ruleError)
     el.querySelector(".al-tab-body")?.createEl("p", {
       text: "订阅暂停待重试：" + s.ruleError,
       cls: "al-error",
