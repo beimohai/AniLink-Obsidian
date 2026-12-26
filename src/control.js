@@ -131,7 +131,7 @@ AniLink.prototype.changeStatus = async function (s, status) {
   await this.persist();
   this.redraw();
   this.background("Bangumi 推送", () => this.sync());
-  if ([4, 5].includes(status) || (status === 2 && !C.hasPendingSpecials(s))) await this.pauseCompletedSubscription(s);
+  if ([2, 4, 5].includes(status)) await this.pauseCompletedSubscription(s);
 };
 AniLink.prototype.pauseCompletedSubscription = async function (s) {
   if (s.status === 2) {
@@ -160,7 +160,7 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
 // Keep downloader cleanup separate from Bangumi jobs and media cleanup.
 AniLink.prototype.retireCompletedFeed = function (s) {
   const sub = s.subscription;
-  if (s.status !== 2 || !sub || C.hasPendingSpecials(s)) return false;
+  if (s.status !== 2 || !sub) return false;
   if (!sub.feed && !sub.enabled && !s.ruleError && !s.rssError) return false;
   if (sub.feed || sub.backendId || s.ruleError)
     s.pendingFeedRemoval = { backend: sub.backend, backendId: sub.backendId };

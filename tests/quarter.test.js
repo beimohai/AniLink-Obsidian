@@ -1576,12 +1576,13 @@ test("a watched movie does not suppress either independently identified SP", () 
   assert.equal(C.singleTarget(show,{title:"Example SP01 特别舞台问候"}), null);
   assert.equal(C.singleTarget(show,{title:"Example SP01-02"}), null);
 });
-test("finishing a movie honors all cleanup modes and keeps unwatched SP subscribed", async () => {
+test("finishing a movie honors all cleanup modes and retires the feed despite unwatched SP", async () => {
   for (const mode of ["none","current","watched"]) {
     const p = plugin(harness().http), s = fixture();
     s.total = 1;
     s.episodes = s.episodes.slice(0,3);
     s.episodes[1].type = s.episodes[2].type = 1;
+    s.subscription.feed = "https://example.test/rss";
     s.subscription.enabled = true;
     p.state.settings.cleanupMode = mode;
     p.state.shows = [s];
@@ -1590,7 +1591,9 @@ test("finishing a movie honors all cleanup modes and keeps unwatched SP subscrib
     p.queueWatchedCleanup = (_, episodes) => queued.push(...episodes.map(e => e.id));
     await p.markThrough(s, s.episodes[0]);
     assert.deepEqual(queued, mode === "none" ? [] : [100]);
-    assert.equal(s.subscription.enabled, true);
+    assert.equal(s.subscription.enabled, false);
+    assert.equal(s.subscription.feed, "");
+    assert.ok(s.pendingFeedRemoval);
     assert.deepEqual(s.episodes.map(e => e.watched), [true,false,false]);
     assert.equal(C.nextEpisode(s,s.episodes[1]).id,102);
   }

@@ -1366,7 +1366,6 @@ module.exports = {
     return remaining.find(e => e.type === target.type && e.sort > target.sort) ||
       remaining.find(e => e.type === 1 && e.files?.some(f => f.progress === 1 && f.localExists !== false));
   },
-  hasPendingSpecials: show => show.episodes.some(e => e.type === 1 && !e.watched),
   singleMain, singleFeature, singleTarget, resolveEpisode,
   episodeDownloadTag,
   rssTorrentHash,

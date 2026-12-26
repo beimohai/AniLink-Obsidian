@@ -155,7 +155,7 @@ AniLink.prototype.markThrough = async function (s, target) {
   }
   this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
-  if ((completed || (target.type === 1 && s.status === 2)) && !C.hasPendingSpecials(s)) await this.pauseCompletedSubscription(s);
+  if (completed) await this.pauseCompletedSubscription(s);
   this.background("Bangumi 推送", () => this.sync());
   const cleanupMode = this.state.settings.cleanupMode ||
     (this.state.settings.cleanupAfterWatch === false ? "none" : "watched");

@@ -1427,7 +1427,6 @@ module.exports = {
     return remaining.find(e => e.type === target.type && e.sort > target.sort) ||
       remaining.find(e => e.type === 1 && e.files?.some(f => f.progress === 1 && f.localExists !== false));
   },
-  hasPendingSpecials: show => show.episodes.some(e => e.type === 1 && !e.watched),
   singleMain, singleFeature, singleTarget, resolveEpisode,
   episodeDownloadTag,
   rssTorrentHash,
@@ -4924,7 +4923,7 @@ AniLink.prototype.changeStatus = async function (s, status) {
   await this.persist();
   this.redraw();
   this.background("Bangumi 推送", () => this.sync());
-  if ([4, 5].includes(status) || (status === 2 && !C.hasPendingSpecials(s))) await this.pauseCompletedSubscription(s);
+  if ([2, 4, 5].includes(status)) await this.pauseCompletedSubscription(s);
 };
 AniLink.prototype.pauseCompletedSubscription = async function (s) {
   if (s.status === 2) {
@@ -4953,7 +4952,7 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
 // Keep downloader cleanup separate from Bangumi jobs and media cleanup.
 AniLink.prototype.retireCompletedFeed = function (s) {
   const sub = s.subscription;
-  if (s.status !== 2 || !sub || C.hasPendingSpecials(s)) return false;
+  if (s.status !== 2 || !sub) return false;
   if (!sub.feed && !sub.enabled && !s.ruleError && !s.rssError) return false;
   if (sub.feed || sub.backendId || s.ruleError)
     s.pendingFeedRemoval = { backend: sub.backend, backendId: sub.backendId };
@@ -5378,7 +5377,7 @@ AniLink.prototype.markThrough = async function (s, target) {
   }
   this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
-  if ((completed || (target.type === 1 && s.status === 2)) && !C.hasPendingSpecials(s)) await this.pauseCompletedSubscription(s);
+  if (completed) await this.pauseCompletedSubscription(s);
   this.background("Bangumi 推送", () => this.sync());
   const cleanupMode = this.state.settings.cleanupMode ||
     (this.state.settings.cleanupAfterWatch === false ? "none" : "watched");
