@@ -1,0 +1,23 @@
+export function subjectUrl(value: unknown) {
+  if (typeof value !== "string") return;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.port)
+      return;
+    if (
+      url.hostname === "fankuhub.com"
+        ? /^\/anime(?:\/[\w-]+)?\/?$/.test(url.pathname)
+        : ["bgm.tv", "bgm.lat", "netaba.re"].includes(url.hostname) &&
+          /^\/subject\/\d+\/?$/.test(url.pathname)
+    )
+      return url;
+  } catch {
+    return;
+  }
+}
+export function retryUrl(value: string) {
+  const url = subjectUrl(value);
+  if (!url) throw Error("无效的番剧链接");
+  if (url.hostname === "bgm.lat") url.hostname = "bgm.tv";
+  return url.href;
+}

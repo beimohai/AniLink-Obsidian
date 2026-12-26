@@ -299,9 +299,7 @@ Dashboard.prototype.renderFlatWorkspace = function (el, s) {
   const trend = body.createDiv("al-work-section al-section-trend"),
     bar = trend.createDiv("al-actions");
   bar.createEl("h3", { text: "番剧信息" });
-  button(bar, "打开网页", () =>
-    this.p.openWebsite(`https://netaba.re/subject/${s.id}`),
-  );
+  bar.createEl("button", { text: "打开网页" });
   this.trendGuest = null;
 };
 const removalConfirm = AniLink.prototype.confirm;
@@ -699,6 +697,15 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
   let active =
     this.informationActive || this.p.state.settings.informationPage || "none";
   let navigation = 0;
+  let lastPage = active === "none" ? this.lastInformationPage || "bangumi" : active;
+  let lookup;
+  const resolvePage = (page) => {
+    if (page.url) return Promise.resolve(page.url);
+    lookup ||= this.p.resolveFanku(s)
+      .catch(() => "https://fankuhub.com/anime?q=" + encodeURIComponent(s.title))
+      .then((url) => (page.url = url));
+    return lookup;
+  };
   const updateTabs = () => {
     for (const b of tabs.children) {
       b.classList.toggle("al-active", b.dataset.page === active);
@@ -717,6 +724,7 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
       updateTabs();
       return;
     }
+    this.lastInformationPage = lastPage = key;
     const page = pages[key];
     if (Platform.isMobile) {
       panel.addClass("al-mobile-information");
@@ -725,14 +733,7 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
       updateTabs();
       return;
     }
-    if (!page.url) {
-      try {
-        page.url = await this.p.resolveFanku(s);
-      } catch {
-        page.url =
-          "https://fankuhub.com/anime?q=" + encodeURIComponent(s.title);
-      }
-    }
+    if (!page.url) await resolvePage(page);
     if (!panel.isConnected || revision !== navigation) return;
     if (page.failed && page.guest) {
       page.dispose?.();
@@ -780,11 +781,27 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
     );
     b.dataset.page = key;
   }
-  opener.onclick = () => this.p.run(async () => {
-    const page = pages[active === "none" ? "bangumi" : active];
-    const url = page.url || await this.p.resolveFanku(s);
-    await this.p.openWebsite(url);
-  });
+  opener.onclick = async () => {
+    if (opener.disabled) return;
+    opener.disabled = true;
+    const revision = navigation;
+    let timer;
+    try {
+      const page = pages[lastPage];
+      const url = page.url || await Promise.race([
+        resolvePage(page),
+        new Promise((resolve) => {
+          timer = window.setTimeout(() => resolve("https://fankuhub.com/anime?q=" + encodeURIComponent(s.title)), 6000);
+        }),
+      ]);
+      if (opener.isConnected && revision === navigation) await this.p.openWebsite(url);
+    } catch (error) {
+      new Notice(error.message);
+    } finally {
+      window.clearTimeout(timer);
+      opener.disabled = false;
+    }
+  };
   bar.insertBefore(opener, wrap);
   opener.addClass("al-link");
   const empty = viewport.createEl("p", {

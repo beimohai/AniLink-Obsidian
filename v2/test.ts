@@ -283,3 +283,21 @@ test().finally(async () => {
   await pause(350);
   rmSync(root, { recursive: true, force: true, maxRetries: 4 });
 });
+
+import { subjectUrl, retryUrl } from "./navigation";
+assert.equal(
+  retryUrl("https://bgm.lat/subject/665390#x"),
+  "https://bgm.tv/subject/665390#x",
+);
+for (const value of [
+  "https://fankuhub.com/anime?q=test",
+  "https://netaba.re/subject/665390",
+])
+  assert.equal(subjectUrl(value)?.href, value);
+for (const value of [
+  "javascript:void(0)",
+  "https://bgm.tv.evil.test/subject/1",
+  "https://u@bgm.tv/subject/1",
+  "https://bgm.tv/login",
+])
+  assert.equal(subjectUrl(value), undefined);

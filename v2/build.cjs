@@ -15,7 +15,7 @@ const manifest = {
   ...require("../manifest.json"),
   id: "anilink-lab",
   name: "AniLink 2.0 · 测试版",
-  version: "2.0.0-alpha.2",
+  version: "2.0.0-alpha.3",
   description: "完整追番中心、独立设置与 Rust 媒体引擎。",
   isDesktopOnly: false,
 };
@@ -72,7 +72,7 @@ const wrapper = esbuild.buildSync({
   format: "cjs",
   bundle: true,
   target: "node20",
-  external: ["obsidian"],
+  external: ["obsidian","electron"],
   write: false,
   define: { ENGINE_HASH: JSON.stringify(hash) },
 }).outputFiles[0].text;

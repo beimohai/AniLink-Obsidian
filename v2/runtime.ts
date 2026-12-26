@@ -1,3 +1,5 @@
+import { SubjectView, webType } from "./browser";
+import { subjectUrl } from "./navigation";
 import Lab from "./main";
 import { Plugin, Modal, Notice, FileSystemAdapter } from "obsidian";
 import { join, relative, isAbsolute, basename } from "node:path";
@@ -18,6 +20,7 @@ declare const core: {
 };
 interface Runtime extends Plugin {
   state: AniLinkData.State;
+  openWebsite(value: string): Promise<void>;
   persist(): Promise<void>;
   disposed?: boolean;
   refreshMedia(): Promise<void>;
@@ -111,6 +114,50 @@ class Desktop extends (Base as new (
     );
     return migrate(raw, JSON.parse(meta), this.dir);
   }
+  private opening = new Map<string, Promise<void>>();
+  async openWebsite(value: string) {
+    const url = subjectUrl(value);
+    if (!url || this.state.settings.browserMode !== "obsidian")
+      return super.openWebsite(value);
+    if (
+      this.state.settings.bgmMirror &&
+      this.state.settings.bgmMirrorWeb !== false &&
+      url.hostname === "bgm.tv"
+    )
+      url.hostname = "bgm.lat";
+    const key = url.href;
+    const pending = this.opening.get(key);
+    if (pending) return pending;
+    const task = this.openSubject(key);
+    this.opening.set(key, task);
+    try {
+      await task;
+    } finally {
+      this.opening.delete(key);
+    }
+  }
+  private async openSubject(url: string) {
+    const workspace = this.app.workspace;
+    const existing = workspace
+      .getLeavesOfType(webType)
+      .find((l) => l.getViewState().state?.url === url);
+    const leaf = existing ?? workspace.getLeaf("tab");
+    try {
+      if (!existing)
+        await leaf.setViewState({
+          type: webType,
+          state: { url },
+          active: true,
+        });
+      await workspace.revealLeaf(leaf);
+      workspace.setActiveLeaf(leaf, { focus: true });
+      if (existing && leaf.view instanceof SubjectView)
+        leaf.view.ensureSubject();
+    } catch (e) {
+      if (!existing) leaf.detach();
+      throw e;
+    }
+  }
   async onload() {
     if (
       !(this.app.vault.adapter instanceof FileSystemAdapter) ||
@@ -125,6 +172,13 @@ class Desktop extends (Base as new (
     } catch (e) {
       new Notice("原生引擎未加载，保留常规功能。" + String(e));
     }
+    this.registerView(
+      webType,
+      (leaf) =>
+        new SubjectView(leaf, async (url) => {
+          await require("electron").shell.openExternal(url);
+        }),
+    );
     await super.onload();
     if (this.engine) {
       const library = (this.state.labV1 ??= { settings: {}, shows: [] });

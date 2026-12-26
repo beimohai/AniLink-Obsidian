@@ -68,3 +68,8 @@
 .anilab .anilab-row button {
   min-width: 36px;
 }
+
+.workspace-leaf-content .view-content.anilab-web {display:flex;flex-direction:column;overflow:hidden;padding:0}
+.anilab-web-tools {display:flex;align-items:center;gap:6px;padding:8px;flex-wrap:wrap}
+.anilab-web-tools span {flex:1;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-muted);font-size:var(--font-ui-small)}
+.anilab-web webview {display:flex;flex:1;min-height:0;width:100%;border:0}

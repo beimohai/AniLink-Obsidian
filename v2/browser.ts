@@ -1,0 +1,179 @@
+import { ItemView, WorkspaceLeaf, Notice } from "obsidian";
+import { subjectUrl, retryUrl } from "./navigation";
+
+export const webType = "anilink-lab-web";
+type Guest = HTMLElement & {
+  executeJavaScript(code: string): Promise<boolean>;
+  getURL(): string;
+  getTitle(): string;
+  canGoBack(): boolean;
+  goBack(): void;
+  canGoForward(): boolean;
+  goForward(): void;
+};
+
+export class SubjectView extends ItemView {
+  private url = "";
+  private title = "番剧信息";
+  private current = "";
+  ensureSubject() {
+    if (
+      this.current &&
+      this.current !== this.url &&
+      this.current !== retryUrl(this.url)
+    )
+      this.navigate(this.url, true);
+  }
+  private stop?: () => void;
+  constructor(
+    leaf: WorkspaceLeaf,
+    private external: (url: string) => Promise<void>,
+  ) {
+    super(leaf);
+  }
+  getViewType() {
+    return webType;
+  }
+  getDisplayText() {
+    return this.title;
+  }
+  getState() {
+    return { url: this.url };
+  }
+  async setState(
+    state: Record<string, unknown>,
+    result: Parameters<ItemView["setState"]>[1],
+  ) {
+    const url = subjectUrl(state.url);
+    if (!url) throw Error("无效的番剧页面");
+    await super.setState(state, result);
+    this.url = url.href;
+    this.title =
+      url.hostname === "fankuhub.com"
+        ? "番库"
+        : url.hostname === "netaba.re"
+          ? "评分趋势"
+          : "Bangumi";
+    this.navigate(this.url, true);
+  }
+  async onClose() {
+    this.stop?.();
+  }
+  private navigate(target: string, auto: boolean) {
+    this.stop?.();
+    const root = this.contentEl;
+    root.empty();
+    root.addClass("anilab-web");
+    const bar = root.createDiv("anilab-web-tools");
+    const guest = root.ownerDocument.createElement("webview") as Guest;
+    guest.setAttribute("partition", "persist:anilink-lab-login");
+    guest.setAttribute(
+      "useragent",
+      navigator.userAgent.replace(/\s(?:obsidian|Electron)\/[^\s]+/gi, ""),
+    );
+    const action = (text: string, fn: () => void) => {
+      bar.createEl("button", { text }).onclick = fn;
+    };
+    action("后退", () => {
+      if (ready && guest.canGoBack()) guest.goBack();
+    });
+    action("前进", () => {
+      if (ready && guest.canGoForward()) guest.goForward();
+    });
+    action("重新加载", () => this.navigate(this.url, true));
+    const status = bar.createEl("span");
+    status.setAttribute("role", "status");
+    action(
+      "浏览器打开",
+      () => void this.external(this.url).catch((e) => new Notice(String(e))),
+    );
+    let probe: number;
+    let timer: number,
+      closed = false,
+      ready = false,
+      failed = false;
+    this.stop = () => {
+      closed = true;
+      window.clearInterval(probe);
+      window.clearTimeout(timer);
+      guest.remove();
+    };
+    const fail = (message: string) => {
+      if (closed || failed) return;
+      failed = true;
+      window.clearInterval(probe);
+      window.clearTimeout(timer);
+      if (auto && !ready) {
+        this.navigate(retryUrl(target), false);
+        return;
+      }
+      status.textContent = message + "，可重新加载";
+    };
+    const watch = () => {
+      if (closed) return;
+      failed = false;
+      window.clearInterval(probe);
+      window.clearTimeout(timer);
+      status.textContent = "正在加载 " + new URL(target).hostname + "…";
+      probe = window.setInterval(() => void show(), 1000);
+      timer = window.setTimeout(() => fail("加载超时"), 30000);
+    };
+    guest.addEventListener("did-start-navigation", (event) => {
+      const e = event as Event & { isMainFrame: boolean; isInPlace: boolean };
+      if (e.isMainFrame && !e.isInPlace) watch();
+    });
+    guest.addEventListener("did-fail-load", (e) => {
+      const err = e as Event & {
+        errorCode: number;
+        isMainFrame: boolean;
+        errorDescription: string;
+      };
+      if (err.isMainFrame !== false && err.errorCode !== -3)
+        fail(err.errorDescription || "加载失败");
+    });
+    guest.addEventListener("render-process-gone", () => fail("网页进程已退出"));
+    let checking = false;
+    const show = async () => {
+      if (closed) return;
+      let address: string;
+      try {
+        address = guest.getURL();
+      } catch {
+        return;
+      }
+      if (!/^https?:\/\//i.test(address)) return;
+      if (checking) return;
+      checking = true;
+      try {
+        const visible = await guest.executeJavaScript(
+          "Boolean(document.body?.innerText.trim())",
+        );
+        if (closed || guest.getURL() !== address || !visible) return;
+      } catch {
+        return;
+      } finally {
+        checking = false;
+      }
+      window.clearInterval(probe);
+      window.clearTimeout(timer);
+      failed = false;
+      this.current = address;
+      ready = true;
+      status.textContent = new URL(address).host + " · " + guest.getTitle();
+    };
+    guest.addEventListener("dom-ready", show);
+    guest.addEventListener("did-finish-load", show);
+    guest.addEventListener("did-stop-loading", () => {
+      if (!failed) void show();
+    });
+    guest.addEventListener("did-navigate-in-page", () => {
+      if (ready) void show();
+    });
+    guest.addEventListener("page-title-updated", () => {
+      if (!failed) void show();
+    });
+    watch();
+    guest.setAttribute("src", target);
+    root.appendChild(guest);
+  }
+}

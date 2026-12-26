@@ -6054,7 +6054,7 @@ AniLink.prototype.chooseRemoteDirectory = function (settings, input) {
 Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fallbackUrl) {
   const guest = page.guest;
   guest.dataset.previewBound = "1";
-  let timeout, recovery;
+  let timeout, recovery, timedOut = false;
   const listeners = [];
   const current = () => page.guest === guest && guest.isConnected;
   const listen = (name, handler) => {
@@ -6089,16 +6089,19 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fa
   const watch = () => {
     window.clearTimeout(timeout);
     timeout = window.setTimeout(() => {
-      if (current() && !page.ready && !page.failed) fail("加载超过 30 秒", true);
+      if (current() && !page.ready && !page.failed) { timedOut = true; fail("加载超过 30 秒", true); }
     }, 30000);
   };
   const ready = () => {
-    if (!current() || page.failed) return;
+    if (!current() || (page.failed && !timedOut)) return;
     if (guest.tagName === "WEBVIEW") {
-      try { if (!guest.getURL() || guest.getURL() === "about:blank") return; }
+      try { if (!/^https?:\/\//i.test(guest.getURL())) return; }
       catch { return; }
     }
     window.clearTimeout(timeout);
+    window.clearTimeout(recovery);
+    page.failed = false;
+    timedOut = false;
     page.ready = true;
     page.loading.hidden = true;
     guest.classList.remove("al-preview-unavailable");
@@ -6106,10 +6109,21 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fa
   listen("did-start-loading", () => {
     if (!current()) return;
     page.failed = false;
+    timedOut = false;
     if (!page.ready) pending();
     watch();
   });
   listen(guest.tagName === "IFRAME" ? "load" : "did-finish-load", ready);
+  if (guest.tagName === "WEBVIEW" && guest.executeJavaScript) {
+    listen("dom-ready", async () => {
+      if (!current()) return;
+      try {
+        const url = guest.getURL();
+        const visible = await guest.executeJavaScript("Boolean(document.body?.innerText.trim())");
+        if (visible && current() && url === guest.getURL()) ready();
+      } catch { /* Navigation may have replaced the document. */ }
+    });
+  }
   listen("error", () => fail("网页加载错误"));
   listen("render-process-gone", (event) => fail(event.reason || event.details?.reason || "预览进程退出", true));
   listen("did-fail-load", (event) => {
@@ -6123,7 +6137,19 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fa
     window.clearTimeout(recovery);
     for (const [name, handler] of listeners) guest.removeEventListener(name, handler);
   };
-  this.register(page.dispose);
+  if (!this.previewGuests) {
+    this.previewGuests = new Map();
+    this.register(() => {
+      for (const dispose of this.previewGuests.values()) dispose();
+      this.previewGuests.clear();
+    });
+  }
+  for (const [previous, dispose] of this.previewGuests) {
+    if (previous.isConnected && previous !== guest) continue;
+    dispose();
+    this.previewGuests.delete(previous);
+  }
+  this.previewGuests.set(guest, page.dispose);
 };
 
 /*
@@ -6542,9 +6568,7 @@ Dashboard.prototype.renderFlatWorkspace = function (el, s) {
   const trend = body.createDiv("al-work-section al-section-trend"),
     bar = trend.createDiv("al-actions");
   bar.createEl("h3", { text: "番剧信息" });
-  button(bar, "打开网页", () =>
-    this.p.openWebsite(`https://netaba.re/subject/${s.id}`),
-  );
+  bar.createEl("button", { text: "打开网页" });
   this.trendGuest = null;
 };
 const removalConfirm = AniLink.prototype.confirm;
@@ -6942,6 +6966,15 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
   let active =
     this.informationActive || this.p.state.settings.informationPage || "none";
   let navigation = 0;
+  let lastPage = active === "none" ? this.lastInformationPage || "bangumi" : active;
+  let lookup;
+  const resolvePage = (page) => {
+    if (page.url) return Promise.resolve(page.url);
+    lookup ||= this.p.resolveFanku(s)
+      .catch(() => "https://fankuhub.com/anime?q=" + encodeURIComponent(s.title))
+      .then((url) => (page.url = url));
+    return lookup;
+  };
   const updateTabs = () => {
     for (const b of tabs.children) {
       b.classList.toggle("al-active", b.dataset.page === active);
@@ -6960,6 +6993,7 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
       updateTabs();
       return;
     }
+    this.lastInformationPage = lastPage = key;
     const page = pages[key];
     if (Platform.isMobile) {
       panel.addClass("al-mobile-information");
@@ -6968,14 +7002,7 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
       updateTabs();
       return;
     }
-    if (!page.url) {
-      try {
-        page.url = await this.p.resolveFanku(s);
-      } catch {
-        page.url =
-          "https://fankuhub.com/anime?q=" + encodeURIComponent(s.title);
-      }
-    }
+    if (!page.url) await resolvePage(page);
     if (!panel.isConnected || revision !== navigation) return;
     if (page.failed && page.guest) {
       page.dispose?.();
@@ -7023,11 +7050,27 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
     );
     b.dataset.page = key;
   }
-  opener.onclick = () => this.p.run(async () => {
-    const page = pages[active === "none" ? "bangumi" : active];
-    const url = page.url || await this.p.resolveFanku(s);
-    await this.p.openWebsite(url);
-  });
+  opener.onclick = async () => {
+    if (opener.disabled) return;
+    opener.disabled = true;
+    const revision = navigation;
+    let timer;
+    try {
+      const page = pages[lastPage];
+      const url = page.url || await Promise.race([
+        resolvePage(page),
+        new Promise((resolve) => {
+          timer = window.setTimeout(() => resolve("https://fankuhub.com/anime?q=" + encodeURIComponent(s.title)), 6000);
+        }),
+      ]);
+      if (opener.isConnected && revision === navigation) await this.p.openWebsite(url);
+    } catch (error) {
+      new Notice(error.message);
+    } finally {
+      window.clearTimeout(timer);
+      opener.disabled = false;
+    }
+  };
   bar.insertBefore(opener, wrap);
   opener.addClass("al-link");
   const empty = viewport.createEl("p", {
