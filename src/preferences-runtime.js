@@ -165,7 +165,8 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
-    const gaps = C.missingReleases(show, rows);
+    const candidates = C.missingReleases(show, rows);
+    const gaps = this.planFeed ? await this.planFeed(show, candidates) : candidates;
     let failed = 0;
     for (const { ep, article } of gaps) {
       if (!sub.enabled || sub !== show.subscription || this.disposed) break;
@@ -482,7 +483,7 @@ AniLink.prototype.retireRevisions = async function () {
         if (this.disposed || episode.watched || !show.subscription.enabled || episode.pendingRevision !== pending ||
             !show.episodes.includes(episode) || !episode.files.includes(file) ||
             C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
-        await fs.unlink(file.path);
+        await (this.mediaOperation ? this.mediaOperation("unlink", file.path) : fs.unlink(file.path));
         episode.files = episode.files.filter(item => item !== file);
       }
       if (episode.files.some(file => file.hash === pending.hash)) continue;

@@ -31,6 +31,12 @@ const scope = (str) =>
   str.replace(/AniLink-(?=\$\{|\\d|\(\\d|SingleEpisode|\d)/g, "LabAniLink-");
 fs.mkdirSync("test-results", { recursive: true });
 fs.writeFileSync("test-results/lab-core.cjs", scope(read("core.js")));
+require("esbuild").buildSync({
+  entryPoints: ["v2/engine.ts"],
+  platform: "node",
+  bundle: true,
+  outfile: "test-results/engine.cjs",
+});
 const suites = [];
 for (const name of ["quarter", "mobile", "mobile-capabilities"]) {
   const suite = scope(read("tests/" + name + ".test.js"))
@@ -40,7 +46,10 @@ for (const name of ["quarter", "mobile", "mobile-capabilities"]) {
     .replaceAll('"../core"', '"./lab-core.cjs"')
     .replaceAll("anilink-mobile-", "anilink-lab-mobile-");
   const file = "test-results/lab-" + name + ".test.cjs";
-  fs.writeFileSync(file, suite);
+  fs.writeFileSync(
+    file,
+    suite + (name === "quarter" ? "\n" + read("v2/batch.integration.cjs") : ""),
+  );
   suites.push(file);
 }
 execFileSync(process.execPath, ["--test", ...suites], { stdio: "inherit" });

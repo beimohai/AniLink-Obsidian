@@ -14,7 +14,41 @@ type Files = {
   index: number | null;
 }[];
 export type Article = { link: string; id: string; title: string; url: string };
+export type DirectoryItem = { name: string; directory: boolean };
+export type Coordinate = {
+  index: number;
+  episode: number;
+  size: number;
+  manual: boolean;
+};
 type Operations = {
+  coordinates: [
+    { subject: number; hash: string; rows?: Coordinate[] },
+    Coordinate[],
+  ];
+  feed: [
+    { xml: string },
+    (Article & { date: string; bangumiEpisodeId?: string | null })[],
+  ];
+  planFeed: [
+    { subject: number; rows: { resource: string; episode: number }[] },
+    { index: number; changed: boolean }[],
+  ];
+  receipt: [
+    { subject: number; hashes: string[]; episode?: number; single?: boolean },
+    { episode: number; single: boolean } | null,
+  ];
+  media: [
+    {
+      action: "entries" | "move" | "unlink" | "rmdir";
+      path: string;
+      cache?: boolean;
+      target?: string;
+      size?: number;
+      stamp?: string;
+    },
+    DirectoryItem[] | null,
+  ];
   scan: [{}, { added: number; removed: number; count: number }];
   list: [{}, Files];
   bindings: [{}, Binding[]];
@@ -41,7 +75,7 @@ type Operations = {
     { offsetSeconds: number; verified: boolean },
   ];
 };
-export class Engine {
+class Worker {
   private sequence = 0;
   private pending = new Map<
     number,
@@ -49,7 +83,11 @@ export class Engine {
   >();
   private child: ChildProcessWithoutNullStreams;
   private stopped = false;
-  constructor(dir: string, hash: string) {
+  constructor(
+    dir: string,
+    hash: string,
+    private crashed: (e: Error) => void,
+  ) {
     const exe = join(
       dir,
       process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine",
@@ -57,8 +95,15 @@ export class Engine {
     if (createHash("sha256").update(readFileSync(exe)).digest("hex") !== hash)
       throw Error("引擎与插件版本不匹配");
     this.child = spawn(exe, [], { cwd: dir, windowsHide: true, stdio: "pipe" });
-    const fail = (e: Error) => this.close(e);
+    const fail = (e: Error) => {
+      if (!this.stopped) {
+        this.close(e);
+        this.crashed(e);
+      }
+    };
     this.child.once("error", fail);
+    this.child.stdout.on("error", fail);
+    this.child.stderr.on("error", fail);
     this.child.stdin.on("error", fail);
     this.child.once("exit", () => fail(Error("引擎已退出")));
     this.child.stderr.on("data", (line) =>
@@ -70,7 +115,7 @@ export class Engine {
         const task = this.pending.get(r.id);
         if (!task) return;
         this.pending.delete(r.id);
-        if (r.error) task.fail(Error(r.error));
+        if (r.error) task.fail(Object.assign(Error(r.error), { code: r.code }));
         else task.done(r.value);
       } catch {
         fail(Error("引擎响应格式无效"));
@@ -85,7 +130,13 @@ export class Engine {
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
       const line = JSON.stringify({ ...args, id, op }) + "\n";
-      const timer = setTimeout(() => this.close(Error("引擎超时")), 120000);
+      const timer = setTimeout(() => {
+        if (!this.stopped) {
+          const error = Error("引擎超时");
+          this.close(error);
+          this.crashed(error);
+        }
+      }, 120000);
       this.pending.set(id, {
         done: (v) => {
           clearTimeout(timer);
@@ -112,5 +163,75 @@ export class Engine {
     this.child.kill();
     for (const t of this.pending.values()) t.fail(e);
     this.pending.clear();
+  }
+}
+
+// Retry pure reads once. Writes whose acknowledgement was lost require reconciliation.
+export class Engine {
+  private worker?: Worker;
+  private restarting?: Promise<void>;
+  private wake?: () => void;
+  private stopped = false;
+  private failures = 0;
+  constructor(
+    private dir: string,
+    private hash: string,
+  ) {
+    this.start();
+  }
+  private start() {
+    const worker = new Worker(this.dir, this.hash, () => {
+      if (worker !== this.worker || this.stopped) return;
+      this.worker = undefined;
+      this.recover().catch((e) => console.warn("AniLink Lab", e));
+    });
+    this.worker = worker;
+  }
+  private recover() {
+    if (this.restarting) return this.restarting;
+    this.restarting = (async () => {
+      const delay = Math.min(15000, 250 * 2 ** Math.min(6, this.failures++));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delay);
+        this.wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      if (!this.stopped && !this.worker) this.start();
+    })().finally(() => {
+      this.restarting = undefined;
+      this.wake = undefined;
+    });
+    return this.restarting;
+  }
+  async call<K extends keyof Operations>(
+    op: K,
+    args: Operations[K][0],
+  ): Promise<Operations[K][1]> {
+    for (let attempt = 0; ; attempt++) {
+      if (!this.worker && !this.stopped) await this.recover();
+      const client = this.worker;
+      if (!client || this.stopped) throw Error("引擎已停止");
+      try {
+        const result = await client.call(op, args);
+        this.failures = 0;
+        return result;
+      } catch (e) {
+        if (
+          this.stopped ||
+          client === this.worker ||
+          attempt ||
+          !["list", "bindings", "xml", "feed", "merge"].includes(op)
+        )
+          throw e;
+      }
+    }
+  }
+  close() {
+    this.stopped = true;
+    this.wake?.();
+    this.worker?.close();
+    this.worker = undefined;
   }
 }

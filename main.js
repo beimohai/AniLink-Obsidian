@@ -461,6 +461,68 @@ class QBittorrent {
     return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
   }
 }
+async function submitDownload(http, qb, qbUrl, folder, category, taskTags, paused, magnet, bytes, obsolete) {
+  if (!!bytes === !!magnet || [folder, category, taskTags].some((v) => /[\r\n]/.test(v)))
+    throw Error("\u65E0\u6548\u7684\u4E0B\u8F7D\u53C2\u6570");
+  const boundary = "AniLink" + Date.now();
+  const chunks = [];
+  for (const [k, v] of Object.entries({
+    savepath: folder,
+    category,
+    tags: taskTags,
+    paused: String(paused),
+    stopped: String(paused),
+    ...magnet ? { urls: magnet } : {}
+  }))
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r
+Content-Disposition: form-data; name="${k}"\r
+\r
+${v}\r
+`
+      )
+    );
+  if (bytes)
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r
+Content-Disposition: form-data; name="torrents"; filename="episode.torrent"\r
+Content-Type: application/x-bittorrent\r
+\r
+`
+      ),
+      bytes,
+      Buffer.from("\r\n")
+    );
+  chunks.push(Buffer.from(`--${boundary}--\r
+`));
+  const payload = Buffer.concat(chunks);
+  if (!qb.cookie) await qb.login();
+  if (obsolete()) return false;
+  const response = await http.request(
+    baseUrl(qbUrl) + "/api/v2/torrents/add",
+    "POST",
+    payload.buffer.slice(
+      payload.byteOffset,
+      payload.byteOffset + payload.byteLength
+    ),
+    {
+      "Content-Type": "multipart/form-data; boundary=" + boundary,
+      Referer: baseUrl(qbUrl),
+      Cookie: qb.cookie || ""
+    }
+  );
+  let accepted;
+  try {
+    const result = JSON.parse(response.text);
+    accepted = Array.isArray(result.added_torrent_ids) && result.added_torrent_ids.length > 0 && result.failure_count === 0;
+  } catch {
+    accepted = response.text.trim() === "Ok.";
+  }
+  if (!accepted) throw Error("\u4E0B\u8F7D\u5668\u62D2\u7EDD\u79CD\u5B50\uFF1A" + response.text.slice(0, 100));
+  return true;
+}
 // END GENERATED SHARED TS
 // Standalone Node tests have no window; the Obsidian bundle uses its SDK Platform.
 const VIDEO = /\.(mkv|mp4|avi|webm|mov|m4v|ts)$/i;
@@ -1443,6 +1505,7 @@ module.exports = {
   },
   singleMain, singleFeature, singleTarget, resolveEpisode,
   episodeDownloadTag,
+  submitDownload,
   rssTorrentHash,
   rssEpisodeId,
   mediaPathKey,
@@ -3567,6 +3630,10 @@ AniLink.prototype.readFeed = function (url) {
 };
 AniLink.prototype.fetchFeed = async function (url) {
   const r = await this.http.request(url);
+  if (this.parseNativeFeed) {
+    const parsed = await this.parseNativeFeed(r.text);
+    if (parsed) return parsed;
+  }
   const doc = new DOMParser().parseFromString(r.text, "application/xml");
   if (doc.querySelector("parsererror")) throw Error("RSS 数据格式错误");
   return [...doc.querySelectorAll("item")].map((item) => ({
@@ -3732,16 +3799,16 @@ AniLink.prototype.readDownloadFiles = async function () {
     if (!isConnectionFailure(error.message)) C.record(this.state, "读取下载任务失败：" + error.message);
     return;
   }
-  if (!Array.isArray(tasks) || this.disposed) return;
+  if (!Array.isArray(tasks) || this.disposed || tasks.some(task => typeof task?.hash !== "string" || !task.hash)) return;
 
-  const active = new Set(tasks.map((task) => task.hash));
+  const active = new Set(tasks.map((task) => task.hash.toLowerCase()));
   const rssBindings = new Map();
   let feeds;
   const completed = [];
   const imported = [];
   for (const show of shows.values()) {
     for (const file of allFiles(show)) {
-      if (!file.hash || file.localOnly || file.remotePath || active.has(file.hash)) continue;
+      if (!file.hash || file.localOnly || file.remotePath || active.has(file.hash.toLowerCase())) continue;
       if (file.progress === 1) file.localOnly = true;
       else if (file.episodeId) {
         const episode = show.episodes.find((episode) => episode.id === file.episodeId);
@@ -3762,13 +3829,22 @@ AniLink.prototype.readDownloadFiles = async function () {
         /^(?:[\\/]|[A-Za-z]:)/.test(file.name) || file.name.split(/[\\/]/).includes(".."));
       if (unsafePath) continue;
       const videos = list.filter((file) => C.VIDEO.test(file.name));
+      if (this.taskFiles) await this.taskFiles(show, task.hash, videos);
+      if (this.disposed) return;
       const tags = (task.tags || "").split(",").map((tag) => tag.trim());
       const hasEpisodeTag = tags.some((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
       const boundIndexes = new Set(allFiles(show)
         .filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index));
       const identified = { ...task };
       const mapped = videos.every(file => show.torrentBindings?.[task.hash.toLowerCase() + ":" + file.index]?.id);
-      if (!mapped && show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
+      if (!mapped && !hasEpisodeTag && this.taskReceipt && !show.releaseBindings?.[task.hash.toLowerCase()]) {
+        const saved = await this.taskReceipt(show.id, torrentTaskHashes(task));
+        if (saved && show.episodes.some(ep => ep.id === saved.episode)) {
+          identified.rssEpisodeId = saved.episode;
+          identified.rssSingleEpisode = saved.single;
+        }
+      }
+      if (!identified.rssEpisodeId && !mapped && show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
           (!hasEpisodeTag || (videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG)))) {
         feeds ||= qb.call("rss/items?withData=true").catch(() => null);
         if (!rssBindings.has(task.category)) {
@@ -3816,6 +3892,7 @@ AniLink.prototype.readDownloadFiles = async function () {
         }
       }
       for (const file of files) C.rememberMedia(show, file, file.episodeId);
+      if (this.taskFiles) await this.taskFiles(show, task.hash, videos, true);
       if (canClear && files.length && files.every((file) => file.episodeId && file.localExists)) {
         completed.push(task.hash);
         imported.push(...files);
@@ -3837,7 +3914,7 @@ AniLink.prototype.readDownloadFiles = async function () {
   }
 };
 AniLink.prototype.downloadRelease = async function (s, article, allowStart = false, episodeId, expectedSubscription) {
-  const obsolete = () => expectedSubscription && (this.disposed || s.subscription !== expectedSubscription ||
+  const obsolete = () => this.disposed || expectedSubscription && (s.subscription !== expectedSubscription ||
     !expectedSubscription.enabled || !this.state.shows.includes(s) || !s.episodes.some(e => e.id === episodeId &&
       !e.watched && !e.skipBackfill && !e.files?.some(f => f.localExists !== false)));
   if (obsolete()) return;
@@ -3852,7 +3929,9 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   const bytes = magnet ? null : Buffer.from((await this.http.request(url.href)).arrayBuffer);
   const hashes = magnet ? await this.rssReleaseHashes(article) : torrentHashes(bytes);
   if (!hashes.length) throw Error("种子缺少有效的下载哈希");
+  if (obsolete()) return;
   await this.ensureDownloader({ allowStart });
+  if (obsolete()) return;
   const tag = C.episodeDownloadTag(s.id, ep.id);
   const taskTags = C.isSingleRelease(s, article.title, ep.id)
     ? `${tag},${C.SINGLE_EPISODE_TASK_TAG}`
@@ -3869,10 +3948,18 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
     if (existing.category !== C.feedPath(s)) throw Error("此资源已在其他下载分类中");
     const tags = (existing.tags || "").split(",").map((value) => value.trim()).filter((value) => /^AniLink-\d+-Episode-\d+$/.test(value));
     if (tags.some((value) => value !== tag)) throw Error("此资源已绑定到其他分集");
-    if (tags.includes(tag) && expectedSubscription) return existing.save_path;
+    if (tags.includes(tag) && expectedSubscription) {
+      if (!s.releaseBindings?.[existing.hash.toLowerCase()]) {
+        C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
+        await this.taskReceipt?.(s.id, hashes, ep.id, taskTags !== tag);
+        await this.persist();
+      }
+      return existing.save_path;
+    }
     if (tags.includes(tag)) throw Error("此资源已在下载队列");
     await qb.call("torrents/addTags", { hashes: existing.hash, tags: taskTags });
     C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
+    await this.taskReceipt?.(s.id, hashes, ep.id, taskTags !== tag);
     await this.syncDownloadFiles();
     await this.persist();
     new Notice("此资源已在下载队列，已记录本集绑定");
@@ -3888,59 +3975,14 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
       category: C.feedPath(s),
       savePath: folder,
     });
-  const boundary = "AniLink" + Date.now();
-  const chunks = [];
-  for (const [k, v] of Object.entries({
-    savepath: folder,
-    category: C.feedPath(s),
-    tags: taskTags,
-    paused: String(!allowStart && !!s.subscription.addPaused),
-    stopped: String(!allowStart && !!s.subscription.addPaused),
-    ...(magnet ? { urls: url.href } : {}),
-  }))
-    chunks.push(
-      Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`,
-      ),
-    );
-  if (bytes) chunks.push(
-    Buffer.from(
-      `--${boundary}\r\nContent-Disposition: form-data; name="torrents"; filename="episode.torrent"\r\nContent-Type: application/x-bittorrent\r\n\r\n`,
-    ),
-    bytes,
-    Buffer.from("\r\n"),
-  );
-  chunks.push(Buffer.from(`--${boundary}--\r\n`));
-  const payload = Buffer.concat(chunks);
-  if (!qb.cookie) await qb.login();
-  if (obsolete()) return;
-  const response = await this.http.request(
-    C.baseUrl(this.state.settings.qbUrl) + "/api/v2/torrents/add",
-    "POST",
-    payload.buffer.slice(
-      payload.byteOffset,
-      payload.byteOffset + payload.byteLength,
-    ),
-    {
-      "Content-Type": "multipart/form-data; boundary=" + boundary,
-      Referer: C.baseUrl(this.state.settings.qbUrl),
-      Cookie: qb.cookie,
-    },
-  );
-  let accepted = response.text.trim() === "Ok.";
-  try {
-    const result = JSON.parse(response.text);
-    accepted =
-      Array.isArray(result.added_torrent_ids) &&
-      result.added_torrent_ids.length > 0 &&
-      result.failure_count === 0;
-  } catch  { /* Best-effort optional operation; retain the existing state on failure. */ }
-  if (!accepted) throw Error("下载器拒绝种子：" + response.text.slice(0, 100));
+  if (!await C.submitDownload(this.http, qb, this.state.settings.qbUrl, folder, C.feedPath(s),
+    taskTags, !allowStart && !!s.subscription.addPaused, magnet ? url.href : null, bytes, obsolete)) return;
   C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
+  await this.taskReceipt?.(s.id, hashes, ep.id, taskTags !== tag);
   if (allowStart) delete ep.skipBackfill;
   C.record(this.state, `${s.title}：已开始下载本季第 ${ep.ep || ep.sort} 集`);
   await this.persist();
-  if (allowStart) await this.refresh(false);
+  if (allowStart && !this.managedSubmission) await this.refresh(false);
   return folder;
 };
 AniLink.prototype.downloadEpisode = async function (s, e) {
@@ -5435,7 +5477,7 @@ AniLink.prototype.removeEmptyShowFolder = async function (show) {
   try {
     const [realRoot, realFolder, info] = await Promise.all([fs.realpath(root), fs.realpath(folder), fs.lstat(folder)]);
     if (!info.isDirectory() || !inside(realRoot, realFolder)) return;
-    await fs.rmdir(folder);
+    await (this.mediaOperation ? this.mediaOperation("rmdir", folder) : fs.rmdir(folder));
     C.record(this.state, `${show.title}：已清理空番剧目录`);
   } catch (error) {
     if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
@@ -5463,7 +5505,7 @@ AniLink.prototype.removeEmptyDownloadFolders = async function (show, files) {
         const [realFolder, stat] = await Promise.all([fs.realpath(folder), fs.lstat(folder)]);
         if (!stat.isDirectory() ||
             C.mediaPathKey(realFolder) !== C.mediaPathKey(path.resolve(realRoot, path.relative(root, folder)))) break;
-        await fs.rmdir(folder);
+        await (this.mediaOperation ? this.mediaOperation("rmdir", folder) : fs.rmdir(folder));
       } catch (error) {
         if (error.code !== "ENOENT") {
           if (!["ENOTEMPTY", "EEXIST"].includes(error.code))
@@ -5505,7 +5547,7 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
       if (!watched(episode)) continue;
       if (file.remotePath) await this.deleteRemoteMedia(file);
       for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean)) {
-        try { await fs.unlink(target); }
+        try { await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)); }
         catch (error) { if (error.code !== "ENOENT") throw error; }
       }
       episode.files = episode.files.filter((item) => item !== file);
@@ -5592,14 +5634,14 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
       } else {
         await qb.call("torrents/stop", { hashes: hash });
         for (const media of group) {
-          try { await fs.unlink(media.path); }
+          try { await (this.mediaOperation ? this.mediaOperation("unlink", media.path) : fs.unlink(media.path)); }
           catch (error) { if (error.code !== "ENOENT") throw error; }
         }
       }
       for (const e of s.episodes) {
         for (const f of (e.files || []).filter((f) => f.hash === hash)) {
           for (const xml of await pairedDanmakuPaths(f)) {
-            await fs.unlink(xml).catch(() => {});
+            await (this.mediaOperation ? this.mediaOperation("unlink", xml) : fs.unlink(xml)).catch(() => {});
             if (e.danmaku?.ownedPaths) e.danmaku.ownedPaths = e.danmaku.ownedPaths.filter(
               (p) => p !== xml,
             );
@@ -5631,7 +5673,7 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
             for (const target of targets) {
               const targetRelative = path.relative(root, path.resolve(target));
               if (!targetRelative || targetRelative.startsWith("..") || path.isAbsolute(targetRelative)) throw Error("弹幕清理文件不在番剧库目录内");
-              try { await fs.unlink(target); } catch (error) { if (error.code !== "ENOENT") throw error; }
+              try { await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)); } catch (error) { if (error.code !== "ENOENT") throw error; }
             }
             if (media.taskTitle && !s.blockedTitles.includes(media.taskTitle)) s.blockedTitles.push(media.taskTitle);
             if (owner) { owner.files = owner.files.filter((file) => file !== media); if (!owner.files.length) delete owner.danmaku; }
@@ -5975,7 +6017,7 @@ AniLink.prototype.cacheRemoteVideo = async function (file) {
     const temporary = target + "." + crypto.randomUUID() + ".part";
     try {
       await this.remoteCommand(settings, ["copyto", this.remoteTarget(source), temporary]);
-      await fs.rename(temporary, target);
+      await (this.mediaOperation ? this.mediaOperation("move", temporary, target) : fs.rename(temporary, target));
     } finally {
       await fs.unlink(temporary).catch(() => { /* Copy may have failed or output may have moved. */ });
     }
@@ -6655,7 +6697,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
       visited.add(folder);
       let entries;
       try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
+        entries = this.mediaOperation ? await this.mediaOperation("entries", dir) : await fs.readdir(dir, { withFileTypes: true });
       } catch {
         return;
       }
@@ -7156,7 +7198,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
           }
           if (file.remotePath) await this.deleteRemoteMedia(file);
           for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean))
-            await fs.unlink(target).catch((err) => {
+            await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)).catch((err) => {
               if (err.code !== "ENOENT") throw err;
             });
           if (file.taskTitle && !show.blockedTitles.includes(file.taskTitle))
@@ -7692,7 +7734,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
       this.danmakuResetPaths?.delete(target);
     }
     if (!prepared && changed && file.danmakuPath === target && target.endsWith(".anilink.xml")) {
-      await fs.unlink(target).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
+      await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
       delete file.danmakuPath;
       delete file.danmakuOptions;
     }
@@ -9191,7 +9233,8 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
-    const gaps = C.missingReleases(show, rows);
+    const candidates = C.missingReleases(show, rows);
+    const gaps = this.planFeed ? await this.planFeed(show, candidates) : candidates;
     let failed = 0;
     for (const { ep, article } of gaps) {
       if (!sub.enabled || sub !== show.subscription || this.disposed) break;
@@ -9508,7 +9551,7 @@ AniLink.prototype.retireRevisions = async function () {
         if (this.disposed || episode.watched || !show.subscription.enabled || episode.pendingRevision !== pending ||
             !show.episodes.includes(episode) || !episode.files.includes(file) ||
             C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
-        await fs.unlink(file.path);
+        await (this.mediaOperation ? this.mediaOperation("unlink", file.path) : fs.unlink(file.path));
         episode.files = episode.files.filter(item => item !== file);
       }
       if (episode.files.some(file => file.hash === pending.hash)) continue;

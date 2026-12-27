@@ -1,4 +1,5 @@
 mod audio;
+mod desktop;
 mod downloader;
 mod torrent;
 use notify::Watcher;
@@ -130,10 +131,20 @@ fn xml(req: &Value) -> R<Value> {
                 .find(|x| x.has_tag_name("enclosure"))
                 .and_then(|x| x.attribute("url"))
                 .unwrap_or("");
-            rows.push(
-                json!({"title":child("title"),"link":child("link"),"url":url,"id":child("guid")}),
-            );
-        } else if n.has_tag_name("d") {
+            let link = child("link").trim();
+            let magnet = link
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:?"));
+            let url = if url.is_empty() && magnet { link } else { url };
+            let ep = n
+                .children()
+                .find(|x| {
+                    x.is_element() && x.tag_name().name().eq_ignore_ascii_case("bangumiepisodeid")
+                })
+                .and_then(|x| x.text())
+                .map(str::trim);
+            rows.push(json!({"title":child("title"),"link":link,"url":url,"id":child("guid"),"date":child("pubDate"),"bangumiEpisodeId":ep}));
+        } else if req["op"] != "feed" && n.has_tag_name("d") {
             let p = n.attribute("p").unwrap_or("");
             let message = n.text().unwrap_or("").trim();
             let Some(time) = p.split(',').next().and_then(|x| x.parse::<f64>().ok()) else {
@@ -246,6 +257,7 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
 }
 fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     match q["op"].as_str().unwrap_or("") {
+        "planFeed" | "receipt" | "coordinates" | "media" => desktop::handle(db, root, &q),
         "scan" => refresh(db, root),
         "list" | "bindings" => {
             let sql = if q["op"] == "bindings" {
@@ -269,7 +281,7 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Value::Array(rows))
         }
-        "xml" => xml(&q),
+        "xml" | "feed" => xml(&q),
         "merge" => merge(&q),
         "bind" => torrent::bind(db, root, &q),
         "verifyTask" => {
@@ -315,6 +327,7 @@ fn main() -> R<()> {
  CREATE TEMP TABLE seen(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT);
  CREATE TABLE IF NOT EXISTS releases(hash TEXT, episode INTEGER, PRIMARY KEY(hash,episode));
  CREATE TABLE IF NOT EXISTS jobs(hash TEXT,episode INTEGER,idx INTEGER,state TEXT,PRIMARY KEY(hash,idx));")?;
+    desktop::initialize(&mut db)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher({
         let tx = tx.clone();
@@ -383,7 +396,15 @@ fn main() -> R<()> {
         let id = req["id"].clone();
         let response = match handle(&mut db, &root, req) {
             Ok(value) => json!({"id":id,"value":value}),
-            Err(e) => json!({"id":id,"error":e.to_string()}),
+            Err(e) => {
+                let code = e.downcast_ref::<io::Error>().map(|e| match e.kind() {
+                    io::ErrorKind::NotFound => "ENOENT",
+                    io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
+                    io::ErrorKind::AlreadyExists => "EEXIST",
+                    _ => "EIO",
+                });
+                json!({"id":id,"error":e.to_string(),"code":code})
+            }
         };
         writeln!(io::stdout(), "{}", response)?;
     }

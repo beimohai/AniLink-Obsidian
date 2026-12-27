@@ -1,0 +1,203 @@
+// Appended to the desktop harness by parity.cjs to exercise the built plugin.
+test("desktop RSS through Rust, tagged submission, lost-tag recovery and renamed media", async (t) => {
+  const path = require("node:path");
+  const root = fs.mkdtempSync(
+    path.join(require("node:os").tmpdir(), "anilink-desktop-"),
+  );
+  const h = harness(),
+    p = plugin(h.http),
+    s = fixture();
+  const exe =
+    process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine";
+  const binary = path.join(root, exe);
+  fs.copyFileSync(path.join("lab-dist", exe), binary);
+  p.dir = root;
+  p.engine = new (require("./engine.cjs").Engine)(
+    root,
+    require("node:crypto")
+      .createHash("sha256")
+      .update(fs.readFileSync(binary))
+      .digest("hex"),
+  );
+  t.after(async () => {
+    p.engine.close();
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const folder = path.join(root, "media", "show");
+  fs.mkdirSync(folder, { recursive: true });
+  const hash = "a".repeat(40);
+  s.status = 3;
+  s.subscription = {
+    enabled: true,
+    feed: "https://example.test/rss",
+    keyword: "Star Rail",
+    start: 1,
+    end: 12,
+    verifiedSubject: 42,
+  };
+  p.state.shows = [s];
+  p.state.settings.clearCompletedTasks = false;
+  p.showFolder = async () => folder;
+  p.ensureDownloader = async ({ allowStart }) =>
+    assert.equal(allowStart, false);
+  let posts = 0;
+  const request = p.http.request.bind(p.http);
+  p.http.request = async (url, method, body, ...rest) => {
+    if (url === s.subscription.feed) {
+      const row =
+        '<item><title>Star Rail - 05</title><link>https://bgm.tv/ep/104</link><enclosure url="magnet:?xt=urn:btih:' +
+        hash +
+        '"/></item>';
+      return { text: "<rss><channel>" + row + row + "</channel></rss>" };
+    }
+    if (url.endsWith("/torrents/add")) {
+      posts++;
+      assert.ok(
+        Buffer.from(body).toString().includes(C.episodeDownloadTag(42, 104)),
+      );
+      return { text: "Ok." };
+    }
+    return request(url, method, body, ...rest);
+  };
+  const start = performance.now();
+  await Promise.all([p.queueTaggedRssEpisodes(s), p.queueTaggedRssEpisodes(s)]);
+  await p.queueTaggedRssEpisodes(s);
+  assert.equal(posts, 1);
+  const saved = await p.taskReceipt(42, [hash]);
+  assert.equal(saved.episode, 104);
+  delete s.releaseBindings;
+  s.subscription.feed = "";
+  const file = "random-name.mkv";
+  fs.writeFileSync(path.join(folder, file), "video");
+  h.state.tasks = [
+    {
+      category: C.feedPath(s),
+      hash,
+      tags: "",
+      save_path: folder,
+      progress: 1,
+      name: "renamed",
+    },
+  ];
+  h.state.files[hash] = [{ index: 0, name: file, size: 5, progress: 1 }];
+  s.subscription.feed = "https://example.test/expired";
+  await p.syncDownloadFiles();
+  assert.equal(s.episodes[4].files[0]?.name, file);
+  assert.equal(s.episodes[4].files[0]?.localExists, true);
+  delete s.torrentBindings;
+  await p.taskFiles(s, hash, [{ index: 0, size: 99 }]);
+  assert.equal(s.torrentBindings[hash + ":0"], undefined);
+  await p.taskFiles(s, hash, [{ index: 0, size: 5 }]);
+  assert.equal(s.torrentBindings[hash + ":0"].id, 104);
+  const elapsed = performance.now() - start;
+  console.log(
+    "RSS -> tagged task -> receipt recovery (ms)",
+    elapsed.toFixed(1),
+  );
+  assert.ok(elapsed < 15000);
+});
+
+test("desktop stale account response cannot discard a newer rating", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  p.state.shows = [s];
+  p.state.settings.bgmConflictPolicy = "remote";
+  p.bgm = () => ({
+    call: async () => ({ username: "fixture" }),
+    pages: async () => {
+      s.rate = 9;
+      C.queueJob(p.state, {
+        kind: "collection",
+        key: "collection:42",
+        showId: 42,
+        payload: { rate: 9 },
+      });
+      return [{ subject_id: 42, rate: 3, type: 2 }];
+    },
+  });
+  await p.pullAccount();
+  assert.equal(s.rate, 9);
+  assert.equal(p.state.queue.length, 1);
+});
+
+test("accepting remote episode progress removes only the corresponding queued edits", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  p.state.shows = [s];
+  p.state.settings.bgmToken = "";
+  s.remoteConflict = {
+    status: 3,
+    comment: "",
+    private: false,
+    rate: 9,
+    episodeStates: { 100: true },
+  };
+  for (const id of [100, 101])
+    C.queueJob(p.state, {
+      key: "episode:" + id,
+      kind: "episode",
+      showId: 42,
+      episodeId: id,
+      payload: { type: 0 },
+    });
+  await p.resolveConflict(s, true);
+  assert.equal(s.episodes[0].watched, true);
+  assert.deepEqual(
+    Array.from(p.state.queue, (j) => j.episodeId),
+    [101],
+  );
+});
+
+test("full Bangumi import updates exact episode IDs and retains a pending local edit", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  p.state.shows = [s];
+  p.importPolicy = "remote";
+  p.bgm = () => ({
+    call: async () => ({ username: "fixture" }),
+    pages: async (route) =>
+      route.endsWith("/episodes")
+        ? [{ episode: { id: 103 }, type: 2 }]
+        : [{ subject_id: 42, rate: 7, type: 3 }],
+  });
+  await p.pullAccount();
+  assert.equal(s.rate, 7);
+  assert.equal(s.episodes[3].watched, true);
+  assert.equal(s.episodes[4].watched, false);
+  s.progressAt = 0;
+  p.bgm = () => ({
+    call: async () => ({ username: "fixture" }),
+    pages: async (route) => {
+      if (!route.endsWith("/episodes"))
+        return [{ subject_id: 42, rate: 6, type: 3 }];
+      s.rate = 10;
+      C.queueJob(p.state, {
+        key: "collection:42",
+        kind: "collection",
+        showId: 42,
+        payload: { rate: 10 },
+      });
+      return [{ episode: { id: 103 }, type: 0 }];
+    },
+  });
+  await p.pullAccount();
+  assert.equal(s.rate, 10);
+  assert.equal(s.episodes[3].watched, true);
+});
+test("disabled subscriptions cannot trigger a delayed rule refresh", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  p.state.shows = [s];
+  s.subscription.enabled = true;
+  s.subscription.feed = "https://example.test/feed";
+  p.queueTaggedRssEpisodes = async () => {};
+  let refresh = 0;
+  p.qb = () => ({
+    setRule: async () => {
+      s.subscription.enabled = false;
+    },
+    call: async () => refresh++,
+  });
+  await p.refreshRssSubscriptions();
+  assert.equal(refresh, 0);
+});

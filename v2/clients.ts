@@ -341,3 +341,74 @@ export class QBittorrent {
     return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
   }
 }
+
+export async function submitDownload(
+  http: Http,
+  qb: Pick<QBittorrent, "login" | "cookie">,
+  qbUrl: string,
+  folder: string,
+  category: string,
+  taskTags: string,
+  paused: boolean,
+  magnet: string | null,
+  bytes: Buffer | null,
+  obsolete: () => boolean,
+) {
+  if (
+    !!bytes === !!magnet ||
+    [folder, category, taskTags].some((v) => /[\r\n]/.test(v))
+  )
+    throw Error("无效的下载参数");
+  const boundary = "AniLink" + Date.now();
+  const chunks = [];
+  for (const [k, v] of Object.entries({
+    savepath: folder,
+    category: category,
+    tags: taskTags,
+    paused: String(paused),
+    stopped: String(paused),
+    ...(magnet ? { urls: magnet } : {}),
+  }))
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`,
+      ),
+    );
+  if (bytes)
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="torrents"; filename="episode.torrent"\r\nContent-Type: application/x-bittorrent\r\n\r\n`,
+      ),
+      bytes,
+      Buffer.from("\r\n"),
+    );
+  chunks.push(Buffer.from(`--${boundary}--\r\n`));
+  const payload = Buffer.concat(chunks);
+  if (!qb.cookie) await qb.login();
+  if (obsolete()) return false;
+  const response = await http.request(
+    baseUrl(qbUrl) + "/api/v2/torrents/add",
+    "POST",
+    payload.buffer.slice(
+      payload.byteOffset,
+      payload.byteOffset + payload.byteLength,
+    ),
+    {
+      "Content-Type": "multipart/form-data; boundary=" + boundary,
+      Referer: baseUrl(qbUrl),
+      Cookie: qb.cookie || "",
+    },
+  );
+  let accepted:boolean;
+  try {
+    const result = JSON.parse(response.text);
+    accepted =
+      Array.isArray(result.added_torrent_ids) &&
+      result.added_torrent_ids.length > 0 &&
+      result.failure_count === 0;
+  } catch {
+    accepted=response.text.trim()==="Ok.";
+  }
+  if (!accepted) throw Error("下载器拒绝种子：" + response.text.slice(0, 100));
+  return true;
+}

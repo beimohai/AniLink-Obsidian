@@ -127,7 +127,7 @@ AniLink.prototype.cacheRemoteVideo = async function (file) {
     const temporary = target + "." + crypto.randomUUID() + ".part";
     try {
       await this.remoteCommand(settings, ["copyto", this.remoteTarget(source), temporary]);
-      await fs.rename(temporary, target);
+      await (this.mediaOperation ? this.mediaOperation("move", temporary, target) : fs.rename(temporary, target));
     } finally {
       await fs.unlink(temporary).catch(() => { /* Copy may have failed or output may have moved. */ });
     }

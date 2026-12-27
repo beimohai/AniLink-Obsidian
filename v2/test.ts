@@ -1,3 +1,5 @@
+import { Lane } from "./scheduler";
+import { mediaOperation } from "./media";
 import { bindingState, mergeBindings, readBindings } from "./bindings";
 import { queue, progress, flush, sandbox, restore } from "./sync";
 import { Library, label, undo } from "./domain";
@@ -33,6 +35,106 @@ const write = (name: string, b: string | Buffer) =>
 const pause = (n: number) => new Promise((resolve) => setTimeout(resolve, n));
 let engine = new Engine(root, hash);
 async function test() {
+  const lane = new Lane(1);
+  const callsInOrder: number[] = [];
+  const work = (n: number) =>
+    lane.run(String(n), n, async () => {
+      callsInOrder.push(n);
+      return n;
+    });
+  await Promise.all([work(1), work(2), work(3), work(3)]);
+  assert.deepEqual(callsInOrder, [1, 3, 2]);
+  let tries = 0;
+  await lane.run(
+    "retry",
+    0,
+    async () => {
+      if (++tries === 1) throw Error("ECONNRESET");
+    },
+    1,
+  );
+  assert.equal(tries, 2);
+  const cancelled = work(4);
+  lane.close();
+  await assert.rejects(cancelled, /取消/);
+  const shortLane = new Lane(1, 10);
+  const slow = shortLane.run("a", 0, () => pause(40));
+  await assert.rejects(
+    shortLane.run("b", 0, async () => 0),
+    /排队超时/,
+  );
+  await slow;
+  const articles = await engine.call("feed", {
+    xml: '<rss xmlns:x="urn:example"><channel><item><title><![CDATA[A & B]]></title><pubDate>today</pubDate><link>magnet:?xt=test</link><x:bangumiEpisodeId>100</x:bangumiEpisodeId></item></channel></rss>',
+  });
+  assert.equal(articles[0].title, "A & B");
+  assert.equal(articles[0].url, "magnet:?xt=test");
+  assert.equal(articles[0].bangumiEpisodeId, "100");
+  assert.equal(articles[0].date, "today");
+  const a = { episode: 100, resource: "a".repeat(64) };
+  const b = { episode: 101, resource: "b".repeat(64) };
+  const plan = (...rows: (typeof a)[]) =>
+    engine.call("planFeed", { subject: 1, rows });
+  assert.deepEqual(await plan(a, a), [{ index: 0, changed: true }]);
+  assert.deepEqual(await plan(a, b), [
+    { index: 1, changed: true },
+    { index: 0, changed: false },
+  ]);
+  assert.deepEqual(await plan(a, { ...a, episode: 101 }), []);
+  const receipt = { subject: 1, hashes: ["d".repeat(40)] };
+  await engine.call("receipt", { ...receipt, episode: 100, single: true });
+  await assert.rejects(
+    engine.call("receipt", {
+      ...receipt,
+      episode: 102,
+      hashes: [...receipt.hashes, "invalid"],
+    }),
+  );
+  const worker = (
+    engine as unknown as {
+      worker: { child: import("node:child_process").ChildProcess };
+    }
+  ).worker;
+  worker.child.kill();
+  await once(worker.child, "exit");
+  assert.deepEqual(await engine.call("receipt", receipt), {
+    episode: 100,
+    single: true,
+  });
+  assert.equal(await engine.call("receipt", { ...receipt, subject: 2 }), null);
+  assert.equal(
+    await engine.call("receipt", { ...receipt, episode: 102 }),
+    null,
+  );
+  const folder = join(media, "nested");
+  mkdirSync(folder);
+  const source = join(folder, "a.tmp"),
+    dest = join(folder, "b.tmp");
+  writeFileSync(source, "original");
+  writeFileSync(dest, "existing");
+  await assert.rejects(mediaOperation(engine, root, "move", source, dest));
+  assert.equal(readFileSync(dest, "utf8"), "existing");
+  await mediaOperation(engine, root, "unlink", dest);
+  await mediaOperation(engine, root, "move", source, dest);
+  assert.equal(readFileSync(dest, "utf8"), "original");
+  await assert.rejects(mediaOperation(engine, root, "rmdir", folder), {
+    code: "ENOTEMPTY",
+  });
+  await assert.rejects(
+    engine.call("media", {
+      action: "unlink",
+      path: "nested/b.tmp",
+      stamp: "0",
+      size: 8,
+    }),
+    /changed/,
+  );
+  await assert.rejects(engine.call("media", { action: "rmdir", path: ".." }));
+  await mediaOperation(engine, root, "unlink", dest);
+  await mediaOperation(engine, root, "rmdir", folder);
+  console.log(
+    "Scheduler, feed, receipt rollback, restart and guarded media operations OK",
+  );
   const circular: Record<string, unknown> = {};
   circular.self = circular;
   await assert.rejects(engine.call("list", circular), /circular/i);

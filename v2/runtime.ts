@@ -1,3 +1,12 @@
+import { Lane } from "./scheduler";
+import {
+  type SyncHost,
+  pushChanges,
+  pullChanges,
+  resolveChanges,
+} from "./bangumi";
+import { mediaOperation } from "./media";
+import { createHash } from "node:crypto";
 import { SubjectView, webType } from "./browser";
 import { subjectUrl } from "./navigation";
 import Lab from "./main";
@@ -12,6 +21,10 @@ declare const ENGINE_HASH: string;
 declare const Base: typeof Plugin &
   (new (...args: ConstructorParameters<typeof Plugin>) => Runtime);
 declare const core: {
+  record(state: AniLinkData.State, message: string): void;
+  feedPath(show: Show): string;
+  rssEpisodeId(show: Show, article: Article): number | null | undefined;
+  queueJob(state: AniLinkData.State, job: AniLinkData.Job): unknown;
   defaults(): AniLinkData.State;
   newShow(
     subject: AniLinkData.BangumiSubject,
@@ -19,7 +32,27 @@ declare const core: {
   ): AniLinkData.Show;
   localMediaIdentity(info: import("node:fs").Stats): string;
 };
-interface Runtime extends Plugin {
+type Show = AniLinkData.Show;
+type Article = AniLinkData.Article;
+type Candidate = { article: Article; key: string; ep: AniLinkData.Episode };
+interface Runtime extends Plugin, SyncHost {
+  importPolicy?: string;
+  qb(): {
+    setRule(s: Show): Promise<unknown>;
+    call(endpoint: string, params: Record<string, string>): Promise<unknown>;
+  };
+  queueTaggedRssEpisodes(show: Show): Promise<void>;
+  pullAccount(): Promise<number>;
+  refresh(manual: boolean): Promise<void>;
+  fetchFeed(url: string): Promise<Article[]>;
+  downloadRelease(
+    s: Show,
+    article: Article,
+    manual: boolean,
+    episodeId?: number,
+    expected?: AniLinkData.Subscription,
+  ): Promise<string | undefined>;
+  background(key: string, run: () => Promise<unknown>): Promise<unknown>;
   state: AniLinkData.State;
   openWebsite(value: string): Promise<void>;
   persist(): Promise<void>;
@@ -118,6 +151,242 @@ class Desktop extends (Base as new (
     );
     return migrate(raw, JSON.parse(meta), this.dir);
   }
+  private readonly subscriptions = new Lane(3, 600000);
+  private readonly reads = new Lane(4);
+  private readonly submissions = new Lane(1);
+  private pushTask?: Promise<void>;
+  private pullTask?: Promise<number>;
+  private retryTimer?: number;
+  readonly managedSubmission = true;
+  private readonly submitted = new Map<string, number>();
+  sync() {
+    if (this.pushTask) return this.pushTask;
+    window.clearTimeout(this.retryTimer);
+    this.pushTask = pushChanges(this, (delay) => {
+      if (this.disposed) return;
+      this.retryTimer = window.setTimeout(() => {
+        if (!this.disposed) void this.background("重试推送", () => this.sync());
+      }, delay);
+      (this.retryTimer as unknown as NodeJS.Timeout).unref?.();
+    }).finally(() => {
+      this.pushTask = undefined;
+      if (!this.disposed) this.redraw();
+    });
+    return this.pushTask;
+  }
+  pullAccount() {
+    const full = this.importPolicy === "remote";
+    return (this.pullTask ??= pullChanges(this, core, full).finally(() => {
+      this.pullTask = undefined;
+    }));
+  }
+  resolveConflict(s: Show, remote: boolean) {
+    return resolveChanges(this, core, s, remote);
+  }
+  fetchFeed(url: string) {
+    return this.reads.run(url, 0, () => super.fetchFeed(url), 1);
+  }
+  async refreshActiveFeeds() {
+    let errors = 0;
+    const active = this.state.shows.filter(
+      (s) => s.subscription?.enabled && s.subscription.feed,
+    );
+    await Promise.all(
+      active.map(async (show) => {
+        const sub = show.subscription;
+        const feed = sub.feed;
+        const current = () =>
+          !this.disposed &&
+          sub.enabled &&
+          show.subscription === sub &&
+          sub.feed === feed &&
+          this.state.shows.includes(show);
+        const report = (what: string, e: unknown) => {
+          if (!current()) return;
+          errors++;
+          core.record(
+            this.state,
+            show.title +
+              " · RSS " +
+              what +
+              "失败：" +
+              (e instanceof Error ? e.message : String(e)),
+          );
+        };
+        await this.subscriptions
+          .run(String(show.id), 0, async () => {
+            if (!current()) return;
+            if (
+              (sub.backend ||
+                this.state.settings.defaultBackend ||
+                "native") === "native"
+            ) {
+              try {
+                await this.queueTaggedRssEpisodes(show);
+              } catch (e) {
+                report("检查", e);
+              }
+              if (!current()) return;
+              await this.qb().setRule(show);
+            }
+            if (current())
+              await this.qb().call("rss/refreshItem", {
+                itemPath: core.feedPath(show),
+              });
+          })
+          .catch((e) => report("刷新", e));
+      }),
+    );
+    return errors;
+  }
+  async parseNativeFeed(xml: string) {
+    if (!this.engine) return;
+    try {
+      return await this.engine.call("feed", { xml });
+    } catch {
+      return undefined;
+    } // DOM parser retains compatibility with unusual XML.
+  }
+  async planFeed(show: Show, candidates: Candidate[]) {
+    if (!this.engine) return candidates;
+    const rows = candidates.map((c) => ({
+      episode: c.ep.id,
+      resource: createHash("sha256").update(c.key).digest("hex"),
+    }));
+    try {
+      const order = await this.engine.call("planFeed", {
+        subject: show.id,
+        rows,
+      });
+      return order.map((item) => candidates[item.index]);
+    } catch (e) {
+      console.warn("AniLink Lab RSS", e);
+      return candidates;
+    }
+  }
+  async taskFiles(
+    show: Show,
+    hash: string,
+    videos: AniLinkData.TorrentFile[],
+    save = false,
+  ) {
+    if (!this.engine || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash)) return;
+    const history = (show.torrentBindings ??= {}) as Record<
+      string,
+      { id: number; size: number; manual?: boolean }
+    >;
+    const key = (i: number) => hash.toLowerCase() + ":" + i;
+    const rows = videos.flatMap((f) => {
+      const record = history[key(f.index)];
+      if (!f.size || !record?.id || record.size !== f.size) return [];
+      return [
+        {
+          index: f.index,
+          episode: record.id,
+          size: f.size,
+          manual: !!record.manual,
+        },
+      ];
+    });
+    if (save ? !rows.length : rows.length === videos.length) return;
+    try {
+      const result = await this.engine.call("coordinates", {
+        subject: show.id,
+        hash,
+        rows: save ? rows : undefined,
+      });
+      if (save || this.disposed) return;
+      const sizes = new Map(videos.map((f) => [f.index, f.size]));
+      for (const r of result) {
+        if (
+          sizes.get(r.index) !== r.size ||
+          !show.episodes.some((e) => e.id === r.episode)
+        )
+          continue;
+        history[key(r.index)] ??= {
+          id: r.episode,
+          size: r.size,
+          manual: r.manual,
+        };
+      }
+    } catch (e) {
+      console.warn("AniLink Lab 分集坐标", e);
+    }
+  }
+  async taskReceipt(
+    subject: number,
+    values: string[],
+    episode?: number,
+    single?: boolean,
+  ) {
+    const hashes = values.filter(
+      (h) => /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(h) && !/^0+$/.test(h),
+    );
+    if (!this.engine || !hashes.length) return;
+    try {
+      return await this.engine.call("receipt", {
+        subject,
+        hashes,
+        episode,
+        single,
+      });
+    } catch (e) {
+      console.warn("AniLink Lab 任务记录", e);
+      return;
+    }
+  }
+  async downloadRelease(
+    s: Show,
+    article: Article,
+    manual = false,
+    episodeId?: number,
+    expected?: AniLinkData.Subscription,
+  ) {
+    const explicit = core.rssEpisodeId(s, article);
+    if (explicit === null || (explicit !== undefined && explicit !== episodeId))
+      throw Error("来源标注的分集与选定分集不一致");
+    const key = JSON.stringify([
+      s.id,
+      episodeId,
+      article.url,
+      article.bangumiEpisodeId,
+      article.link,
+      article.id,
+      manual,
+    ]);
+    const folder = await this.submissions.run(key, manual ? 1 : 0, async () => {
+      if (this.disposed) return;
+      // qBittorrent can acknowledge a submission before torrents/info sees it.
+      const resource = createHash("sha256")
+        .update(JSON.stringify([s.id, episodeId, article.url]))
+        .digest("hex");
+      const now = Date.now();
+      for (const [id, until] of this.submitted)
+        if (until <= now) this.submitted.delete(id);
+      if (this.submitted.has(resource)) {
+        if (manual) throw Error("此资源已在下载队列");
+        return;
+      }
+      const result = await super.downloadRelease(
+        s,
+        article,
+        manual,
+        episodeId,
+        expected,
+      );
+      if (result) this.submitted.set(resource, Date.now() + 10000);
+      return result;
+    });
+    if (folder && manual && !this.disposed) await this.refresh(false);
+    return folder;
+  }
+  mediaOperation(
+    action: Parameters<typeof mediaOperation>[2],
+    path: string,
+    target?: string,
+  ) {
+    return mediaOperation(this.engine, this.dir, action, path, target);
+  }
   private opening = new Map<string, Promise<void>>();
   async openWebsite(value: string) {
     const url = subjectUrl(value);
@@ -183,6 +452,12 @@ class Desktop extends (Base as new (
           await require("electron").shell.openExternal(url);
         }),
     );
+    this.register(() => {
+      this.subscriptions.close();
+      this.submissions.close();
+      this.reads.close();
+      window.clearTimeout(this.retryTimer);
+    });
     await super.onload();
     if (this.engine) {
       const library = (this.state.labV1 ??= { settings: {}, shows: [] });

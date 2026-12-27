@@ -386,7 +386,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
       visited.add(folder);
       let entries;
       try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
+        entries = this.mediaOperation ? await this.mediaOperation("entries", dir) : await fs.readdir(dir, { withFileTypes: true });
       } catch {
         return;
       }
@@ -887,7 +887,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
           }
           if (file.remotePath) await this.deleteRemoteMedia(file);
           for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean))
-            await fs.unlink(target).catch((err) => {
+            await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)).catch((err) => {
               if (err.code !== "ENOENT") throw err;
             });
           if (file.taskTitle && !show.blockedTitles.includes(file.taskTitle))
@@ -1423,7 +1423,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
       this.danmakuResetPaths?.delete(target);
     }
     if (!prepared && changed && file.danmakuPath === target && target.endsWith(".anilink.xml")) {
-      await fs.unlink(target).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
+      await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
       delete file.danmakuPath;
       delete file.danmakuOptions;
     }

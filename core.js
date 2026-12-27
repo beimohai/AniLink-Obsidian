@@ -398,6 +398,68 @@ class QBittorrent {
     return this.call("torrents/delete", { hashes: hash, deleteFiles: "true" });
   }
 }
+async function submitDownload(http, qb, qbUrl, folder, category, taskTags, paused, magnet, bytes, obsolete) {
+  if (!!bytes === !!magnet || [folder, category, taskTags].some((v) => /[\r\n]/.test(v)))
+    throw Error("\u65E0\u6548\u7684\u4E0B\u8F7D\u53C2\u6570");
+  const boundary = "AniLink" + Date.now();
+  const chunks = [];
+  for (const [k, v] of Object.entries({
+    savepath: folder,
+    category,
+    tags: taskTags,
+    paused: String(paused),
+    stopped: String(paused),
+    ...magnet ? { urls: magnet } : {}
+  }))
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r
+Content-Disposition: form-data; name="${k}"\r
+\r
+${v}\r
+`
+      )
+    );
+  if (bytes)
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r
+Content-Disposition: form-data; name="torrents"; filename="episode.torrent"\r
+Content-Type: application/x-bittorrent\r
+\r
+`
+      ),
+      bytes,
+      Buffer.from("\r\n")
+    );
+  chunks.push(Buffer.from(`--${boundary}--\r
+`));
+  const payload = Buffer.concat(chunks);
+  if (!qb.cookie) await qb.login();
+  if (obsolete()) return false;
+  const response = await http.request(
+    baseUrl(qbUrl) + "/api/v2/torrents/add",
+    "POST",
+    payload.buffer.slice(
+      payload.byteOffset,
+      payload.byteOffset + payload.byteLength
+    ),
+    {
+      "Content-Type": "multipart/form-data; boundary=" + boundary,
+      Referer: baseUrl(qbUrl),
+      Cookie: qb.cookie || ""
+    }
+  );
+  let accepted;
+  try {
+    const result = JSON.parse(response.text);
+    accepted = Array.isArray(result.added_torrent_ids) && result.added_torrent_ids.length > 0 && result.failure_count === 0;
+  } catch {
+    accepted = response.text.trim() === "Ok.";
+  }
+  if (!accepted) throw Error("\u4E0B\u8F7D\u5668\u62D2\u7EDD\u79CD\u5B50\uFF1A" + response.text.slice(0, 100));
+  return true;
+}
 // END GENERATED SHARED TS
 // Standalone Node tests have no window; the Obsidian bundle uses its SDK Platform.
 const { Platform } = typeof window === "undefined" ? { Platform: { isDesktop: true } } : /** @type {typeof import('obsidian')} */ (require("obsidian"));
@@ -1382,6 +1444,7 @@ module.exports = {
   },
   singleMain, singleFeature, singleTarget, resolveEpisode,
   episodeDownloadTag,
+  submitDownload,
   rssTorrentHash,
   rssEpisodeId,
   mediaPathKey,
