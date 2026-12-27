@@ -363,12 +363,6 @@ Dashboard.prototype.renderCards = function (cards) {
   } finally {
     this.p.state.shows = original;
   }
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const s = original.find((s) => s.id === Number(card.dataset.showId));
-    if (!s) continue;
-    const badge = card.querySelector(".al-unwatched-badge");
-    if (badge) badge.textContent = `${readyEpisodes(s).length} 集待看`;
-  }
 };
 Dashboard.prototype.applyShelfControls = function () {
   const root = this.contentEl,

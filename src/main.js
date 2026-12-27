@@ -339,6 +339,8 @@ class Dashboard extends ItemView {
         });
       };
     }
+    const today = C.japanBroadcastDate();
+    this.contentEl.classList.toggle("al-hide-original", this.p.state.settings.showOriginalName === false);
     for (const s of list.slice(start,end)) {
       const card = cards.createEl("button", {
         cls: "al-card" + (this.selected === s.id ? " al-selected" : ""),
@@ -373,28 +375,44 @@ class Dashboard extends ItemView {
           }
         };
       } else card.createDiv({ text: "番", cls: "al-cover-placeholder" });
+      const show = s;
       const meta = card.createDiv();
-      meta.createEl("strong", { text: s.title });
-      const eps = s.episodes.filter((e) => e.type === 0),
-        watched = eps.filter((e) => e.watched).length;
+      const episodes = show.episodes.filter((e) => e.type === 0);
+      const watched = episodes.filter((e) => e.watched).length;
+      const update = shelfUpdate(show, today);
+      const date = C.formatDate(update.date, this.p.state.settings.dateFormat);
+      const dateLabel = date ? date + " " + update.label : "";
+      meta.createEl("strong", { text: show.title });
+      if (this.p.state.settings.showOriginalName !== false && show.name && show.name !== show.title)
+        meta.createEl("p", { text: show.name, cls: "al-original-name" });
+      const summary = meta.createEl("p", {
+        text: `${C.STATUS[show.status]} · ${watched}/${show.total || episodes.length || "待定"}集`,
+        cls: "al-card-summary",
+      });
+      if (dateLabel)
+        summary.createSpan({
+          text: " · " + dateLabel,
+          cls: "al-update-date",
+        });
       meta.createEl("p", {
-        text: `${C.STATUS[s.status]} · ${watched}/${s.total || eps.length || "待定"}集`,
-        cls: "al-muted",
-      });
-      const ready = eps.filter(
-        (e) =>
-          !e.watched &&
-          e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-      ).length;
-      meta.createEl("span", {
-        text: ready
-          ? `${ready} 集待看`
-          : s.subscription.enabled
+        text: show.subscription.feed
+          ? show.subscription.enabled
             ? "订阅中"
-            : "未启用订阅",
-        cls: ready ? "al-pill" : "al-muted",
+            : "已暂停"
+          : "未订阅",
+        cls: "al-subscription-caption",
       });
-      if (s.demo) meta.createEl("span", { text: " 演练", cls: "al-muted" });
+      meta.createEl("progress", {
+        attr: {
+          value: String(watched),
+          max: String(show.total || episodes.length || 1),
+          "aria-label": "观看进度",
+        },
+      });
+      const ready = readyEpisodes(show);
+      const hasMain = ready.some((episode) => episode.type === 0);
+      if (hasMain) card.createSpan({ text: String(ready.length) + " 集待看", cls: "al-unwatched-badge" });
+      card.toggleClass("al-has-unwatched", hasMain);
     }
     spacer(remaining);
     if (virtual) cards.scrollTop = top;

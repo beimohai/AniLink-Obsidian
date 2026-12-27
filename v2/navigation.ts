@@ -16,6 +16,7 @@ export function subjectUrl(value: unknown) {
           /^\/subject\/\d+\/?$/.test(url.pathname)
     )
       return url;
+    return undefined;
   } catch {
     return;
   }

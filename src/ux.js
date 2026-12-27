@@ -849,19 +849,6 @@ Dashboard.prototype.renderInlineSubscription = function (el, show) {
     line.append(group, state);
   }
 };
-const relocatedCardStatus = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  relocatedCardStatus.call(this, cards);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const status = card.querySelector("div > span.al-muted");
-    const summary = card.querySelector("div > p.al-muted");
-    if (status && summary) {
-      status.textContent = status.textContent.replace("未启用订阅", "未订阅");
-      summary.appendChild(status);
-      summary.addClass("al-card-summary");
-    }
-  }
-};
 AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
   const files = (episode.files || []).filter(
     (f) => f.progress === 1 && f.localExists !== false,
@@ -939,51 +926,6 @@ AniLink.prototype.logsModal = function () {
       row.createEl("p", { text: log.message });
     }
   }).open();
-};
-const finalCards = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  finalCards.call(this, cards);
-  this.contentEl.classList.toggle("al-hide-original", this.p.state.settings.showOriginalName === false);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const show = this.p.state.shows.find(
-      (s) => String(s.id) === card.dataset.showId,
-    );
-    const meta = card.querySelector(":scope > div:not(.al-cover-placeholder)");
-    if (!show || !meta) continue;
-    const episodes = show.episodes.filter((e) => e.type === 0);
-    const watched = episodes.filter((e) => e.watched).length;
-    const update = shelfUpdate(show, C.japanBroadcastDate());
-    const date = C.formatDate(update.date, this.p.state.settings.dateFormat);
-    const dateLabel = date ? date + " " + update.label : "";
-    meta.empty();
-    meta.createEl("strong", { text: show.title });
-    if (this.p.state.settings.showOriginalName !== false && show.name && show.name !== show.title)
-      meta.createEl("p", { text: show.name, cls: "al-original-name" });
-    const summary = meta.createEl("p", {
-      text: `${C.STATUS[show.status]} · ${watched}/${show.total || episodes.length || "待定"}集`,
-      cls: "al-card-summary",
-    });
-    if (dateLabel)
-      summary.createSpan({
-        text: " · " + dateLabel,
-        cls: "al-update-date",
-      });
-    meta.createEl("p", {
-      text: show.subscription.feed
-        ? show.subscription.enabled
-          ? "订阅中"
-          : "已暂停"
-        : "未订阅",
-      cls: "al-subscription-caption",
-    });
-    meta.createEl("progress", {
-      attr: {
-        value: String(watched),
-        max: String(show.total || episodes.length || 1),
-        "aria-label": "观看进度",
-      },
-    });
-  }
 };
 Dashboard.prototype.bindRefreshAction = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");

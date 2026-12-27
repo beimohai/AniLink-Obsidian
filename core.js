@@ -85,6 +85,7 @@ function rssTorrentHash(value) {
       ) || url.pathname.match(
         /^\/Home\/Episode\/([a-f0-9]{40})\/?$/i
       ))?.[1].toLowerCase();
+    return void 0;
   } catch {
     return void 0;
   }

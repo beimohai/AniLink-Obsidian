@@ -27,20 +27,25 @@ import { Engine } from "./engine";
 import type { Library } from "./domain";
 
 declare const ENGINE_HASH: string;
-declare const Base: typeof Plugin &
-  (new (...args: ConstructorParameters<typeof Plugin>) => Runtime);
-declare const core: {
-  record(state: AniLinkData.State, message: string): void;
-  feedPath(show: Show): string;
-  rssEpisodeId(show: Show, article: Article): number | null | undefined;
-  queueJob(state: AniLinkData.State, job: AniLinkData.Job): unknown;
-  defaults(): AniLinkData.State;
-  newShow(
-    subject: AniLinkData.BangumiSubject,
-    episodes: unknown[],
-  ): AniLinkData.Show;
-  localMediaIdentity(info: import("node:fs").Stats): string;
-};
+const {
+  Base,
+  core,
+}: {
+  Base: typeof Plugin &
+    (new (...args: ConstructorParameters<typeof Plugin>) => Runtime);
+  core: {
+    record(state: AniLinkData.State, message: string): void;
+    feedPath(show: Show): string;
+    rssEpisodeId(show: Show, article: Article): number | null | undefined;
+    queueJob(state: AniLinkData.State, job: AniLinkData.Job): unknown;
+    defaults(): AniLinkData.State;
+    newShow(
+      subject: AniLinkData.BangumiSubject,
+      episodes: unknown[],
+    ): AniLinkData.Show;
+    localMediaIdentity(info: import("node:fs").Stats): string;
+  };
+} = require("anilink:legacy");
 type Show = AniLinkData.Show;
 type Article = AniLinkData.Article;
 type Candidate = { article: Article; key: string; ep: AniLinkData.Episode };

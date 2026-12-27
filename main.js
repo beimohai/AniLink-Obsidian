@@ -148,6 +148,7 @@ function rssTorrentHash(value) {
       ) || url.pathname.match(
         /^\/Home\/Episode\/([a-f0-9]{40})\/?$/i
       ))?.[1].toLowerCase();
+    return void 0;
   } catch {
     return void 0;
   }
@@ -1883,6 +1884,8 @@ class Dashboard extends ItemView {
         });
       };
     }
+    const today = C.japanBroadcastDate();
+    this.contentEl.classList.toggle("al-hide-original", this.p.state.settings.showOriginalName === false);
     for (const s of list.slice(start,end)) {
       const card = cards.createEl("button", {
         cls: "al-card" + (this.selected === s.id ? " al-selected" : ""),
@@ -1917,28 +1920,44 @@ class Dashboard extends ItemView {
           }
         };
       } else card.createDiv({ text: "番", cls: "al-cover-placeholder" });
+      const show = s;
       const meta = card.createDiv();
-      meta.createEl("strong", { text: s.title });
-      const eps = s.episodes.filter((e) => e.type === 0),
-        watched = eps.filter((e) => e.watched).length;
+      const episodes = show.episodes.filter((e) => e.type === 0);
+      const watched = episodes.filter((e) => e.watched).length;
+      const update = shelfUpdate(show, today);
+      const date = C.formatDate(update.date, this.p.state.settings.dateFormat);
+      const dateLabel = date ? date + " " + update.label : "";
+      meta.createEl("strong", { text: show.title });
+      if (this.p.state.settings.showOriginalName !== false && show.name && show.name !== show.title)
+        meta.createEl("p", { text: show.name, cls: "al-original-name" });
+      const summary = meta.createEl("p", {
+        text: `${C.STATUS[show.status]} · ${watched}/${show.total || episodes.length || "待定"}集`,
+        cls: "al-card-summary",
+      });
+      if (dateLabel)
+        summary.createSpan({
+          text: " · " + dateLabel,
+          cls: "al-update-date",
+        });
       meta.createEl("p", {
-        text: `${C.STATUS[s.status]} · ${watched}/${s.total || eps.length || "待定"}集`,
-        cls: "al-muted",
-      });
-      const ready = eps.filter(
-        (e) =>
-          !e.watched &&
-          e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-      ).length;
-      meta.createEl("span", {
-        text: ready
-          ? `${ready} 集待看`
-          : s.subscription.enabled
+        text: show.subscription.feed
+          ? show.subscription.enabled
             ? "订阅中"
-            : "未启用订阅",
-        cls: ready ? "al-pill" : "al-muted",
+            : "已暂停"
+          : "未订阅",
+        cls: "al-subscription-caption",
       });
-      if (s.demo) meta.createEl("span", { text: " 演练", cls: "al-muted" });
+      meta.createEl("progress", {
+        attr: {
+          value: String(watched),
+          max: String(show.total || episodes.length || 1),
+          "aria-label": "观看进度",
+        },
+      });
+      const ready = readyEpisodes(show);
+      const hasMain = ready.some((episode) => episode.type === 0);
+      if (hasMain) card.createSpan({ text: String(ready.length) + " 集待看", cls: "al-unwatched-badge" });
+      card.toggleClass("al-has-unwatched", hasMain);
     }
     spacer(remaining);
     if (virtual) cards.scrollTop = top;
@@ -4536,33 +4555,6 @@ Dashboard.prototype.renderWithScroll = function () {
   if (a) a.scrollTop = left;
   if (b) b.scrollTop = right;
 };
-const priorCards = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  priorCards.call(this, cards);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const id = Number(card.dataset.showId),
-      s = this.p.state.shows.find((s) => s.id === id);
-    if (!s) continue;
-    const meta = card.querySelector("div:last-child");
-    if (!meta) continue;
-    meta.createEl("p", { text: s.name || "", cls: "al-original-name" });
-    const eps = s.episodes.filter((e) => e.type === 0),
-      count = eps.filter((e) => e.watched).length,
-      total = s.total || eps.length;
-    const progress = meta.createEl("progress", {
-      attr: { max: Math.max(1, total), value: count },
-    });
-    progress.setAttribute("aria-label", `已看 ${count} / ${total} 集`);
-    const ready = eps.filter(
-      (e) =>
-        !e.watched &&
-        e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-    ).length;
-    if (ready)
-      card.createSpan({ text: String(ready), cls: "al-unwatched-badge" });
-    card.toggleClass("al-has-unwatched", !!ready);
-  }
-};
 
 /*
  * AniLink-Obsidian
@@ -5272,12 +5264,6 @@ Dashboard.prototype.renderCards = function (cards) {
     cardControl.call(this, cards);
   } finally {
     this.p.state.shows = original;
-  }
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const s = original.find((s) => s.id === Number(card.dataset.showId));
-    if (!s) continue;
-    const badge = card.querySelector(".al-unwatched-badge");
-    if (badge) badge.textContent = `${readyEpisodes(s).length} 集待看`;
   }
 };
 Dashboard.prototype.applyShelfControls = function () {
@@ -7222,19 +7208,6 @@ Dashboard.prototype.renderInlineSubscription = function (el, show) {
     line.append(group, state);
   }
 };
-const relocatedCardStatus = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  relocatedCardStatus.call(this, cards);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const status = card.querySelector("div > span.al-muted");
-    const summary = card.querySelector("div > p.al-muted");
-    if (status && summary) {
-      status.textContent = status.textContent.replace("未启用订阅", "未订阅");
-      summary.appendChild(status);
-      summary.addClass("al-card-summary");
-    }
-  }
-};
 AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
   const files = (episode.files || []).filter(
     (f) => f.progress === 1 && f.localExists !== false,
@@ -7312,51 +7285,6 @@ AniLink.prototype.logsModal = function () {
       row.createEl("p", { text: log.message });
     }
   }).open();
-};
-const finalCards = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  finalCards.call(this, cards);
-  this.contentEl.classList.toggle("al-hide-original", this.p.state.settings.showOriginalName === false);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const show = this.p.state.shows.find(
-      (s) => String(s.id) === card.dataset.showId,
-    );
-    const meta = card.querySelector(":scope > div:not(.al-cover-placeholder)");
-    if (!show || !meta) continue;
-    const episodes = show.episodes.filter((e) => e.type === 0);
-    const watched = episodes.filter((e) => e.watched).length;
-    const update = shelfUpdate(show, C.japanBroadcastDate());
-    const date = C.formatDate(update.date, this.p.state.settings.dateFormat);
-    const dateLabel = date ? date + " " + update.label : "";
-    meta.empty();
-    meta.createEl("strong", { text: show.title });
-    if (this.p.state.settings.showOriginalName !== false && show.name && show.name !== show.title)
-      meta.createEl("p", { text: show.name, cls: "al-original-name" });
-    const summary = meta.createEl("p", {
-      text: `${C.STATUS[show.status]} · ${watched}/${show.total || episodes.length || "待定"}集`,
-      cls: "al-card-summary",
-    });
-    if (dateLabel)
-      summary.createSpan({
-        text: " · " + dateLabel,
-        cls: "al-update-date",
-      });
-    meta.createEl("p", {
-      text: show.subscription.feed
-        ? show.subscription.enabled
-          ? "订阅中"
-          : "已暂停"
-        : "未订阅",
-      cls: "al-subscription-caption",
-    });
-    meta.createEl("progress", {
-      attr: {
-        value: String(watched),
-        max: String(show.total || episodes.length || 1),
-        "aria-label": "观看进度",
-      },
-    });
-  }
 };
 Dashboard.prototype.bindRefreshAction = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");

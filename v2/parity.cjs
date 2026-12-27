@@ -3,6 +3,10 @@ const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
 const read = (name) => fs.readFileSync(name, "utf8").replace(/\r\n?/g, "\n");
 const program = read("lab-dist/main.js");
+assert.doesNotMatch(
+  program,
+  /\b(?:Dashboard|AniLink|Connections)\.prototype\.\w+\s*=[^=]/,
+);
 const css = read("lab-dist/styles.css");
 assert.equal(
   css
@@ -13,7 +17,7 @@ assert.equal(
   read("styles.css").trim(),
 );
 for (const text of [
-  'const VIEW = "anilink-lab-dashboard"',
+  '"anilink-lab-dashboard"',
   "persist:anilink-lab-login",
   '"AniLinkLab"',
   "AniLinkLab-downloads.lnk",
@@ -40,6 +44,10 @@ require("esbuild").buildSync({
 const suites = [];
 for (const name of ["quarter", "mobile", "mobile-capabilities"]) {
   const suite = scope(read("tests/" + name + ".test.js"))
+    .replace(
+      "module.exports.sharedSettings = Connections;",
+      "const {Connections, Dashboard, MobileDashboard}=require_legacy();module.exports.sharedSettings = Connections;",
+    )
     .replaceAll("../main.js", "../lab-dist/main.js")
     .replaceAll('"../main"', '"../lab-dist/main.js"')
     .replaceAll("../core.js", "./lab-core.cjs")

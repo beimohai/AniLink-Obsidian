@@ -15,7 +15,7 @@ const manifest = {
   ...require("../manifest.json"),
   id: "anilink-lab",
   name: "AniLink 2.0 · 测试版",
-  version: "2.0.0-alpha.8",
+  version: "2.0.0-alpha.9",
   description: "完整追番中心、独立设置与 Rust 媒体引擎。",
   isDesktopOnly: false,
 };
@@ -66,26 +66,44 @@ fs.writeFileSync(
     "\n" +
     fs.readFileSync("v2/styles.css", "utf8"),
 );
-const wrapper = esbuild.buildSync({
-  entryPoints: ["v2/runtime.ts"],
-  platform: "node",
-  format: "cjs",
-  bundle: true,
-  target: "node20",
-  external: ["obsidian","electron"],
-  write: false,
-  define: { ENGINE_HASH: JSON.stringify(hash) },
-}).outputFiles[0].text;
-// The mobile entry point never loads a Node module or the desktop worker.
-const bundle =
-  legacy +
-  "\nif(Platform.isDesktop){((Base,core)=>{\n" +
-  wrapper +
-  "\n})(module.exports,C); }\n";
-fs.writeFileSync(dir + "/main.js", bundle);
-esbuild.buildSync({
-  entryPoints: ["v2/test.ts"],
-  platform: "node",
-  bundle: true,
-  outfile: "test-results/lab.cjs",
+const compatibility = require("./classes.cjs")(legacy);
+async function build() {
+  await esbuild.build({
+    entryPoints: ["v2/entry.cjs"],
+    platform: "node",
+    format: "cjs",
+    bundle: true,
+    target: "node20",
+    outfile: dir + "/main.js",
+    external: ["obsidian", "electron"],
+    define: { ENGINE_HASH: JSON.stringify(hash) },
+    plugins: [
+      {
+        name: "legacy-adapter",
+        setup(api) {
+          api.onResolve({ filter: /^anilink:legacy$/ }, () => ({
+            path: "legacy",
+            namespace: "compat",
+          }));
+          api.onLoad({ filter: /.*/, namespace: "compat" }, () => ({
+            contents:
+              compatibility +
+              "\nmodule.exports={Base:module.exports,core:C,Connections,Dashboard,MobileDashboard};",
+            loader: "js",
+            resolveDir: process.cwd(),
+          }));
+        },
+      },
+    ],
+  });
+  esbuild.buildSync({
+    entryPoints: ["v2/test.ts"],
+    platform: "node",
+    bundle: true,
+    outfile: "test-results/lab.cjs",
+  });
+}
+build().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
 });

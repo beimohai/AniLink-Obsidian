@@ -24,7 +24,12 @@ jobs:
         run: brew install ffmpeg
       - run: npm ci
       - run: npm run lab:test
+      - run: npm test
+      - run: npm run lint
+      - run: npm run check
+      - run: npm run lab:package
       - uses: actions/upload-artifact@v4
         with:
           name: anilink-lab-${{ runner.os }}-${{ runner.arch }}
-          path: lab-dist/
+          path: test-results/packages/
+          if-no-files-found: error
