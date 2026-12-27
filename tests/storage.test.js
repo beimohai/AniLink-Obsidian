@@ -174,3 +174,23 @@ test("external progress merge retains a concurrent local rating", async (t) => {
   assert.equal(f.p.state.shows[0].rate, 8);
   assert.equal(f.p.state.shows[0].episodes[0].watched, true);
 });
+
+test("remote progress keeps collection retries and partial payload intact", async (t) => {
+  const f = await fixture(t, { storage: "vault", state: state() });
+  await f.p.onload();
+  const local = f.p.state;
+  const job = C.queueJob(local, { key: "collection:42", kind: "collection", showId: 42, payload: { type: local.shows[0].status } });
+  job.attempts = 3;
+  job.error = "offline";
+  const episode = C.queueJob(local, { key: "episode:100", kind: "episode", showId: 42, episodeId: 100, payload: { type: 0 } });
+  const incoming = structuredClone(f.get());
+  incoming.state.shows[0].episodes[0].watched = true;
+  incoming.records = M.capture(incoming.records, M.project(local), M.project(incoming.state), "b".repeat(32));
+  f.set(incoming);
+  await f.p.onExternalSettingsChange();
+  assert.equal(job.attempts, 3);
+  assert.equal(job.error, "offline");
+  assert.deepEqual(Object.keys(job.payload), ["type"]);
+  assert.equal(episode.payload.type, 2);
+  assert.equal(episode.revision, 2);
+});

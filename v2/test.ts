@@ -33,6 +33,10 @@ const write = (name: string, b: string | Buffer) =>
 const pause = (n: number) => new Promise((resolve) => setTimeout(resolve, n));
 let engine = new Engine(root, hash);
 async function test() {
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  await assert.rejects(engine.call("list", circular), /circular/i);
+  assert.deepEqual(await engine.call("bindings", {}), []);
   const show: Show = {
     id: 10,
     title: "Test",
@@ -97,6 +101,15 @@ async function test() {
     '"/></item></channel></rss>';
   assert.equal(await ingest(engine, show, feed), 1);
   assert.equal(await ingest(engine, show, feed), 0);
+  write("pack.torrent", torrent);
+  await assert.rejects(
+    engine.call("verifyTask", {
+      torrent: "pack.torrent",
+      paths: ["foo.mkv"],
+      jobs: [{ hash: h, index: 0, episode: 99 }],
+    }),
+    /incomplete task coordinates/,
+  );
   // A feed association cannot claim file zero of a multi-file torrent.
   assert.equal(
     await engine.call("enqueue", { episode: 2, hash: h, index: 0 }),
@@ -108,7 +121,14 @@ async function test() {
   );
   const job = { episode: 1, hash: h, index: 1 };
   await engine.call("enqueue", job);
-  write("pack.torrent", torrent);
+  assert.equal(
+    await engine.call("enqueue", {
+      hash: h.toUpperCase(),
+      index: 1,
+      episode: 1,
+    }),
+    0,
+  );
   write("foo.mkv", "ab");
   write("bar.mkv", "qyz");
   const task = { torrent: "pack.torrent", paths: ["foo.mkv", "bar.mkv"] };
@@ -243,7 +263,9 @@ async function test() {
   const server = createServer((req, res) => {
     const url = req.url || "";
     if (url.startsWith("/api/v2/torrents/info?hashes=" + h))
-      res.end(JSON.stringify(posts ? [{ hash: h, progress: 1 }] : []));
+      res.end(
+        JSON.stringify(posts ? [{ hash: h.toUpperCase(), progress: 1 }] : []),
+      );
     else if (url === "/api/v2/torrents/add" && req.method === "POST") {
       const chunks: Buffer[] = [];
       req.on("data", (x) => chunks.push(x));
@@ -283,7 +305,13 @@ async function test() {
     copyFileSync(join(media, file), join(other, "media", file));
   writeFileSync(
     join(other, "media", "auto.task.json"),
-    JSON.stringify({ ...task, jobs: [job, { episode: 2, index: 0, hash: h }] }),
+    JSON.stringify({
+      ...task,
+      jobs: [
+        { ...job, hash: h.toUpperCase() },
+        { episode: 2, index: 0, hash: h },
+      ],
+    }),
   );
   writeFileSync(
     join(other, "data.json"),

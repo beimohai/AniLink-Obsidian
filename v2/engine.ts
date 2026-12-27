@@ -84,6 +84,7 @@ export class Engine {
     if (this.stopped) return Promise.reject(Error("引擎已停止"));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
+      const line = JSON.stringify({ ...args, id, op }) + "\n";
       const timer = setTimeout(() => this.close(Error("引擎超时")), 120000);
       this.pending.set(id, {
         done: (v) => {
@@ -95,7 +96,13 @@ export class Engine {
           reject(e);
         },
       });
-      this.child.stdin.write(JSON.stringify({ ...args, id, op }) + "\n");
+      try {
+        this.child.stdin.write(line);
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(error);
+      }
     });
   }
   close(e = Error("已停止")) {

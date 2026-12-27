@@ -11,8 +11,17 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
         return Ok(true);
     };
     let jobs = task["jobs"].as_array().ok_or("jobs")?;
-    let hash = jobs[0]["hash"].as_str().ok_or("hash")?;
-    if jobs.iter().any(|j| j["hash"] != hash) {
+    let canonical = jobs
+        .first()
+        .and_then(|j| j["hash"].as_str())
+        .ok_or("hash")?
+        .to_ascii_lowercase();
+    let hash = canonical.as_str();
+    if jobs.iter().any(|j| {
+        !j["hash"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+    }) {
         return Err("mixed task hashes".into());
     }
     let api = format!("http://127.0.0.1:{port}/api/v2/torrents");
@@ -78,7 +87,12 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
         }
         return Ok(false);
     }
-    if rows.len() != 1 || rows[0]["hash"] != hash || rows[0]["progress"].as_f64() != Some(1.) {
+    if rows.len() != 1
+        || !rows[0]["hash"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+        || rows[0]["progress"].as_f64() != Some(1.)
+    {
         return Ok(false);
     }
     let list = get(format!("{api}/files?hash={hash}"))?;

@@ -194,7 +194,8 @@ fn enqueue(db: &Connection, q: &Value) -> R<usize> {
     let hash = q["hash"]
         .as_str()
         .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("hash")?;
+        .ok_or("hash")?
+        .to_ascii_lowercase();
     let added = db.execute(
         "INSERT OR IGNORE INTO jobs VALUES(?,?,?, 'queued')",
         params![hash, id, q["index"].as_u64().ok_or("index")?],
@@ -211,8 +212,11 @@ fn enqueue(db: &Connection, q: &Value) -> R<usize> {
     Ok(added)
 }
 fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
-    let hash = torrent::identity(root, task)?;
+    let (hash, count) = torrent::layout(root, task)?;
     let jobs = task["jobs"].as_array().ok_or("missing jobs")?;
+    if jobs.len() != count {
+        return Err("incomplete task coordinates".into());
+    }
     if jobs.is_empty() {
         return Err("empty task".into());
     }
@@ -221,7 +225,12 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
     let mut indices = std::collections::HashSet::new();
     for job in jobs {
         let index = job["index"].as_u64().ok_or("missing file index")?;
-        if job["hash"] != hash || index >= jobs.len() as u64 || !indices.insert(index) {
+        if !job["hash"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&hash))
+            || index >= jobs.len() as u64
+            || !indices.insert(index)
+        {
             return Err("invalid task coordinates".into());
         }
         enqueue(&tx, job)?;
@@ -277,7 +286,8 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
             let hash = q["hash"]
                 .as_str()
                 .filter(|v| v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or("hash")?;
+                .ok_or("hash")?
+                .to_ascii_lowercase();
             let added = db.execute(
                 "INSERT OR IGNORE INTO releases VALUES(?,?)",
                 params![hash, id],

@@ -16,11 +16,13 @@ export class SubjectView extends ItemView {
   private url = "";
   private title = "番剧信息";
   private current = "";
+  private needsRetry = false;
   ensureSubject() {
     if (
-      this.current &&
-      this.current !== this.url &&
-      this.current !== retryUrl(this.url)
+      this.needsRetry ||
+      (this.current &&
+        this.current !== this.url &&
+        this.current !== retryUrl(this.url))
     )
       this.navigate(this.url, true);
   }
@@ -61,6 +63,8 @@ export class SubjectView extends ItemView {
   }
   private navigate(target: string, auto: boolean) {
     this.stop?.();
+    this.current = "";
+    this.needsRetry = false;
     const root = this.contentEl;
     root.empty();
     root.addClass("anilab-web");
@@ -87,6 +91,8 @@ export class SubjectView extends ItemView {
       "浏览器打开",
       () => void this.external(this.url).catch((e) => new Notice(String(e))),
     );
+    let revision = 0;
+    let committed = false;
     let probe: number;
     let timer: number,
       closed = false,
@@ -101,6 +107,8 @@ export class SubjectView extends ItemView {
     const fail = (message: string) => {
       if (closed || failed) return;
       failed = true;
+      revision++;
+      this.needsRetry = true;
       window.clearInterval(probe);
       window.clearTimeout(timer);
       if (auto && !ready) {
@@ -112,6 +120,9 @@ export class SubjectView extends ItemView {
     const watch = () => {
       if (closed) return;
       failed = false;
+      this.needsRetry = false;
+      revision++;
+      committed = false;
       window.clearInterval(probe);
       window.clearTimeout(timer);
       status.textContent = "正在加载 " + new URL(target).hostname + "…";
@@ -134,7 +145,8 @@ export class SubjectView extends ItemView {
     guest.addEventListener("render-process-gone", () => fail("网页进程已退出"));
     let checking = false;
     const show = async () => {
-      if (closed) return;
+      if (closed || !committed || failed) return;
+      const version = revision;
       let address: string;
       try {
         address = guest.getURL();
@@ -148,7 +160,13 @@ export class SubjectView extends ItemView {
         const visible = await guest.executeJavaScript(
           "Boolean(document.body?.innerText.trim())",
         );
-        if (closed || guest.getURL() !== address || !visible) return;
+        if (
+          closed ||
+          version !== revision ||
+          guest.getURL() !== address ||
+          !visible
+        )
+          return;
       } catch {
         return;
       } finally {
@@ -161,8 +179,13 @@ export class SubjectView extends ItemView {
       ready = true;
       status.textContent = new URL(address).host + " · " + guest.getTitle();
     };
-    guest.addEventListener("dom-ready", show);
-    guest.addEventListener("did-finish-load", show);
+    const documentReady = () => {
+      if (closed) return;
+      committed = true;
+      void show();
+    };
+    guest.addEventListener("dom-ready", documentReady);
+    guest.addEventListener("did-finish-load", documentReady);
     guest.addEventListener("did-stop-loading", () => {
       if (!failed) void show();
     });

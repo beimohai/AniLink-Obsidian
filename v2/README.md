@@ -1,4 +1,4 @@
-# AniLink 2.0.0-alpha.4 测试版
+# AniLink 2.0.0-alpha.5 测试版
 
 在 Obsidian_test 中打开命令面板，选择「AniLink 2.0 · 测试版 → 打开追番中心」。原版与测试版可同时启用。测试版标签页为「AniLink 2.0 · 测试」。
 

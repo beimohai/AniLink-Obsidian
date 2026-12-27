@@ -41,9 +41,10 @@ pub fn single(root: &Path, q: &Value) -> R<Option<String>> {
 pub fn identity(root: &Path, q: &Value) -> R<String> {
     Ok(read(root, q)?.1)
 }
-pub fn bind(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
-    let (meta, hash) = read(root, q)?;
-    let info = get(&meta, "info").ok_or("info")?;
+fn is_pad(file: &B) -> bool {
+    matches!(get(file,"attr"),Some(B::Bytes(b)) if b.contains(&b'p'))
+}
+fn validated_files(info: &B) -> R<(&[B], usize, &[u8])> {
     let block = num(info, "piece length")?;
     let Some(B::Bytes(pieces)) = get(info, "pieces") else {
         return Err("requires v1 pieces".into());
@@ -56,6 +57,26 @@ pub fn bind(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
         None => std::slice::from_ref(info),
         _ => return Err("files".into()),
     };
+    if pieces.is_empty() || !pieces.len().is_multiple_of(20) {
+        return Err("invalid pieces".into());
+    }
+    let total = files.iter().try_fold(0usize, |n, file| -> R<usize> {
+        Ok(n.checked_add(num(file, "length")?).ok_or("overflow")?)
+    })?;
+    if total == 0 || total.div_ceil(block) != pieces.len() / 20 {
+        return Err("invalid torrent lengths".into());
+    }
+    Ok((files, block, pieces))
+}
+pub fn layout(root: &Path, q: &Value) -> R<(String, usize)> {
+    let (meta, hash) = read(root, q)?;
+    let (files, _, _) = validated_files(get(&meta, "info").ok_or("info")?)?;
+    Ok((hash, files.iter().filter(|f| !is_pad(f)).count()))
+}
+pub fn bind(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
+    let (meta, hash) = read(root, q)?;
+    let info = get(&meta, "info").ok_or("info")?;
+    let (files, block, pieces) = validated_files(info)?;
     let inputs = q["paths"].as_array().ok_or("paths")?;
     let mut changes = vec![];
     let mut buf = [0u8; 65536];
@@ -63,7 +84,7 @@ pub fn bind(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
     let mut digest = Sha1::new();
     let mut used = std::collections::HashSet::new();
     for f in files {
-        let pad = matches!(get(f,"attr"),Some(B::Bytes(b)) if b.contains(&b'p'));
+        let pad = is_pad(f);
         let mut left = num(f, "length")?;
         if pos.checked_add(left).ok_or("overflow")? > pieces.len() / 20 * block {
             return Err("invalid lengths".into());
