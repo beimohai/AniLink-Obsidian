@@ -76,6 +76,7 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
       try {
         await host.bgm().send(snapshot);
       } catch (e) {
+        if (state.settings.bgmToken !== token || stopped(host)) return;
         if (!current()) continue;
         failed.add(job.showId);
         job.attempts = (job.attempts ?? 0) + 1;
@@ -89,7 +90,7 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
         await host.persist();
         continue;
       }
-      if (state.settings.bgmToken !== token) return;
+      if (state.settings.bgmToken !== token || stopped(host)) return;
       if (current()) state.queue = state.queue.filter((j) => j !== job);
       const show = state.shows.find((s) => s.id === job.showId);
       if (show) {
@@ -117,6 +118,7 @@ export async function pullChanges(host: SyncHost, rules: Rules, full = false) {
   if (!token) throw Error("请先填写 Bangumi Token");
   const policy = state.settings.bgmConflictPolicy;
   if (full || policy !== "remote") await host.sync();
+  if (stopped(host) || state.settings.bgmToken !== token) return 0;
   const revisions = new Map(
     state.shows.map((s) => [
       s.id,
@@ -125,12 +127,27 @@ export async function pullChanges(host: SyncHost, rules: Rules, full = false) {
   );
   const bgm = host.bgm();
   const me = await bgm.call("/v0/me");
+  if (stopped(host) || state.settings.bgmToken !== token) return 0;
   const rows = await bgm.pages(
     "/v0/users/" +
       encodeURIComponent(me.username) +
       "/collections?subject_type=2",
   );
   if (stopped(host) || token !== state.settings.bgmToken) return 0;
+  const unique = new Set<number>();
+  for (const row of rows) {
+    const id = Number(row?.subject_id);
+    if (
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      !Number.isInteger(row.type) ||
+      row.type < 1 ||
+      row.type > 5 ||
+      unique.has(id)
+    )
+      throw Error("Bangumi 收藏列表不完整或重复，请重新同步");
+    unique.add(id);
+  }
   const hidden = new Set(state.hiddenShows);
   const byId = new Map(state.shows.map((s) => [s.id, s]));
   if (full) {

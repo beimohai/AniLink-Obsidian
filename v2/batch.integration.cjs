@@ -274,3 +274,78 @@ test("subtitle group ordering uses the latest episode then its earliest release"
   assert.equal(a.date, Date.parse("2026-10-10"));
   assert.deepEqual([b, a, c].sort(C.compareGroups), [c, a, b]);
 });
+
+test("scan requests during an active snapshot coalesce into a fresh pass", async () => {
+  const p = plugin(harness().http);
+  let scans = 0;
+  p.readDownloadFiles = async () => {
+    if (++scans === 1) {
+      p.syncDownloadFiles();
+      p.syncDownloadFiles();
+    }
+  };
+  await p.syncDownloadFiles();
+  assert.equal(scans, 2);
+  p.readDownloadFiles = async () => {
+    throw Error("offline");
+  };
+  await assert.rejects(p.syncDownloadFiles(), /offline/);
+  p.readDownloadFiles = async () => {
+    scans++;
+  };
+  await p.syncDownloadFiles();
+  assert.equal(scans, 3);
+});
+test("feed errors can retry immediately and replaced feeds cannot bind", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  s.subscription.feed = "https://example.test/a";
+  const row = { title: "unrelated", url: "x", bangumiEpisodeId: 100 };
+  let reads = 0;
+  p.readFeed = async () => {
+    if (++reads === 1) throw Error("offline");
+    return [row];
+  };
+  p.rssReleaseHashes = async () => ["ABC"];
+  assert.equal((await p.rssFileBindings(s)).size, 0);
+  assert.ok((await p.rssFileBindings(s)).get("abc").has(100));
+  p.rssReleaseHashes = async () => {
+    s.subscription.feed = "https://example.test/b";
+    return ["ABC"];
+  };
+  assert.equal((await p.rssFileBindings(s)).size, 0);
+});
+test("account switch during failed push leaves job untouched", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  p.state.shows = [s];
+  C.queueJob(p.state, {
+    key: "collection:42",
+    showId: 42,
+    kind: "collection",
+    payload: { rate: 8 },
+  });
+  const before = JSON.stringify(p.state.queue);
+  p.bgm = () => ({
+    send: async () => {
+      p.state.settings.bgmToken = "another";
+      throw Error("old token");
+    },
+  });
+  await p.sync();
+  assert.equal(JSON.stringify(p.state.queue), before);
+});
+test("duplicate collection pages cannot overwrite local ratings", async () => {
+  const p = plugin(harness().http),
+    s = fixture();
+  p.state.shows = [s];
+  s.rate = 9;
+  p.state.settings.bgmConflictPolicy = "remote";
+  const row = { subject_id: s.id, type: 2, rate: 1 };
+  p.bgm = () => ({
+    call: async () => ({ username: "test" }),
+    pages: async () => [row, row],
+  });
+  await assert.rejects(p.pullAccount(), /重复/);
+  assert.equal(s.rate, 9);
+});

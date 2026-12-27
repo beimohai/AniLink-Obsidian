@@ -462,6 +462,129 @@ function taskRelease(task, releases) {
   return { rssEpisodeId, rssSingleEpisode };
 }
 
+function scanTasks(host) {
+  if (host.downloadFileSync) {
+    host.rescanRequested = true;
+    return host.downloadFileSync;
+  }
+  host.downloadFileSync = Promise.resolve().then(async () => {
+    try {
+      do {
+        host.rescanRequested = false;
+        if (host.disposed) return;
+        await host.readDownloadFiles();
+      } while (host.rescanRequested);
+    } finally {
+      host.downloadFileSync = void 0;
+    }
+  });
+  return host.downloadFileSync;
+}
+async function indexFeed(host, show, cached) {
+  const sub = show.subscription, url = sub.feed;
+  const matches = /* @__PURE__ */ new Map();
+  const active = () => !host.disposed && show.subscription === sub && sub.feed === url;
+  if (!url || !active()) return matches;
+  const cache = host.rssBindingFeedCache ??= /* @__PURE__ */ new Map();
+  let read = cache.get(url);
+  if (!read || Date.now() - read.at >= 6e4) {
+    const entry = {
+      at: Date.now(),
+      articles: Promise.resolve().then(() => host.readFeed(url)).catch(() => {
+        if (cache.get(url) === entry) cache.delete(url);
+        return [];
+      })
+    };
+    if (cache.size >= 64 && !cache.has(url))
+      cache.delete(cache.keys().next().value);
+    cache.set(url, entry);
+    read = entry;
+  }
+  const rows = cached?.url === url && Array.isArray(cached.articles) ? cached.articles : [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const article of [...rows, ...await read.articles]) {
+    if (!active()) return /* @__PURE__ */ new Map();
+    const id = C.releaseEpisode(show, article);
+    if (!id) continue;
+    const single = C.isSingleRelease(show, article.title, id);
+    const source = article.url || article.torrentURL || article.link;
+    if (typeof source === "string" && source) {
+      const key = JSON.stringify([source, article.link, id, single]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    for (const value of await host.rssReleaseHashes(article)) {
+      const hash = value.toLowerCase();
+      if (!hash || /^0+$/.test(hash)) continue;
+      const episodes = matches.get(hash) ?? /* @__PURE__ */ new Map();
+      episodes.set(id, single || episodes.get(id) === true);
+      matches.set(hash, episodes);
+    }
+  }
+  return active() ? matches : /* @__PURE__ */ new Map();
+}
+function taskVideos(list) {
+  const indexes = /* @__PURE__ */ new Set();
+  for (const f of list) {
+    if (!f || !Number.isSafeInteger(f.index) || f.index < 0 || indexes.has(f.index) || typeof f.name !== "string" || !f.name || /^(?:[\\/]|[A-Za-z]:)/.test(f.name) || f.name.split(/[\\/]/).includes(".."))
+      return;
+    indexes.add(f.index);
+  }
+  return list.filter((f) => C.VIDEO.test(f.name));
+}
+function knownCoordinates(show, hash, videos) {
+  const records = show.torrentBindings;
+  return videos.every((file) => {
+    const row = records?.[hash.toLowerCase() + ":" + file.index];
+    return !!row && (!row.size || !file.size || row.size === file.size) && show.episodes.some((e) => e.id === row.id);
+  });
+}
+async function identifyDownload(host, show, task, videos, lookup) {
+  const sub = show.subscription, url = sub.feed;
+  const current = () => !host.disposed && host.state.shows.includes(show) && show.subscription === sub && sub.feed === url;
+  if (!current()) return;
+  const tags = (task.tags || "").split(",").map((tag) => tag.trim());
+  const hasEpisodeTag = tags.some(
+    (tag) => /^AniLink-\d+-Episode-\d+$/.test(tag)
+  );
+  const boundIndexes = new Set(
+    allFiles(show).filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index)
+  );
+  const identified = { ...task };
+  const mapped = knownCoordinates(show, task.hash, videos);
+  if (!mapped && !hasEpisodeTag && host.taskReceipt && !show.releaseBindings?.[task.hash.toLowerCase()]) {
+    const saved = await host.taskReceipt(show.id, torrentTaskHashes(task));
+    if (saved && show.episodes.some((ep) => ep.id === saved.episode)) {
+      identified.rssEpisodeId = saved.episode;
+      identified.rssSingleEpisode = saved.single;
+    }
+  }
+  if (!identified.rssEpisodeId && !mapped && show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) && (!hasEpisodeTag || videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG))) {
+    const requestedFeed = show.subscription.feed;
+    const releases = await lookup(requestedFeed);
+    if (!current()) return;
+    const match = taskRelease(task, releases);
+    if (match) Object.assign(identified, match);
+  }
+  if (!current()) return;
+  if (identified.rssEpisodeId)
+    C.rememberRelease(
+      show,
+      torrentTaskHashes(task),
+      identified.rssEpisodeId,
+      !!identified.rssSingleEpisode
+    );
+  return identified;
+}
+function verifiedTaskFiles(show, videos, files) {
+  if (!videos.length || videos.length !== files.length) return false;
+  const matched = new Map(files.map((f) => [f.index, f]));
+  return videos.every((video) => {
+    const f = matched.get(video.index);
+    return f && f.progress === 1 && f.localExists && f.episodeId && show.episodes.some((ep) => ep.id === f.episodeId && ep.files.includes(f));
+  });
+}
+
 
 /*
  * AniLink-Obsidian
@@ -4097,36 +4220,11 @@ AniLink.prototype.rssReleaseHashes = async function (article) {
   this.rssMetainfo.set(url, pending);
   return pending;
 };
-function subscriptionEpisodeId(show, article) {
-  return C.releaseEpisode(show, article);
-}
-AniLink.prototype.rssFileBindings = async function (show, cached) {
-  const feedUrl = show.subscription.feed;
-  const matches = new Map();
-  const rows = cached?.url === feedUrl && Array.isArray(cached.articles) ? cached.articles : [];
-  this.rssBindingFeedCache ||= new Map();
-  let reading = this.rssBindingFeedCache.get(feedUrl);
-  if (!reading || Date.now() - reading.at >= 60000) {
-    reading = { at: Date.now(), articles: this.readFeed(feedUrl).catch(() => []) };
-    if (this.rssBindingFeedCache.size >= 64) this.rssBindingFeedCache.delete(this.rssBindingFeedCache.keys().next().value);
-    this.rssBindingFeedCache.set(feedUrl, reading);
-  }
-  for (const article of [...rows, ...await reading.articles]) {
-    const episodeId = subscriptionEpisodeId(show, article);
-    if (!episodeId) continue;
-    const singleEpisode = C.isSingleRelease(show, article.title, episodeId);
-    for (const hash of await this.rssReleaseHashes(article)) {
-      if (!matches.has(hash)) matches.set(hash, new Map());
-      const episodes = matches.get(hash);
-      episodes.set(episodeId, singleEpisode || episodes.get(episodeId) === true);
-    }
-  }
-  return matches;
+AniLink.prototype.rssFileBindings = function (show, cached) {
+  return indexFeed(this, show, cached);
 };
 AniLink.prototype.syncDownloadFiles = function () {
-  if (!this.downloadFileSync)
-    this.downloadFileSync = this.readDownloadFiles().finally(() => { this.downloadFileSync = null; });
-  return this.downloadFileSync;
+  return scanTasks(this);
 };
 AniLink.prototype.readDownloadFiles = async function () {
   const settings = this.state.settings;
@@ -4170,36 +4268,21 @@ AniLink.prototype.readDownloadFiles = async function () {
       if (!task.save_path || !C.isLocalPath(C.localPath(task.save_path, settings))) continue;
       const list = await qb.files(task.hash);
       if (!Array.isArray(list) || !list.length || this.disposed) continue;
-      const unsafePath = list.some((file) => typeof file.name !== "string" || !file.name ||
-        /^(?:[\\/]|[A-Za-z]:)/.test(file.name) || file.name.split(/[\\/]/).includes(".."));
-      if (unsafePath) continue;
-      const videos = list.filter((file) => C.VIDEO.test(file.name));
+      const videos = taskVideos(list);
+      if (!videos?.length) continue;
       if (this.taskFiles) await this.taskFiles(show, task.hash, videos);
       if (this.disposed) return;
-      const tags = (task.tags || "").split(",").map((tag) => tag.trim());
-      const hasEpisodeTag = tags.some((tag) => /^AniLink-\d+-Episode-\d+$/.test(tag));
-      const boundIndexes = new Set(allFiles(show)
-        .filter((file) => file.hash === task.hash && file.episodeId).map((file) => file.index));
-      const identified = { ...task };
-      const mapped = videos.every(file => show.torrentBindings?.[task.hash.toLowerCase() + ":" + file.index]?.id);
-      if (!mapped && !hasEpisodeTag && this.taskReceipt && !show.releaseBindings?.[task.hash.toLowerCase()]) {
-        const saved = await this.taskReceipt(show.id, torrentTaskHashes(task));
-        if (saved && show.episodes.some(ep => ep.id === saved.episode)) {
-          identified.rssEpisodeId = saved.episode;
-          identified.rssSingleEpisode = saved.single;
-        }
-      }
-      if (!identified.rssEpisodeId && !mapped && show.subscription.feed && videos.some((file) => !boundIndexes.has(file.index)) &&
-          (!hasEpisodeTag || (videos.length > 1 && !tags.includes(C.SINGLE_EPISODE_TASK_TAG)))) {
+      const identified = await identifyDownload(this,show,task,videos,async feed=>{
         feeds ||= qb.call("rss/items?withData=true").catch(() => null);
-        if (!rssBindings.has(task.category)) {
-          rssBindings.set(task.category, this.rssFileBindings(show, (await feeds)?.[task.category]));
+        const key = JSON.stringify([task.category,feed]);
+        if (!rssBindings.has(key)) {
+          const cached = (await feeds)?.[task.category];
+          if (show.subscription.feed !== feed || this.disposed) return new Map();
+          rssBindings.set(key, this.rssFileBindings(show, cached));
         }
-        const releases = await rssBindings.get(task.category);
-        const match = taskRelease(task, releases);
-        if (match) Object.assign(identified, match);
-      }
-      if (identified.rssEpisodeId) C.rememberRelease(show, torrentTaskHashes(task), identified.rssEpisodeId, !!identified.rssSingleEpisode);
+        return rssBindings.get(key);
+      });
+      if (!identified) continue;
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
       for (const file of files) {
         if (file.progress !== 1) { file.localExists = undefined; continue; }
@@ -4229,7 +4312,7 @@ AniLink.prototype.readDownloadFiles = async function () {
       }
       for (const file of files) C.rememberMedia(show, file, file.episodeId);
       if (this.taskFiles) await this.taskFiles(show, task.hash, videos, true);
-      if (canClear && files.length && files.every((file) => file.episodeId && file.localExists)) {
+      if (canClear && verifiedTaskFiles(show, videos, files)) {
         completed.push(task.hash);
         imported.push(...files);
       }

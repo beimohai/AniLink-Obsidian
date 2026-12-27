@@ -78,3 +78,25 @@ test("rank feeds by explicit episodes and publication time even if a feed fails"
   );
   assert.equal(rows[0].number, 7);
 });
+
+test("multi-video coordinates require unique indexes, matching sizes and current episode IDs", () => {
+  const { taskVideos, knownCoordinates } = vm.runInNewContext(
+    require("../scripts/shelf-source.cjs") + ";({taskVideos,knownCoordinates})",
+    { C: require("../core") },
+  );
+  const a = { index: 1, name: "folder/x.mkv", size: 2 },
+    b = { index: 2, name: "folder/y.mp4", size: 3 };
+  const s = {
+    episodes: [{ id: 10 }, { id: 11, type: 1 }],
+    torrentBindings: {
+      "abc:1": { id: 10, size: 2 },
+      "abc:2": { id: 11, size: 3 },
+    },
+  };
+  assert.equal(taskVideos([a, a]), undefined);
+  assert.equal(taskVideos([a, { ...b, name: "../z.mp4" }]), undefined);
+  assert.equal(knownCoordinates(s, "ABC", taskVideos([a, b])), true);
+  assert.equal(knownCoordinates(s, "ABC", [a, { ...b, size: 4 }]), false);
+  s.episodes.pop();
+  assert.equal(knownCoordinates(s, "ABC", [a, b]), false);
+});
