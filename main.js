@@ -2850,13 +2850,16 @@ AniLink.prototype.searchModal = function () {
       results.createEl("p", { text: "搜索中…" });
       prev.disabled = next.disabled = true;
       try {
-        const id = keyword.match(
+        const page = this.searchPage?.(keyword, offset, sort.value, !!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
+        const id = page?.id || keyword.match(
           /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?$/,
         )?.[1];
-        const data = id
+        const fetchResults = async () => id
           ? { data: [await this.bgm().call("/v0/subjects/" + id)], total: 1 }
           : await this.bgm().search(keyword, offset, sort.value);
-        if (g !== generation) return;
+        const cacheKey = page?.key;
+        const data = this.queries ? await this.queries.get(cacheKey, fetchResults) : await fetchResults();
+        if (g !== generation || !results.isConnected || keyword !== q.value.trim()) return;
         results.empty();
         results.scrollTop = 0;
         for (const s of data.data || []) {
@@ -2943,7 +2946,8 @@ AniLink.prototype.searchModal = function () {
         prev.disabled = offset === 0;
         next.disabled = !!id || offset + 20 >= (data.total || 0);
       } catch (e) {
-        if (g === generation) {
+        if (g === generation && results.isConnected) {
+          prev.disabled = offset === 0;
           results.empty();
           results.createEl("p", { text: e.message });
         }
@@ -2960,6 +2964,12 @@ AniLink.prototype.searchModal = function () {
     });
     prev.disabled = next.disabled = true;
     button(searchActions, "搜索", () => load(true), "mod-cta");
+    q.addEventListener("input", () => {
+      generation++;
+      prev.disabled = next.disabled = true;
+      results.empty();
+      label.setText("");
+    });
     q.onkeydown = (e) => {
       if (e.key === "Enter") load(true);
     };
@@ -6913,6 +6923,7 @@ Dashboard.prototype.renderStableWorkspace = function (el, s) {
     this.trendSubject === s.id &&
     this.trendGuest?.isConnected
   ) {
+    if (this.p.renderSections?.(this, el, s)) return;
     const temp = el.ownerDocument.createElement("div");
     this.renderingSections = true;
     try {
@@ -7305,6 +7316,7 @@ Dashboard.prototype.bindRefreshAction = function () {
     refresh.onclick = () => this.p.refreshAndReopen();
   }
   button(bar, "新番表", () => {
+    if (this.p.seasonUrl) return this.p.openWebsite(this.p.seasonUrl());
     const now = new Date();
     const month = String(Math.floor(now.getMonth() / 3) * 3 + 1).padStart(
       2,
@@ -8434,6 +8446,7 @@ Connections.prototype.display = function () {
   const heading = (name) =>
     new Setting(el).setName(name).setHeading().settingEl.addClass("al-settings-section-header");
   const save = async (key, value) => {
+    if (["bgmToken","bgmMirror","bgmMirrorApi","bgmMirrorData"].includes(key)) p.queries?.clear();
     s[key] = value;
     await p.persist();
     if (["bgmMirror", "bgmMirrorWeb", "bgmMirrorApi", "bgmMirrorData"].includes(key)) p.background("更新番剧数据源", () => p.refreshDisplayMetadata());
@@ -8446,7 +8459,12 @@ Connections.prototype.display = function () {
       input = control.inputEl;
       control.setValue(String(s[key] ?? ""));
       input.type = password ? "password" : "text";
-      control.onChange((value) => p.run(() => save(key, value.trim())));
+      input.addEventListener("blur", () => { if (!input.validity.valid) input.reportValidity(); });
+      control.onChange((value) => {
+        const error = p.validateSetting?.(key, value.trim()) || "";
+        input.setCustomValidity(error);
+        if (!error) p.run(() => save(key, value.trim()));
+      });
     });
     if (password)
       row.settingEl.addClass("al-password-setting");
@@ -8461,11 +8479,12 @@ Connections.prototype.display = function () {
       });
     return { row, input: () => input };
   };
-  const choice = (name, key, values, fallback, description = "") =>
+  const widgets = p.settingsControls?.(el, s, save, fn => p.run(fn));
+  const choice = widgets?.choice || ((name, key, values, fallback, description = "") =>
     new Setting(el).setName(name).setDesc(description).addDropdown((control) =>
       control.addOptions(values).setValue(String(s[key] ?? fallback)).onChange((value) => p.run(() => save(key, value))),
-    );
-  const toggle = (name, key, fallback, description = "", changed = () => {}) => {
+    ));
+  const toggle = widgets?.toggle || ((name, key, fallback, description = "", changed = () => {}) => {
     const row = new Setting(el).setName(name).setDesc(description);
     let input;
     row.addToggle((control) => {
@@ -8476,7 +8495,7 @@ Connections.prototype.display = function () {
       });
     });
     return { row, input: () => input };
-  };
+  });
   const picker = (row, getInput, directory) =>
     sideAction(row, "选择路径", () =>
       p.run(async () => {
@@ -10276,7 +10295,8 @@ AniLink.prototype.localLibraryModal = function () {
 AniLink.prototype.displayMetadata = async function (show, cached) {
   const settings = this.state.settings;
   const base = settings.bgmMirror && settings.bgmMirrorData !== false ? "https://api.bgm.lat" : "https://api.bgm.tv";
-  const subject = cached || await new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
+  const read = () => new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
+  const subject = cached || await (this.queries ? this.queries.get(base + "/subjects/" + show.id, read, 300000) : read());
   if (!Array.isArray(show.bangumiAliases) && Number(subject.id) === Number(show.id)) {
     const aliases = C.bangumiAliases(subject);
     if (aliases) show.bangumiAliases = aliases;
@@ -10329,7 +10349,12 @@ AniLink.prototype.loadCoverImage = function (address) {
   if (url.protocol !== "https:" || !["assets.fankuhub.cn", "img.fankuhub.com", "lain.bgm.tv", "lain.bgm.lat", "lain.bangumi.lat"].includes(url.hostname))
     return Promise.reject(Error("不支持的封面地址"));
   this.coverImageCache ||= new Map();
-  if (this.coverImageCache.has(url.href)) return this.coverImageCache.get(url.href);
+  if (this.coverImageCache.has(url.href)) {
+    const hit = this.coverImageCache.get(url.href);
+    this.coverImageCache.delete(url.href);
+    this.coverImageCache.set(url.href, hit);
+    return hit;
+  }
   if (!this.coverImageCleanupRegistered) {
     this.coverImageCleanupRegistered = true;
     this.register(() => {
@@ -10354,7 +10379,7 @@ AniLink.prototype.loadCoverImage = function (address) {
       if (this.disposed) throw Error("插件已退出");
       return URL.createObjectURL(new Blob([bytes], { type }));
     } finally { window.clearTimeout(timer); }
-  })().catch((error) => { this.coverImageCache.delete(url.href); throw error; });
+  })().catch((error) => { if (this.coverImageCache.get(url.href) === request) this.coverImageCache.delete(url.href); throw error; });
   this.coverImageCache.set(url.href, request);
   if (this.coverImageCache.size > 64) {
     const oldest = this.coverImageCache.keys().next().value;

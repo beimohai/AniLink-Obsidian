@@ -1,3 +1,12 @@
+import {
+  QueryCache,
+  ShelfUpdates,
+  seasonUrl,
+  settingsControls,
+  renderSections,
+  validateSetting,
+  searchPage,
+} from "./interface";
 import { Lane } from "./scheduler";
 import {
   type SyncHost,
@@ -150,6 +159,33 @@ class Desktop extends (Base as new (
       () => "{}",
     );
     return migrate(raw, JSON.parse(meta), this.dir);
+  }
+  readonly renderSections = renderSections;
+  readonly validateSetting = validateSetting;
+  readonly searchPage = searchPage;
+  readonly settingsControls = settingsControls;
+  readonly seasonUrl = seasonUrl;
+  readonly queries = new QueryCache();
+  private shelfUpdates = new ShelfUpdates();
+  private frame?: number;
+  redraw(quiet = false) {
+    if (
+      !quiet ||
+      !this.dir ||
+      typeof window.requestAnimationFrame !== "function"
+    )
+      return super.redraw(quiet);
+    if (this.frame !== undefined || this.disposed) return;
+    this.frame = window.requestAnimationFrame(() => {
+      this.frame = undefined;
+      if (this.disposed) return;
+      for (const leaf of this.app.workspace.getLeavesOfType(view)) {
+        this.shelfUpdates.update(
+          leaf.view as unknown as Parameters<ShelfUpdates["update"]>[0],
+          this.state,
+        );
+      }
+    });
   }
   private readonly subscriptions = new Lane(3, 600000);
   private readonly reads = new Lane(4);
@@ -453,6 +489,8 @@ class Desktop extends (Base as new (
         }),
     );
     this.register(() => {
+      this.queries.clear();
+      if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
       this.subscriptions.close();
       this.submissions.close();
       this.reads.close();
@@ -482,7 +520,10 @@ class Desktop extends (Base as new (
       callback: () => this.open(),
     });
     if (this.engine) {
-      await this.reconcile().catch((e) => console.warn("AniLink Lab", e));
+      this.app.workspace.onLayoutReady(() => {
+        if (!this.disposed)
+          void this.reconcile().catch((e) => console.warn("AniLink Lab", e));
+      });
       this.registerInterval(
         window.setInterval(() => {
           if (this.app.workspace.getLeavesOfType(view).length)

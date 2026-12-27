@@ -201,3 +201,45 @@ test("disabled subscriptions cannot trigger a delayed rule refresh", async () =>
   await p.refreshRssSubscriptions();
   assert.equal(refresh, 0);
 });
+
+test("season boundaries, settings validation and search links", () => {
+  const p = plugin(harness().http);
+  for (const [m, month] of [
+    [0, "01"],
+    [2, "01"],
+    [3, "04"],
+    [8, "07"],
+    [11, "10"],
+  ])
+    assert.equal(
+      p.seasonUrl(new Date(2026, m, 1)),
+      "https://yuc.wiki/2026" + month + "/",
+    );
+  assert.ok(p.validateSetting("qbUrl", "file:///tmp"));
+  assert.equal(p.validateSetting("qbUrl", "http://localhost:8080"), "");
+  assert.ok(p.validateSetting("rssRefreshMinutes", "0"));
+  assert.equal(p.validateSetting("bgmSyncMinutes", "0"), "");
+  assert.equal(
+    p.searchPage("https://bgm.tv/subject/665390?test", 0, "match", false).id,
+    "665390",
+  );
+});
+test("query cache shares work, retries failures, expires and clears", async () => {
+  const cache = plugin(harness().http).queries;
+  let calls = 0;
+  const read = async () => ++calls;
+  assert.deepEqual(
+    await Promise.all([cache.get("a", read), cache.get("a", read)]),
+    [1, 1],
+  );
+  await assert.rejects(
+    cache.get("b", async () => {
+      throw Error("test");
+    }),
+  );
+  assert.equal(await cache.get("b", read), 2);
+  await cache.get("c", read, 0);
+  assert.equal(await cache.get("c", read), 4);
+  cache.clear();
+  assert.equal(await cache.get("a", read), 5);
+});

@@ -15,7 +15,7 @@ const manifest = {
   ...require("../manifest.json"),
   id: "anilink-lab",
   name: "AniLink 2.0 · 测试版",
-  version: "2.0.0-alpha.6",
+  version: "2.0.0-alpha.7",
   description: "完整追番中心、独立设置与 Rust 媒体引擎。",
   isDesktopOnly: false,
 };

@@ -20,7 +20,8 @@
 AniLink.prototype.displayMetadata = async function (show, cached) {
   const settings = this.state.settings;
   const base = settings.bgmMirror && settings.bgmMirrorData !== false ? "https://api.bgm.lat" : "https://api.bgm.tv";
-  const subject = cached || await new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
+  const read = () => new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);
+  const subject = cached || await (this.queries ? this.queries.get(base + "/subjects/" + show.id, read, 300000) : read());
   if (!Array.isArray(show.bangumiAliases) && Number(subject.id) === Number(show.id)) {
     const aliases = C.bangumiAliases(subject);
     if (aliases) show.bangumiAliases = aliases;
@@ -73,7 +74,12 @@ AniLink.prototype.loadCoverImage = function (address) {
   if (url.protocol !== "https:" || !["assets.fankuhub.cn", "img.fankuhub.com", "lain.bgm.tv", "lain.bgm.lat", "lain.bangumi.lat"].includes(url.hostname))
     return Promise.reject(Error("不支持的封面地址"));
   this.coverImageCache ||= new Map();
-  if (this.coverImageCache.has(url.href)) return this.coverImageCache.get(url.href);
+  if (this.coverImageCache.has(url.href)) {
+    const hit = this.coverImageCache.get(url.href);
+    this.coverImageCache.delete(url.href);
+    this.coverImageCache.set(url.href, hit);
+    return hit;
+  }
   if (!this.coverImageCleanupRegistered) {
     this.coverImageCleanupRegistered = true;
     this.register(() => {
@@ -98,7 +104,7 @@ AniLink.prototype.loadCoverImage = function (address) {
       if (this.disposed) throw Error("插件已退出");
       return URL.createObjectURL(new Blob([bytes], { type }));
     } finally { window.clearTimeout(timer); }
-  })().catch((error) => { this.coverImageCache.delete(url.href); throw error; });
+  })().catch((error) => { if (this.coverImageCache.get(url.href) === request) this.coverImageCache.delete(url.href); throw error; });
   this.coverImageCache.set(url.href, request);
   if (this.coverImageCache.size > 64) {
     const oldest = this.coverImageCache.keys().next().value;

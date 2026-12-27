@@ -51,11 +51,13 @@ export class SubjectView extends ItemView {
     await super.setState(state, result);
     this.url = url.href;
     this.title =
-      url.hostname === "fankuhub.com"
-        ? "番库"
-        : url.hostname === "netaba.re"
-          ? "评分趋势"
-          : "Bangumi";
+      url.hostname === "yuc.wiki"
+        ? "新番表"
+        : url.hostname === "fankuhub.com"
+          ? "番库"
+          : url.hostname === "netaba.re"
+            ? "评分趋势"
+            : "Bangumi";
     this.navigate(this.url, true);
   }
   async onClose() {
@@ -84,12 +86,17 @@ export class SubjectView extends ItemView {
     action("前进", () => {
       if (ready && guest.canGoForward()) guest.goForward();
     });
-    action("重新加载", () => this.navigate(this.url, true));
+    action("重新加载", () =>
+      this.navigate(subjectUrl(this.current)?.href || this.url, true),
+    );
     const status = bar.createEl("span");
     status.setAttribute("role", "status");
     action(
       "浏览器打开",
-      () => void this.external(this.url).catch((e) => new Notice(String(e))),
+      () =>
+        void this.external(subjectUrl(this.current)?.href || this.url).catch(
+          (e) => new Notice(String(e)),
+        ),
     );
     let revision = 0;
     let committed = false;

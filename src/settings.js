@@ -105,6 +105,7 @@ Connections.prototype.display = function () {
   const heading = (name) =>
     new Setting(el).setName(name).setHeading().settingEl.addClass("al-settings-section-header");
   const save = async (key, value) => {
+    if (["bgmToken","bgmMirror","bgmMirrorApi","bgmMirrorData"].includes(key)) p.queries?.clear();
     s[key] = value;
     await p.persist();
     if (["bgmMirror", "bgmMirrorWeb", "bgmMirrorApi", "bgmMirrorData"].includes(key)) p.background("更新番剧数据源", () => p.refreshDisplayMetadata());
@@ -117,7 +118,12 @@ Connections.prototype.display = function () {
       input = control.inputEl;
       control.setValue(String(s[key] ?? ""));
       input.type = password ? "password" : "text";
-      control.onChange((value) => p.run(() => save(key, value.trim())));
+      input.addEventListener("blur", () => { if (!input.validity.valid) input.reportValidity(); });
+      control.onChange((value) => {
+        const error = p.validateSetting?.(key, value.trim()) || "";
+        input.setCustomValidity(error);
+        if (!error) p.run(() => save(key, value.trim()));
+      });
     });
     if (password)
       row.settingEl.addClass("al-password-setting");
@@ -132,11 +138,12 @@ Connections.prototype.display = function () {
       });
     return { row, input: () => input };
   };
-  const choice = (name, key, values, fallback, description = "") =>
+  const widgets = p.settingsControls?.(el, s, save, fn => p.run(fn));
+  const choice = widgets?.choice || ((name, key, values, fallback, description = "") =>
     new Setting(el).setName(name).setDesc(description).addDropdown((control) =>
       control.addOptions(values).setValue(String(s[key] ?? fallback)).onChange((value) => p.run(() => save(key, value))),
-    );
-  const toggle = (name, key, fallback, description = "", changed = () => {}) => {
+    ));
+  const toggle = widgets?.toggle || ((name, key, fallback, description = "", changed = () => {}) => {
     const row = new Setting(el).setName(name).setDesc(description);
     let input;
     row.addToggle((control) => {
@@ -147,7 +154,7 @@ Connections.prototype.display = function () {
       });
     });
     return { row, input: () => input };
-  };
+  });
   const picker = (row, getInput, directory) =>
     sideAction(row, "选择路径", () =>
       p.run(async () => {

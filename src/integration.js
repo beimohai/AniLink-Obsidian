@@ -231,13 +231,16 @@ AniLink.prototype.searchModal = function () {
       results.createEl("p", { text: "搜索中…" });
       prev.disabled = next.disabled = true;
       try {
-        const id = keyword.match(
+        const page = this.searchPage?.(keyword, offset, sort.value, !!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
+        const id = page?.id || keyword.match(
           /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?$/,
         )?.[1];
-        const data = id
+        const fetchResults = async () => id
           ? { data: [await this.bgm().call("/v0/subjects/" + id)], total: 1 }
           : await this.bgm().search(keyword, offset, sort.value);
-        if (g !== generation) return;
+        const cacheKey = page?.key;
+        const data = this.queries ? await this.queries.get(cacheKey, fetchResults) : await fetchResults();
+        if (g !== generation || !results.isConnected || keyword !== q.value.trim()) return;
         results.empty();
         results.scrollTop = 0;
         for (const s of data.data || []) {
@@ -324,7 +327,8 @@ AniLink.prototype.searchModal = function () {
         prev.disabled = offset === 0;
         next.disabled = !!id || offset + 20 >= (data.total || 0);
       } catch (e) {
-        if (g === generation) {
+        if (g === generation && results.isConnected) {
+          prev.disabled = offset === 0;
           results.empty();
           results.createEl("p", { text: e.message });
         }
@@ -341,6 +345,12 @@ AniLink.prototype.searchModal = function () {
     });
     prev.disabled = next.disabled = true;
     button(searchActions, "搜索", () => load(true), "mod-cta");
+    q.addEventListener("input", () => {
+      generation++;
+      prev.disabled = next.disabled = true;
+      results.empty();
+      label.setText("");
+    });
     q.onkeydown = (e) => {
       if (e.key === "Enter") load(true);
     };

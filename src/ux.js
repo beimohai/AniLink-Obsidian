@@ -602,6 +602,7 @@ Dashboard.prototype.renderStableWorkspace = function (el, s) {
     this.trendSubject === s.id &&
     this.trendGuest?.isConnected
   ) {
+    if (this.p.renderSections?.(this, el, s)) return;
     const temp = el.ownerDocument.createElement("div");
     this.renderingSections = true;
     try {
@@ -994,6 +995,7 @@ Dashboard.prototype.bindRefreshAction = function () {
     refresh.onclick = () => this.p.refreshAndReopen();
   }
   button(bar, "新番表", () => {
+    if (this.p.seasonUrl) return this.p.openWebsite(this.p.seasonUrl());
     const now = new Date();
     const month = String(Math.floor(now.getMonth() / 3) * 3 + 1).padStart(
       2,

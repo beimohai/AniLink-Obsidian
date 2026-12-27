@@ -5,6 +5,11 @@ export function subjectUrl(value: unknown) {
     if (url.protocol !== "https:" || url.username || url.password || url.port)
       return;
     if (
+      url.hostname === "yuc.wiki" &&
+      /^\/\d{4}(01|04|07|10)\/$/.test(url.pathname)
+    )
+      return url;
+    if (
       url.hostname === "fankuhub.com"
         ? /^\/anime(?:\/[\w-]+)?\/?$/.test(url.pathname)
         : ["bgm.tv", "bgm.lat", "netaba.re"].includes(url.hostname) &&

@@ -57,6 +57,12 @@ async function check() {
       !button("刷新")
     )
       throw Error("missing dashboard controls");
+    const existing = [...root.querySelectorAll(".al2-card")];
+    p.redraw(true);
+    p.redraw(true);
+    await tick();
+    if (!existing.length || existing.some((card) => !card.isConnected))
+      throw Error("unchanged cards replaced");
     const rows = await p.engine.call("bindings", {});
     await Promise.all([p.reconcile(true), p.reconcile(true)]);
     const bound = state.shows.flatMap((x) =>
