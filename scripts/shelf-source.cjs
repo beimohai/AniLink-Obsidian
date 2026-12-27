@@ -1,5 +1,5 @@
 const fs = require("node:fs");
-const shelf = ["shelf", "covers"]
+const shelf = ["shelf", "covers", "detail"]
   .map((name) =>
     require("esbuild")
       .transformSync(fs.readFileSync("v2/" + name + ".ts", "utf8"), {

@@ -304,6 +304,164 @@ function loadShelfCover(address) {
   return request;
 }
 
+function detailGrid(body, s, p) {
+  const normal = s.episodes.filter((e) => e.type === 0).sort((a, b) => a.sort - b.sort);
+  const watched = normal.filter((e) => e.watched).length, ready = s.episodes.filter(
+    (e) => !e.watched && e.files?.some((f) => f.progress === 1 && f.localExists !== false)
+  ).length;
+  body.createEl("p", {
+    text: `\u5DF2\u770B ${watched} / ${s.total || normal.length || "\u5F85\u5B9A"} \u96C6 \xB7 ${ready} \u96C6\u5F85\u770B`,
+    cls: "al-episode-summary"
+  });
+  if (normal.length && watched >= (s.total || normal.length) && watched === normal.length && s.status !== 2)
+    button(
+      body,
+      "\u672C\u5B63\u5DF2\u770B\u5B8C \xB7 \u6807\u8BB0\u5B8C\u6210",
+      () => p.run(() => p.changeStatus(s, 2)),
+      "mod-cta"
+    );
+  const grid = body.createDiv("al-episode-grid");
+  const selected = s.episodes.find((e) => e.id === this.episodeFocus) || s.episodes.find(
+    (e) => !e.watched && e.files?.some((f) => f.progress === 1 && f.localExists !== false)
+  ) || normal.find((e) => !e.watched) || normal.at(-1) || s.episodes[0];
+  const special = s.episodes.filter((e) => e.type !== 0);
+  let spGrid;
+  if (special.length) {
+    const details = body.createEl("details", { cls: "al-specials" });
+    details.open = !!selected && special.includes(selected) || special.some(
+      (e) => !e.watched && e.files?.some((f) => f.progress === 1 && f.localExists !== false)
+    );
+    details.createEl("summary", { text: `\u7279\u522B\u7BC7\uFF08${special.length}\uFF09` });
+    spGrid = details.createDiv("al-episode-grid");
+  }
+  const today = C.japanBroadcastDate();
+  for (const e of s.episodes) {
+    const downloaded = e.files?.some(
+      (f) => f.progress === 1 && f.localExists !== false
+    ), airState = C.episodeAirState(e.airdate, today), future = airState === "future";
+    const unbroadcast = future || airState === "today";
+    const tile = button(
+      e.type === 0 ? grid : spGrid,
+      "",
+      () => {
+        this.episodeFocus = e.id;
+        this.renderDetail(
+          this.contentEl.querySelector(".al-detail"),
+          s
+        );
+      },
+      "al-episode-tile" + (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") + (!e.watched && !downloaded && e.files?.length && e.files.every((f) => f.localExists === false) ? " is-missing" : "") + (downloaded && !e.watched ? " is-ready" : "") + (e.watched ? " is-watched" : "") + (e.id === selected?.id ? " is-current" : "")
+    );
+    tile.title = `${e.type === 0 ? "\u6B63\u7BC7" : "\u7279\u522B\u7BC7"} ${e.ep || e.sort} \xB7 ${e.title || "\u6807\u9898\u672A\u516C\u5E03"}`;
+    tile.createEl("strong", {
+      text: e.type === 0 ? String(e.ep || e.sort) : "SP " + e.sort
+    });
+    tile.createSpan({
+      text: e.watched ? "\u5DF2\u770B" : downloaded ? "\u5F85\u770B" : e.files?.length ? e.files.every((f) => f.localExists === false) ? e.files.some((f) => f.unavailable) ? "\u76EE\u5F55\u79BB\u7EBF" : "\u6587\u4EF6\u7F3A\u5931" : e.files.every((f) => f.downloadState === "stalledDL") ? "\u4E0B\u8F7D\u505C\u6EDE" : "\u4E0B\u8F7D\u4E2D" : unbroadcast ? "\u672A\u64AD" : airState === "unknown" ? "\u64AD\u671F\u5F85\u5B9A" : "\u672A\u4E0B\u8F7D"
+    });
+  }
+  return selected;
+}
+function detailSubscription(body, s, p) {
+  const sub = s.subscription;
+  body.createEl("h3", {
+    text: sub.feed ? sub.enabled ? "\u8BA2\u9605\u4E2D" : "\u5DF2\u6682\u505C" : "\u672A\u8BA2\u9605"
+  });
+  body.createEl("p", {
+    text: sub.feed ? "" : "\u5C1A\u672A\u9009\u62E9\u5B57\u5E55\u7EC4",
+    cls: "al-muted"
+  });
+  body.createEl("p", {
+    text: sub.feed ? typeof sub.sourceGroup === "string" && sub.sourceGroup || sub.group || "\u5DF2\u8BA2\u9605" : ""
+  });
+  if (sub.feed) {
+    const tags = body.createDiv("al-version-tags");
+    for (const value of [
+      sub.profile?.quality || sub.quality,
+      sub.profile?.language || sub.language,
+      sub.profile?.codec,
+      sub.profile?.subtitle
+    ].filter((v) => v && v !== "\u672A\u6807\u6CE8"))
+      tags.createSpan({ text: value });
+  }
+  button(
+    body,
+    sub.feed ? "\u66F4\u6362\u5B57\u5E55\u7EC4" : "\u9009\u62E9\u5B57\u5E55\u7EC4",
+    () => p.subscriptionModal(s),
+    "mod-cta"
+  );
+  if (sub.feed) {
+    button(body, sub.enabled ? "\u6682\u505C" : "\u6062\u590D", () => p.toggleSubscription(s));
+    button(
+      body,
+      "\u79FB\u9664",
+      () => p.confirm(
+        "\u79FB\u9664\u81EA\u52A8\u8BA2\u9605\uFF1F",
+        "\u5C06\u79FB\u9664\u8FD9\u90E8\u756A\u5267\u7684 RSS \u548C\u89C4\u5219\uFF0C\u4FDD\u7559\u5DF2\u4E0B\u8F7D\u6587\u4EF6\u3001\u89C2\u770B\u4E0E\u8BC4\u4EF7\u8BB0\u5F55\u3002",
+        () => p.removeSubscriptionWithFeedback(s)
+      )
+    );
+    button(body, "\u81EA\u5B9A\u4E49 RSS", () => p.customRssModal(s));
+  }
+}
+async function rankFeeds(s, groups, single, read, active) {
+  const ranked = [];
+  const episodesById = new Map(
+    s.episodes.map((episode) => [episode.id, episode])
+  );
+  for (let offset = 0; offset < groups.length && active(); offset += 6) {
+    ranked.push(
+      ...await Promise.all(
+        groups.slice(offset, offset + 6).map(async (group) => {
+          const articles = await read(group.feed).catch(() => null);
+          const stats = C.groupUpdate(articles, single, (article) => {
+            const explicit = C.rssEpisodeId(s, article);
+            return single ? C.singleTarget(s, article) : explicit === void 0 ? C.resolveEpisode(s, article.title, null) : explicit === null ? null : episodesById.get(explicit);
+          });
+          return { group, articles, ...stats };
+        })
+      )
+    );
+  }
+  return ranked.sort(C.compareGroups);
+}
+function groupRow(output, { group, articles: cachedArticles, number, date, label }, single, format) {
+  const row = output.createDiv("al-result al-group-row");
+  row.createEl("strong", { text: group.name });
+  row.createSpan({
+    cls: "al-group-episode",
+    text: number && single ? label : number ? `\u7B2C ${number} \u96C6` : "\u2014",
+    attr: {
+      title: number ? "\u6700\u65B0\u96C6\u6570" : cachedArticles ? "\u6682\u65E0\u53EF\u8BC6\u522B\u96C6\u6570" : "\u66F4\u65B0\u4FE1\u606F\u6682\u4E0D\u53EF\u7528"
+    }
+  });
+  row.createSpan({
+    cls: "al-group-date",
+    text: Number.isFinite(date) ? C.formatDate(date, format) : "\u2014",
+    attr: { title: "\u66F4\u65B0\u65E5\u671F" }
+  });
+  return row;
+}
+function torrentTaskHashes(task) {
+  return [
+    ...new Set(
+      [task.hash, task.infohash_v1, task.infohash_v2].flatMap(
+        (h) => typeof h === "string" && h.trim() ? [h.trim().toLowerCase()] : []
+      )
+    )
+  ];
+}
+function taskRelease(task, releases) {
+  const candidates = /* @__PURE__ */ new Map();
+  for (const hash of torrentTaskHashes(task)) {
+    for (const [id, single] of releases.get(hash) || [])
+      candidates.set(id, single || candidates.get(id) === true);
+  }
+  if (candidates.size !== 1) return void 0;
+  const [[rssEpisodeId, rssSingleEpisode]] = candidates;
+  return { rssEpisodeId, rssSingleEpisode };
+}
+
 
 /*
  * AniLink-Obsidian
@@ -2179,41 +2337,7 @@ class Dashboard extends ItemView {
     if (this.tab === "episodes") {
       // Episode content is rendered by the dedicated progress panel.
     } else if (this.tab === "subscription") {
-      const sub = s.subscription;
-      body.createEl("h3", {
-        text: sub.feed ? (sub.enabled ? "订阅中" : "已暂停") : "未订阅",
-      });
-      body.createEl("p", {
-        text: sub.feed ? "" : "尚未选择字幕组",
-        cls: "al-muted",
-      });
-      body.createEl("p", {
-        text: sub.feed ? sub.sourceGroup || sub.group || "已订阅" : "",
-      });
-      if (sub.feed) {
-        const tags = body.createDiv("al-version-tags");
-        for (const value of [
-          sub.profile?.quality || sub.quality,
-          sub.profile?.language || sub.language,
-          sub.profile?.codec,
-          sub.profile?.subtitle,
-        ].filter((v) => v && v !== "未标注"))
-          tags.createSpan({ text: value });
-      }
-      button(body, sub.feed ? "更换字幕组" : "选择字幕组", () => p.subscriptionModal(s), "mod-cta");
-      if (sub.feed) {
-        button(body, sub.enabled ? "暂停" : "恢复", () =>
-          p.toggleSubscription(s),
-        );
-        button(body, "移除", () =>
-          p.confirm(
-            "移除自动订阅？",
-            "将移除这部番剧的 RSS 和规则，保留已下载文件、观看与评价记录。",
-            () => p.removeSubscriptionWithFeedback(s),
-          ),
-        );
-        button(body, "自定义 RSS", () => p.customRssModal(s));
-      }
+      detailSubscription(body, s, p);
     } else if (this.tab === "danmaku") {
       body.createEl("h3", { text: "B站弹幕" });
       body.createEl("p", {
@@ -3374,36 +3498,13 @@ AniLink.prototype.subscriptionModal = function (s) {
         const groups = sources.flatMap((source) => source.groups)
           .filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group));
         const single = C.singleMain(s);
-        const ranked = [];
-        const episodesById = new Map(s.episodes.map((episode) => [episode.id, episode]));
-        for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
-          ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
-            const articles = await this.readFeed(group.feed).catch(() => null);
-            const stats = C.groupUpdate(articles, single, article => {
-              const explicit = C.rssEpisodeId(s, article);
-              return single ? C.singleTarget(s, article) : explicit === undefined
-                ? C.resolveEpisode(s, article.title, null) : episodesById.get(explicit);
-            });
-            return { group, articles, ...stats };
-          })));
-        }
+        const ranked = await rankFeeds(s, groups, single, feed => this.readFeed(feed), () => current === gen);
         if (current !== gen) return;
         output.empty();
         if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
-        ranked.sort(C.compareGroups);
-        for (const { group, articles: cachedArticles, number, date, label } of ranked) {
-            const row = output.createDiv("al-result al-group-row");
-            row.createEl("strong", { text: group.name });
-            row.createSpan({
-              cls: "al-group-episode",
-              text: number && single ? label : number ? `第 ${number} 集` : "—",
-              attr: { title: number ? "最新集数" : cachedArticles ? "暂无可识别集数" : "更新信息暂不可用" },
-            });
-            row.createSpan({
-              cls: "al-group-date",
-              text: Number.isFinite(date) ? C.formatDate(date, this.state.settings.dateFormat) : "—",
-              attr: { title: "更新日期" },
-            });
+        for (const item of ranked) {
+            const {group, articles: cachedArticles} = item;
+            const row = groupRow(output,item,single,this.state.settings.dateFormat);
             button(row, "选择", () =>
               this.run(async () => {
                 const articles = cachedArticles ?? await this.readFeed(group.feed);
@@ -3981,9 +4082,6 @@ function torrentHashes(bytes, metadata = null) {
   const v2 = crypto.createHash("sha256").update(info).digest("hex");
   return [v1, v2, v2.slice(0, 40)];
 }
-function torrentTaskHashes(task) {
-  return [task.hash, task.infohash_v1, task.infohash_v2].filter(Boolean).map((value) => value.toLowerCase());
-}
 AniLink.prototype.rssReleaseHashes = async function (article) {
   const url = article.url || article.torrentURL || article.link;
   const published = C.rssTorrentHash(url) || C.rssTorrentHash(article.link);
@@ -4098,17 +4196,8 @@ AniLink.prototype.readDownloadFiles = async function () {
           rssBindings.set(task.category, this.rssFileBindings(show, (await feeds)?.[task.category]));
         }
         const releases = await rssBindings.get(task.category);
-        const candidates = new Map();
-        for (const hash of torrentTaskHashes(task)) {
-          for (const [id, singleEpisode] of releases.get(hash) || []) {
-            candidates.set(id, singleEpisode || candidates.get(id) === true);
-          }
-        }
-        if (candidates.size === 1) {
-          const [[id, singleEpisode]] = candidates;
-          identified.rssEpisodeId = id;
-          identified.rssSingleEpisode = singleEpisode;
-        }
+        const match = taskRelease(task, releases);
+        if (match) Object.assign(identified, match);
       }
       if (identified.rssEpisodeId) C.rememberRelease(show, torrentTaskHashes(task), identified.rssEpisodeId, !!identified.rssSingleEpisode);
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
@@ -4898,89 +4987,7 @@ Dashboard.prototype.renderFullDetail = function (el, s) {
   const p = this.p,
     body = el.querySelector(".al-tab-body");
   body.empty();
-  const normal = s.episodes
-    .filter((e) => e.type === 0)
-    .sort((a, b) => a.sort - b.sort);
-  const watched = normal.filter((e) => e.watched).length,
-    ready = s.episodes.filter(
-      (e) =>
-        !e.watched &&
-        e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-    ).length;
-  body.createEl("p", {
-    text: `已看 ${watched} / ${s.total || normal.length || "待定"} 集 · ${ready} 集待看`,
-    cls: "al-episode-summary",
-  });
-  if (normal.length && watched === normal.length && s.status !== 2)
-    button(
-      body,
-      "本季已看完 · 标记完成",
-      () => p.run(() => p.changeStatus(s, 2)),
-      "mod-cta",
-    );
-
-  const grid = body.createDiv("al-episode-grid");
-  const selected =
-    s.episodes.find((e) => e.id === this.episodeFocus) ||
-    s.episodes.find(
-      (e) =>
-        !e.watched &&
-        e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-    ) ||
-    normal.find((e) => !e.watched) ||
-    normal.at(-1);
-  const special = s.episodes.filter((e) => e.type !== 0);
-  let spGrid;
-  if (special.length) {
-    const details = body.createEl("details", { cls: "al-specials" });
-    details.open = special.includes(selected) || special.some(e => !e.watched && e.files?.some(f => f.progress === 1 && f.localExists !== false));
-    details.createEl("summary", { text: `特别篇（${special.length}）` });
-    spGrid = details.createDiv("al-episode-grid");
-  }
-  const today = C.japanBroadcastDate();
-  for (const e of s.episodes) {
-    const downloaded = e.files?.some(
-        (f) => f.progress === 1 && f.localExists !== false,
-      ),
-      airState = C.episodeAirState(e.airdate, today),
-      future = airState === "future";
-    const unbroadcast = future || airState === "today";
-    const tile = button(
-      e.type === 0 ? grid : spGrid,
-      "",
-      () => {
-        this.episodeFocus = e.id;
-        this.renderDetail(this.contentEl.querySelector(".al-detail"), s);
-      },
-      "al-episode-tile" +
-        (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") +
-        (!e.watched && !downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
-        (downloaded && !e.watched ? " is-ready" : "") +
-        (e.watched ? " is-watched" : "") +
-        (e.id === selected?.id ? " is-current" : ""),
-    );
-    tile.title = `${e.type === 0 ? "正篇" : "特别篇"} ${e.ep || e.sort} · ${e.title || "标题未公布"}`;
-    tile.createEl("strong", {
-      text: e.type === 0 ? String(e.ep || e.sort) : "SP " + e.sort,
-    });
-    tile.createSpan({
-      text: e.watched
-        ? "已看"
-        : downloaded
-          ? "待看"
-          : e.files?.length
-            ? e.files.every((f) => f.localExists === false)
-              ? e.files.some(f => f.unavailable) ? "目录离线" : "文件缺失"
-              : e.files.every((f) => f.downloadState === "stalledDL")
-                ? "下载停滞"
-                : "下载中"
-            : unbroadcast
-              ? "未播"
-                : airState === "unknown"
-                  ? "播期待定"
-                  : "未下载",
-    });
-  }
+  const selected = detailGrid.call(this, body, s, p);
   if (!selected) {
     body.createEl("p", {
       text: s.metadataError
@@ -5002,7 +5009,7 @@ Dashboard.prototype.renderFullDetail = function (el, s) {
     files = (e.files || []).filter(
       (f) => f.progress === 1 && f.localExists !== false,
     ),
-    airState = C.episodeAirState(e.airdate, today),
+    airState = C.episodeAirState(e.airdate, C.japanBroadcastDate()),
       future = airState === "future";
   if (!e.watched && !Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
     button(actions, "重新检查文件", () => p.run(async () => {

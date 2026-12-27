@@ -22,89 +22,7 @@ Dashboard.prototype.renderFullDetail = function (el, s) {
   const p = this.p,
     body = el.querySelector(".al-tab-body");
   body.empty();
-  const normal = s.episodes
-    .filter((e) => e.type === 0)
-    .sort((a, b) => a.sort - b.sort);
-  const watched = normal.filter((e) => e.watched).length,
-    ready = s.episodes.filter(
-      (e) =>
-        !e.watched &&
-        e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-    ).length;
-  body.createEl("p", {
-    text: `已看 ${watched} / ${s.total || normal.length || "待定"} 集 · ${ready} 集待看`,
-    cls: "al-episode-summary",
-  });
-  if (normal.length && watched === normal.length && s.status !== 2)
-    button(
-      body,
-      "本季已看完 · 标记完成",
-      () => p.run(() => p.changeStatus(s, 2)),
-      "mod-cta",
-    );
-
-  const grid = body.createDiv("al-episode-grid");
-  const selected =
-    s.episodes.find((e) => e.id === this.episodeFocus) ||
-    s.episodes.find(
-      (e) =>
-        !e.watched &&
-        e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-    ) ||
-    normal.find((e) => !e.watched) ||
-    normal.at(-1);
-  const special = s.episodes.filter((e) => e.type !== 0);
-  let spGrid;
-  if (special.length) {
-    const details = body.createEl("details", { cls: "al-specials" });
-    details.open = special.includes(selected) || special.some(e => !e.watched && e.files?.some(f => f.progress === 1 && f.localExists !== false));
-    details.createEl("summary", { text: `特别篇（${special.length}）` });
-    spGrid = details.createDiv("al-episode-grid");
-  }
-  const today = C.japanBroadcastDate();
-  for (const e of s.episodes) {
-    const downloaded = e.files?.some(
-        (f) => f.progress === 1 && f.localExists !== false,
-      ),
-      airState = C.episodeAirState(e.airdate, today),
-      future = airState === "future";
-    const unbroadcast = future || airState === "today";
-    const tile = button(
-      e.type === 0 ? grid : spGrid,
-      "",
-      () => {
-        this.episodeFocus = e.id;
-        this.renderDetail(this.contentEl.querySelector(".al-detail"), s);
-      },
-      "al-episode-tile" +
-        (unbroadcast && !e.watched && !e.files?.length ? " is-future" : "") +
-        (!e.watched && !downloaded && e.files?.length && e.files.every(f => f.localExists === false) ? " is-missing" : "") +
-        (downloaded && !e.watched ? " is-ready" : "") +
-        (e.watched ? " is-watched" : "") +
-        (e.id === selected?.id ? " is-current" : ""),
-    );
-    tile.title = `${e.type === 0 ? "正篇" : "特别篇"} ${e.ep || e.sort} · ${e.title || "标题未公布"}`;
-    tile.createEl("strong", {
-      text: e.type === 0 ? String(e.ep || e.sort) : "SP " + e.sort,
-    });
-    tile.createSpan({
-      text: e.watched
-        ? "已看"
-        : downloaded
-          ? "待看"
-          : e.files?.length
-            ? e.files.every((f) => f.localExists === false)
-              ? e.files.some(f => f.unavailable) ? "目录离线" : "文件缺失"
-              : e.files.every((f) => f.downloadState === "stalledDL")
-                ? "下载停滞"
-                : "下载中"
-            : unbroadcast
-              ? "未播"
-                : airState === "unknown"
-                  ? "播期待定"
-                  : "未下载",
-    });
-  }
+  const selected = detailGrid.call(this, body, s, p);
   if (!selected) {
     body.createEl("p", {
       text: s.metadataError
@@ -126,7 +44,7 @@ Dashboard.prototype.renderFullDetail = function (el, s) {
     files = (e.files || []).filter(
       (f) => f.progress === 1 && f.localExists !== false,
     ),
-    airState = C.episodeAirState(e.airdate, today),
+    airState = C.episodeAirState(e.airdate, C.japanBroadcastDate()),
       future = airState === "future";
   if (!e.watched && !Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
     button(actions, "重新检查文件", () => p.run(async () => {

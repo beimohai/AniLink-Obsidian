@@ -504,36 +504,13 @@ AniLink.prototype.subscriptionModal = function (s) {
         const groups = sources.flatMap((source) => source.groups)
           .filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group));
         const single = C.singleMain(s);
-        const ranked = [];
-        const episodesById = new Map(s.episodes.map((episode) => [episode.id, episode]));
-        for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
-          ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
-            const articles = await this.readFeed(group.feed).catch(() => null);
-            const stats = C.groupUpdate(articles, single, article => {
-              const explicit = C.rssEpisodeId(s, article);
-              return single ? C.singleTarget(s, article) : explicit === undefined
-                ? C.resolveEpisode(s, article.title, null) : episodesById.get(explicit);
-            });
-            return { group, articles, ...stats };
-          })));
-        }
+        const ranked = await rankFeeds(s, groups, single, feed => this.readFeed(feed), () => current === gen);
         if (current !== gen) return;
         output.empty();
         if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
-        ranked.sort(C.compareGroups);
-        for (const { group, articles: cachedArticles, number, date, label } of ranked) {
-            const row = output.createDiv("al-result al-group-row");
-            row.createEl("strong", { text: group.name });
-            row.createSpan({
-              cls: "al-group-episode",
-              text: number && single ? label : number ? `第 ${number} 集` : "—",
-              attr: { title: number ? "最新集数" : cachedArticles ? "暂无可识别集数" : "更新信息暂不可用" },
-            });
-            row.createSpan({
-              cls: "al-group-date",
-              text: Number.isFinite(date) ? C.formatDate(date, this.state.settings.dateFormat) : "—",
-              attr: { title: "更新日期" },
-            });
+        for (const item of ranked) {
+            const {group, articles: cachedArticles} = item;
+            const row = groupRow(output,item,single,this.state.settings.dateFormat);
             button(row, "选择", () =>
               this.run(async () => {
                 const articles = cachedArticles ?? await this.readFeed(group.feed);

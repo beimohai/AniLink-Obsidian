@@ -1,0 +1,80 @@
+/*
+ * AniLink-Obsidian
+ * Copyright (C) 2026 北漠海 (beimohai)
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+const test = require("node:test"),
+  assert = require("node:assert/strict"),
+  vm = require("node:vm");
+const labels = [];
+const el = { createDiv: () => el, createSpan: () => el, createEl: () => el };
+const { detailGrid, rankFeeds, taskRelease } = vm.runInNewContext(
+  require("../scripts/shelf-source.cjs") +
+    ";({detailGrid,rankFeeds,taskRelease})",
+  {
+    C: require("../core"),
+    button: (_, label) => {
+      labels.push(label);
+      return el;
+    },
+  },
+);
+test("partial main episode metadata cannot mark the season complete", () => {
+  const e = { id: 1, type: 0, sort: 1, watched: true, files: [] };
+  const show = { episodes: [e], total: 12 };
+  assert.equal(detailGrid.call({}, el, show, {}), e);
+  assert.ok(!labels.some((x) => x.includes("标记完成")));
+  show.total = 1;
+  detailGrid.call({}, el, show, {});
+  assert.ok(labels.some((x) => x.includes("标记完成")));
+});
+test("task aliases must agree on an episode", () => {
+  const task = { hash: "AA", infohash_v2: "bb" };
+  const map = new Map([
+    ["aa", new Map([[10, false]])],
+    ["bb", new Map([[10, true]])],
+  ]);
+  assert.equal(taskRelease(task, map).rssSingleEpisode, true);
+  map.get("bb").set(11, true);
+  assert.equal(taskRelease(task, map), undefined);
+});
+test("rank feeds by explicit episodes and publication time even if a feed fails", async () => {
+  const groups = ["late", "offline", "early"].map((feed) => ({
+    feed,
+    name: feed,
+  }));
+  const rows = await rankFeeds(
+    { episodes: [{ type: 0, id: 123, sort: 7 }] },
+    groups,
+    false,
+    async (feed) => {
+      if (feed === "offline") throw Error("offline");
+      return [
+        {
+          title: "x",
+          bangumiEpisodeId: 123,
+          date: feed === "late" ? "2026-01-02" : "2026-01-01",
+        },
+      ];
+    },
+    () => true,
+  );
+  assert.deepEqual(
+    Array.from(rows, (x) => x.group.name),
+    ["early", "late", "offline"],
+  );
+  assert.equal(rows[0].number, 7);
+});

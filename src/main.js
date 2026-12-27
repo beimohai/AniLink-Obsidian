@@ -332,41 +332,7 @@ class Dashboard extends ItemView {
     if (this.tab === "episodes") {
       // Episode content is rendered by the dedicated progress panel.
     } else if (this.tab === "subscription") {
-      const sub = s.subscription;
-      body.createEl("h3", {
-        text: sub.feed ? (sub.enabled ? "订阅中" : "已暂停") : "未订阅",
-      });
-      body.createEl("p", {
-        text: sub.feed ? "" : "尚未选择字幕组",
-        cls: "al-muted",
-      });
-      body.createEl("p", {
-        text: sub.feed ? sub.sourceGroup || sub.group || "已订阅" : "",
-      });
-      if (sub.feed) {
-        const tags = body.createDiv("al-version-tags");
-        for (const value of [
-          sub.profile?.quality || sub.quality,
-          sub.profile?.language || sub.language,
-          sub.profile?.codec,
-          sub.profile?.subtitle,
-        ].filter((v) => v && v !== "未标注"))
-          tags.createSpan({ text: value });
-      }
-      button(body, sub.feed ? "更换字幕组" : "选择字幕组", () => p.subscriptionModal(s), "mod-cta");
-      if (sub.feed) {
-        button(body, sub.enabled ? "暂停" : "恢复", () =>
-          p.toggleSubscription(s),
-        );
-        button(body, "移除", () =>
-          p.confirm(
-            "移除自动订阅？",
-            "将移除这部番剧的 RSS 和规则，保留已下载文件、观看与评价记录。",
-            () => p.removeSubscriptionWithFeedback(s),
-          ),
-        );
-        button(body, "自定义 RSS", () => p.customRssModal(s));
-      }
+      detailSubscription(body, s, p);
     } else if (this.tab === "danmaku") {
       body.createEl("h3", { text: "B站弹幕" });
       body.createEl("p", {

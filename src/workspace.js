@@ -291,9 +291,6 @@ function torrentHashes(bytes, metadata = null) {
   const v2 = crypto.createHash("sha256").update(info).digest("hex");
   return [v1, v2, v2.slice(0, 40)];
 }
-function torrentTaskHashes(task) {
-  return [task.hash, task.infohash_v1, task.infohash_v2].filter(Boolean).map((value) => value.toLowerCase());
-}
 AniLink.prototype.rssReleaseHashes = async function (article) {
   const url = article.url || article.torrentURL || article.link;
   const published = C.rssTorrentHash(url) || C.rssTorrentHash(article.link);
@@ -408,17 +405,8 @@ AniLink.prototype.readDownloadFiles = async function () {
           rssBindings.set(task.category, this.rssFileBindings(show, (await feeds)?.[task.category]));
         }
         const releases = await rssBindings.get(task.category);
-        const candidates = new Map();
-        for (const hash of torrentTaskHashes(task)) {
-          for (const [id, singleEpisode] of releases.get(hash) || []) {
-            candidates.set(id, singleEpisode || candidates.get(id) === true);
-          }
-        }
-        if (candidates.size === 1) {
-          const [[id, singleEpisode]] = candidates;
-          identified.rssEpisodeId = id;
-          identified.rssSingleEpisode = singleEpisode;
-        }
+        const match = taskRelease(task, releases);
+        if (match) Object.assign(identified, match);
       }
       if (identified.rssEpisodeId) C.rememberRelease(show, torrentTaskHashes(task), identified.rssEpisodeId, !!identified.rssSingleEpisode);
       const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
