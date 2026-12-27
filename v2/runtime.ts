@@ -160,10 +160,11 @@ class Desktop extends (Base as new (
   readonly incrementalProgress = true;
   readonly queries = new QueryCache();
   private shelfUpdates = new ShelfUpdates();
-  private frame?: number;
-  updateProgressView(target:Parameters<ShelfUpdates["update"]>[0]){
-    if(!target.contentEl?.querySelector(".al2-cards")?.isConnected)return false;
-    this.shelfUpdates.update(target,this.state);
+  private cancelFrame?: () => void;
+  updateProgressView(target: Parameters<ShelfUpdates["update"]>[0]) {
+    if (!target.contentEl?.querySelector(".al2-cards")?.isConnected)
+      return false;
+    this.shelfUpdates.update(target, this.state);
     return true;
   }
   redraw(quiet = false) {
@@ -173,9 +174,10 @@ class Desktop extends (Base as new (
       typeof window.requestAnimationFrame !== "function"
     )
       return super.redraw(quiet);
-    if (this.frame !== undefined || this.disposed) return;
-    this.frame = window.requestAnimationFrame(() => {
-      this.frame = undefined;
+    if (this.cancelFrame || this.disposed) return;
+    const paint = () => {
+      this.cancelFrame?.();
+      this.cancelFrame = undefined;
       if (this.disposed) return;
       for (const leaf of this.app.workspace.getLeavesOfType(view)) {
         this.shelfUpdates.update(
@@ -183,7 +185,14 @@ class Desktop extends (Base as new (
           this.state,
         );
       }
-    });
+    };
+    // A window can be minimized after requesting the frame.
+    const frame = window.requestAnimationFrame(paint);
+    const fallback = window.setTimeout(paint, 250);
+    this.cancelFrame = () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(fallback);
+    };
   }
   private readonly subscriptions = new Lane(3, 600000);
   private readonly reads = new Lane(4);
@@ -535,7 +544,8 @@ class Desktop extends (Base as new (
     this.register(() => {
       this.queries.clear();
       this.feedXml.clear();
-      if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
+      this.cancelFrame?.();
+      this.cancelFrame = undefined;
       this.subscriptions.close();
       this.submissions.close();
       this.reads.close();
@@ -608,11 +618,12 @@ class Desktop extends (Base as new (
     if (this.disposed) return;
     const snapshot = JSON.stringify(files);
     const signature = () => snapshot + bindingState(this.state.shows);
+    const before = signature();
     // Recheck disk periodically in case a filesystem notification was lost.
     if (
       !this.pendingIndexSave &&
       Date.now() < this.checkAfter &&
-      this.lastIndex === signature()
+      this.lastIndex === before
     )
       return;
     const { valid, retry } = await readBindings(
@@ -622,7 +633,7 @@ class Desktop extends (Base as new (
     );
     if (this.disposed) return;
     const changed = mergeBindings(this.state.shows, valid);
-    const next = retry ? "" : signature();
+    const next = retry ? "" : changed ? signature() : before;
     this.pendingIndexSave ||= changed;
     if (this.pendingIndexSave) {
       await this.persist();

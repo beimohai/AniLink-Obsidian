@@ -276,7 +276,19 @@ async function test() {
       ["bar.mkv", "foo.mkv"],
     );
     assert.equal(mergeBindings(shelf, result.valid), false);
+    const duplicates = [
+      {
+        episodes: [
+          { id: 1, files: [] },
+          { id: 1, files: [] },
+        ],
+      },
+    ];
+    assert.equal(mergeBindings(duplicates, result.valid), false);
     const before = bindingState(shelf);
+    episodes[0].files[0].progress = 0;
+    assert.notEqual(bindingState(shelf), before);
+    episodes[0].files[0].progress = 1;
     const manual = {
       ...episodes[0].files[0],
       hash: h.toUpperCase(),

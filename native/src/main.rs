@@ -63,30 +63,55 @@ fn stage_files(batch: &[PathBuf], root: &Path, db: &Connection) -> R<()> {
     };
     let mut insert = db.prepare_cached("INSERT INTO seen VALUES(?,?,?)")?;
     for (path, m) in batch.iter().zip(stats) {
-        if !m.is_file() {
-            continue;
-        }
-        let name = path.strip_prefix(root)?.to_str().ok_or("invalid path")?;
-        let stamp = m
-            .modified()?
-            .duration_since(UNIX_EPOCH)?
-            .as_nanos()
-            .to_string();
-        insert.execute(params![name, m.len(), stamp])?;
+        stage_entry(&mut insert, root, path, &m)?;
     }
+    Ok(())
+}
+fn stage_entry(
+    insert: &mut rusqlite::Statement<'_>,
+    root: &Path,
+    path: &Path,
+    m: &fs::Metadata,
+) -> R<()> {
+    if !m.is_file() {
+        return Ok(());
+    }
+    let name = path.strip_prefix(root)?.to_str().ok_or("invalid path")?;
+    let stamp = m
+        .modified()?
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .to_string();
+    insert.execute(params![name, m.len(), stamp])?;
     Ok(())
 }
 fn scan(dir: &Path, root: &Path, db: &Connection) -> R<()> {
     let mut dirs = vec![dir.to_owned()];
+    #[cfg(windows)]
+    let mut insert = db.prepare_cached("INSERT INTO seen VALUES(?,?,?)")?;
+    #[cfg(not(windows))]
     let mut batch = Vec::with_capacity(512);
     while let Some(folder) = dirs.pop() {
         for entry in fs::read_dir(folder)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() {
-                dirs.push(entry.path())
-            } else if kind.is_file() && video(&entry.path()) {
-                batch.push(entry.path());
+                dirs.push(entry.path());
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !video(&path) {
+                continue;
+            }
+            // Windows returns size and last-write time as part of directory enumeration.
+            #[cfg(windows)]
+            stage_entry(&mut insert, root, &path, &entry.metadata()?)?;
+            #[cfg(not(windows))]
+            {
+                batch.push(path);
                 if batch.len() == 512 {
                     stage_files(&batch, root, db)?;
                     batch.clear();
@@ -94,7 +119,9 @@ fn scan(dir: &Path, root: &Path, db: &Connection) -> R<()> {
             }
         }
     }
-    stage_files(&batch, root, db)
+    #[cfg(not(windows))]
+    stage_files(&batch, root, db)?;
+    Ok(())
 }
 enum Input {
     Request(String),
@@ -118,10 +145,12 @@ fn delta(db: &mut Connection, root: &Path, changed: &std::collections::HashSet<P
                 stage_files(std::slice::from_ref(path), root, &tx)?;
             }
         } else {
-            let prefix = format!("{}{}", name, std::path::MAIN_SEPARATOR);
+            let sep = std::path::MAIN_SEPARATOR;
+            let prefix = format!("{name}{sep}");
+            let end = format!("{name}{}", (sep as u8 + 1) as char);
             tx.execute(
-                "DELETE FROM files WHERE substr(path,1,length(?1))=?1",
-                [prefix],
+                "DELETE FROM files WHERE path>=?1 AND path<?2",
+                [prefix, end],
             )?;
         }
         tx.execute("DELETE FROM files WHERE path=? AND NOT EXISTS(SELECT 1 FROM seen WHERE seen.path=files.path AND seen.size=files.size AND seen.stamp=files.stamp)",[name])?;
@@ -562,5 +591,24 @@ fn process_tasks(db: &mut Connection, root: &Path) -> R<()> {
             eprintln!("task {name}: {e}")
         }
     }
+    Ok(())
+}
+
+#[test]
+fn removed_directory_keeps_similar_names() -> R<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT,episode INTEGER,hash TEXT,idx INTEGER);
+ CREATE TEMP TABLE seen(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT);")?;
+    let root = std::env::temp_dir().join(format!("anilink-missing-{}", std::process::id()));
+    assert!(!root.exists());
+    for name in ["show", "show2", "show-extra", "show_2", "show.2"] {
+        db.execute(
+            "INSERT INTO files(path) VALUES(?)",
+            [Path::new(name).join("a.mkv").to_str().unwrap()],
+        )?;
+    }
+    delta(&mut db, &root, &[root.join("show")].into_iter().collect())?;
+    let count: i64 = db.query_row("SELECT count(*) FROM files", [], |row| row.get(0))?;
+    assert_eq!(count, 4);
     Ok(())
 }

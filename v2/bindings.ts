@@ -22,11 +22,16 @@ function outside(root: string, path: string) {
   return !rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel);
 }
 export function bindingState(shows: Shelf) {
-  return JSON.stringify(
-    shows.map((show) =>
-      show.episodes.map((ep) => [
-        ep.id,
-        ep.files.map((f) => [
+  // Empty episodes still matter when new metadata arrives, but do not need
+  // nested arrays or per-file projections on each five-second index poll.
+  const ids: number[] = [];
+  const entries: unknown[] = [];
+  for (const show of shows)
+    for (const ep of show.episodes) {
+      ids.push(ep.id);
+      for (const f of ep.files)
+        entries.push([
+          ep.id,
           f.hash,
           f.index,
           f.path,
@@ -35,10 +40,12 @@ export function bindingState(shows: Shelf) {
           f.localOnly,
           f.localIdentity,
           f.episodeId,
-        ]),
-      ]),
-    ),
-  );
+          f.size,
+          f.progress,
+          f.name,
+        ]);
+    }
+  return JSON.stringify([ids, entries]);
 }
 
 export async function readBindings(
@@ -95,7 +102,15 @@ export async function readBindings(
 export function mergeBindings(shows: Shelf, files: File[]) {
   const occupied = new Set<string>(),
     paths = new Set<string>();
-  const episodes = shows.flatMap((s) => s.episodes);
+  const episodes: Shelf[number]["episodes"] = [];
+  const seen = new Set<number>(),
+    ambiguous = new Set<number>();
+  for (const show of shows)
+    for (const ep of show.episodes) {
+      episodes.push(ep);
+      if (seen.has(ep.id)) ambiguous.add(ep.id);
+      seen.add(ep.id);
+    }
   for (const ep of episodes)
     for (const f of ep.files) {
       if (f.labVerified) continue;
@@ -105,17 +120,20 @@ export function mergeBindings(shows: Shelf, files: File[]) {
   const groups = new Map<number, Map<string, File>>();
   for (const file of files) {
     const id = file.episodeId;
-    if (!id || occupied.has(key(file)) || paths.has(pathKey(file.path)))
-      continue;
+    if (!id || !seen.has(id) || ambiguous.has(id)) continue;
+    const coordinate = key(file),
+      path = pathKey(file.path);
+    if (occupied.has(coordinate) || paths.has(path)) continue;
     const group = groups.get(id) ?? new Map<string, File>();
-    group.set(key(file), file);
+    group.set(coordinate, file);
     groups.set(id, group);
-    occupied.add(key(file));
-    paths.add(pathKey(file.path));
+    occupied.add(coordinate);
+    paths.add(path);
   }
   let changed = false;
   for (const ep of episodes) {
     const group = groups.get(ep.id);
+    if (!group && !ep.files.some((f) => f.labVerified)) continue;
     const kept = ep.files.filter((old) => {
       if (!old.labVerified) return true;
       const file = group?.get(key(old));
