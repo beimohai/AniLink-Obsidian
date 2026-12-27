@@ -75,11 +75,7 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
         data.extend_from_slice(&bytes);
         write!(data, "\r\n--{boundary}--\r\n")?;
         // Claim before submission. Never blindly retry an uncertain POST.
-        if db.execute(
-            "UPDATE jobs SET state='submitted' WHERE hash=? AND state='queued'",
-            [hash],
-        )? > 0
-        {
+        if reserve(db, hash)? {
             let mut response = client
                 .post(format!("{api}/add"))
                 .header(
@@ -98,8 +94,16 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
             {
                 return Err("download not accepted".into());
             }
+            confirmed(db, hash)?;
         }
         return Ok(false);
+    }
+    if rows.len() == 1
+        && rows[0]["hash"]
+            .as_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+    {
+        confirmed(db, hash)?;
     }
     if rows.len() != 1
         || !rows[0]["hash"]
@@ -176,4 +180,39 @@ mod tests {
         assert!(!eligible(&data, &jobs));
         assert!(!eligible(&Value::Null, &jobs));
     }
+}
+
+// A reservation survives a crash between POST and acknowledgement. Retry only
+// after a fresh empty WebUI lookup and a fresh subscription eligibility check.
+fn reserve(db: &mut Connection, hash: &str) -> R<bool> {
+    let tx = db.transaction()?;
+    let updated=tx.execute("INSERT INTO submission_retry(hash,attempts,due)
+ SELECT ?1,1,unixepoch()+30 WHERE EXISTS(SELECT 1 FROM jobs WHERE hash=?1 AND state='queued')
+ ON CONFLICT(hash) DO UPDATE SET attempts=min(attempts+1,6),due=unixepoch()+min(900,30*(1<<attempts))
+ WHERE due<=unixepoch()",[hash])?;
+    tx.commit()?;
+    Ok(updated == 1)
+}
+fn confirmed(db: &mut Connection, hash: &str) -> R<()> {
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE jobs SET state='submitted' WHERE hash=? AND state='queued'",
+        [hash],
+    )?;
+    tx.execute("DELETE FROM submission_retry WHERE hash=?", [hash])?;
+    tx.commit()?;
+    Ok(())
+}
+#[test]
+fn submission_is_retryable_until_acknowledged() -> R<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE jobs(hash TEXT,state TEXT); INSERT INTO jobs VALUES('test','queued');
+ CREATE TABLE submission_retry(hash TEXT PRIMARY KEY, attempts INTEGER NOT NULL,due INTEGER NOT NULL);")?;
+    assert!(reserve(&mut db, "test")?);
+    assert!(!reserve(&mut db, "test")?);
+    db.execute_batch("UPDATE submission_retry SET due=0")?;
+    assert!(reserve(&mut db, "test")?);
+    confirmed(&mut db, "test")?;
+    assert!(!reserve(&mut db, "test")?);
+    Ok(())
 }

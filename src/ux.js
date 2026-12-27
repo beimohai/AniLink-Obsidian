@@ -16,7 +16,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-AniLink.prototype.run = function (fn, quiet = false) {
+AniLink.prototype.run = function (fn, quiet = false, progressOnly = false) {
   if (quiet) return this.background("下载刷新", fn);
   const execute = async () => {
     if (this.disposed) return;
@@ -31,7 +31,7 @@ AniLink.prototype.run = function (fn, quiet = false) {
       new Notice(message, 8000);
     } finally {
       this.busy = false;
-      this.redraw();
+      this.redraw(progressOnly && !!this.incrementalProgress);
     }
   };
   this.foregroundChain = (this.foregroundChain || Promise.resolve()).then(
@@ -589,25 +589,10 @@ Dashboard.prototype.renderStableWorkspace = function (el, s) {
     this.trendSubject === s.id &&
     this.trendGuest?.isConnected
   ) {
-    if (this.p.renderSections?.(this, el, s)) return;
-    const temp = el.ownerDocument.createElement("div");
-    this.renderingSections = true;
-    try {
-      this.renderWatchSection(temp, s);
-    } finally {
-      this.renderingSections = false;
-    }
-    el.querySelector(".al-detail-head").replaceWith(
-      temp.querySelector(".al-detail-head"),
-    );
-    for (const child of [...body.children]) if (child !== trend) child.remove();
-    for (const child of [...temp.querySelector(".al-flat-workspace").children])
-      if (!child.classList.contains("al-section-trend"))
-        body.insertBefore(child, trend);
-  } else {
-    el.empty();
-    this.renderWatchSection(el, s);
+    if(renderSections(this,el,s))return;
   }
+  el.empty();
+  this.renderWatchSection(el, s);
   this.alignWorkspace?.();
   this.fitInformation?.();
 };
@@ -923,15 +908,7 @@ Dashboard.prototype.bindRefreshAction = function () {
     refresh.textContent = "刷新";
     refresh.onclick = () => this.p.refreshAndReopen();
   }
-  button(bar, "新番表", () => {
-    if (this.p.seasonUrl) return this.p.openWebsite(this.p.seasonUrl());
-    const now = new Date();
-    const month = String(Math.floor(now.getMonth() / 3) * 3 + 1).padStart(
-      2,
-      "0",
-    );
-    this.p.openWebsite(`https://yuc.wiki/${now.getFullYear()}${month}/`);
-  });
+  button(bar, "新番表", () => this.p.openWebsite(seasonUrl()));
 };
 Dashboard.prototype.renderSubscriptionToggle = function (el, show) {
   this.renderInlineSubscription(el, show);

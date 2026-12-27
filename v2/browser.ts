@@ -150,7 +150,7 @@ export class SubjectView extends ItemView {
         fail(err.errorDescription || "加载失败");
     });
     guest.addEventListener("render-process-gone", () => fail("网页进程已退出"));
-    let checking = false;
+    let checking = -1;
     const show = async () => {
       if (closed || !committed || failed) return;
       const version = revision;
@@ -161,11 +161,11 @@ export class SubjectView extends ItemView {
         return;
       }
       if (!/^https?:\/\//i.test(address)) return;
-      if (checking) return;
-      checking = true;
+      if (checking === version) return;
+      checking = version;
       try {
         const visible = await guest.executeJavaScript(
-          "Boolean(document.body?.innerText.trim())",
+          'Boolean(document.body?.innerText.trim() || document.querySelector("video,canvas,iframe,img")?.getBoundingClientRect().width)',
         );
         if (
           closed ||
@@ -177,7 +177,7 @@ export class SubjectView extends ItemView {
       } catch {
         return;
       } finally {
-        checking = false;
+        if (checking === version) checking = -1;
       }
       window.clearInterval(probe);
       window.clearTimeout(timer);

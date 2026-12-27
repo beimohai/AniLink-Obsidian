@@ -515,24 +515,7 @@ Dashboard.prototype.renderDetail = function (el, show) {
 const settingsOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await settingsOnload.call(this);
-  const synchronize = async () => {
-    if (this.settingsSyncRunning || !this.state.settings.bgmToken) return;
-    this.settingsSyncRunning = true;
-    try {
-      await this.pullAccount();
-      await this.sync();
-      this.lastSettingsSync = Date.now();
-    } finally {
-      this.settingsSyncRunning = false;
-    }
-  };
-  this.lastSettingsSync = Date.now();
-  this.registerInterval(window.setInterval(() => {
-    const minutes = Number(this.state.settings.bgmSyncMinutes);
-    if (minutes > 0 && Date.now() - this.lastSettingsSync >= Math.max(1, minutes) * 60000)
-      this.background("Bangumi 自动同步", synchronize);
-  }, 30000));
-  if (this.state.settings.bgmSyncStartup !== false) this.background("Bangumi 启动同步", synchronize);
+  installPolling(this);
 };
 
 const settingsUnload = AniLink.prototype.onunload;

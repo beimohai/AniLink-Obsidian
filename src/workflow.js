@@ -151,7 +151,7 @@ AniLink.prototype.markThrough = async function (s, target) {
     if (leaf.view.selected !== s.id) continue;
     const next = C.nextEpisode(s, target);
     if (next) leaf.view.episodeFocus = next.id;
-    leaf.view.render();
+    if (!this.updateProgressView?.(leaf.view)) leaf.view.render();
   }
   this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();

@@ -15,12 +15,26 @@ fn num(d: &B, k: &str) -> R<usize> {
     }
     Err("missing length".into())
 }
+// The daemon can parse one torrent several times per tick. Reuse only
+// byte-identical documents and bound retained memory to one small torrent.
+thread_local! {
+ static LAST_META:std::cell::RefCell<Option<(Vec<u8>,B,String)>>=const {std::cell::RefCell::new(None)};
+}
 fn read(root: &Path, q: &Value) -> R<(B, String)> {
     let path = local(root, q["torrent"].as_str().ok_or("torrent")?)?;
     if path.metadata()?.len() > 16777216 {
         return Err("oversized torrent".into());
     }
     let raw = fs::read(path)?;
+    if let Some(hit) = LAST_META.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(data, _, _)| *data == raw)
+            .map(|(_, meta, hash)| (meta.clone(), hash.clone()))
+    }) {
+        return Ok(hit);
+    }
     let meta: B = serde_bencode::from_bytes(&raw)?;
     let info = get(&meta, "info").ok_or("info")?;
     let encoded = serde_bencode::to_bytes(info)?;
@@ -28,6 +42,9 @@ fn read(root: &Path, q: &Value) -> R<(B, String)> {
         return Err("noncanonical metainfo".into());
     }
     let hash = format!("{:x}", Sha1::digest(encoded));
+    if raw.len() <= 524288 {
+        LAST_META.with(|cache| *cache.borrow_mut() = Some((raw, meta.clone(), hash.clone())));
+    }
     Ok((meta, hash))
 }
 pub fn single(root: &Path, q: &Value) -> R<Option<String>> {

@@ -111,50 +111,7 @@ Connections.prototype.display = function () {
     if (["bgmMirror", "bgmMirrorWeb", "bgmMirrorApi", "bgmMirrorData"].includes(key)) p.background("更新番剧数据源", () => p.refreshDisplayMetadata());
     if (key === "rssDefaultQuality" || key === "rssDefaultLanguage" || key === "rssDefaultExclude") await p.applyRssDefaults();
   };
-  const text = (name, key, description = "", password = false) => {
-    const row = new Setting(el).setName(name).setDesc(description);
-    let input;
-    row.addText((control) => {
-      input = control.inputEl;
-      control.setValue(String(s[key] ?? ""));
-      input.type = password ? "password" : "text";
-      input.addEventListener("blur", () => { if (!input.validity.valid) input.reportValidity(); });
-      control.onChange((value) => {
-        const error = p.validateSetting?.(key, value.trim()) || "";
-        input.setCustomValidity(error);
-        if (!error) p.run(() => save(key, value.trim()));
-      });
-    });
-    if (password)
-      row.settingEl.addClass("al-password-setting");
-    if (password)
-      row.addExtraButton((control) => {
-        const refresh = () => control.setIcon(input.type === "password" ? "eye-off" : "eye");
-        refresh();
-        control.setTooltip("显示或隐藏密码").onClick(() => {
-          input.type = input.type === "password" ? "text" : "password";
-          refresh();
-        });
-      });
-    return { row, input: () => input };
-  };
-  const widgets = p.settingsControls?.(el, s, save, fn => p.run(fn));
-  const choice = widgets?.choice || ((name, key, values, fallback, description = "") =>
-    new Setting(el).setName(name).setDesc(description).addDropdown((control) =>
-      control.addOptions(values).setValue(String(s[key] ?? fallback)).onChange((value) => p.run(() => save(key, value))),
-    ));
-  const toggle = widgets?.toggle || ((name, key, fallback, description = "", changed = () => {}) => {
-    const row = new Setting(el).setName(name).setDesc(description);
-    let input;
-    row.addToggle((control) => {
-      input = control.toggleEl;
-      control.setValue(s[key] ?? fallback).onChange((value) => {
-        changed(value);
-        p.run(() => save(key, value));
-      });
-    });
-    return { row, input: () => input };
-  });
+  const {text,choice,toggle}=settingsControls(el,s,save,fn=>p.run(fn));
   const picker = (row, getInput, directory) =>
     sideAction(row, "选择路径", () =>
       p.run(async () => {

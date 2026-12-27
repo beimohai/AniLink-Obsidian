@@ -23,7 +23,7 @@ type Releases = Map<string, Map<number, boolean>>;
 interface DownloadHost {
   disposed?: boolean;
   downloadFileSync?: Promise<void>;
-  rescanRequested?: boolean;
+  downloadRescanRequested?: boolean;
   readDownloadFiles(): Promise<void>;
   rssBindingFeedCache?: Map<string, Reading>;
   readFeed(url: string): Promise<Article[]>;
@@ -43,16 +43,16 @@ declare const C: {
 };
 export function scanTasks(host: DownloadHost) {
   if (host.downloadFileSync) {
-    host.rescanRequested = true;
+    host.downloadRescanRequested = true;
     return host.downloadFileSync;
   }
   host.downloadFileSync = Promise.resolve().then(async () => {
     try {
       do {
-        host.rescanRequested = false;
+        host.downloadRescanRequested = false;
         if (host.disposed) return;
         await host.readDownloadFiles();
-      } while (host.rescanRequested);
+      } while (host.downloadRescanRequested);
     } finally {
       host.downloadFileSync = undefined;
     }

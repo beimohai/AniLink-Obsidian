@@ -115,7 +115,7 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
     if (this.retireCompletedFeed(s)) {
       await this.persist();
     }
-    this.redraw();
+    this.redraw(!!this.incrementalProgress);
     return;
   }
   if (s.subscription.enabled) {

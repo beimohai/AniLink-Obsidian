@@ -1,5 +1,5 @@
 import { relative, isAbsolute, join, sep } from "node:path";
-import { readdir, rename, unlink, rmdir, stat } from "node:fs/promises";
+import { readdir, rename, unlink, rmdir, lstat } from "node:fs/promises";
 import type { Engine } from "./engine";
 type Action = "entries" | "move" | "unlink" | "rmdir";
 function inside(root: string, target: string) {
@@ -21,13 +21,20 @@ export async function mediaOperation(
   for (const base of ["media", "media-cache"]) {
     const root = join(dir, base);
     const relativePath = inside(root, path);
-    if (!engine || relativePath === undefined) continue;
+    if (relativePath === undefined) continue;
+    if (action !== "entries" && !relativePath)
+      throw Error("禁止修改媒体根目录");
+    if (!engine) {
+      if (action !== "entries") throw Error("原生引擎不可用，暂缓修改测试媒体");
+      continue;
+    }
     const dest = target ? inside(root, target) : undefined;
     if (action === "move" && !dest) throw Error("移动目标超出媒体目录");
     const info =
       action === "unlink" || action === "move"
-        ? await stat(path, { bigint: true })
+        ? await lstat(path, { bigint: true })
         : undefined;
+    if (info && !info.isFile()) throw Error("媒体文件类型已变化");
     const items = await engine.call("media", {
       action,
       path: relativePath,

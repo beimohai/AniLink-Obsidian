@@ -231,10 +231,8 @@ AniLink.prototype.searchModal = function () {
       results.createEl("p", { text: "搜索中…" });
       prev.disabled = next.disabled = true;
       try {
-        const page = this.searchPage?.(keyword, offset, sort.value, !!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
-        const id = page?.id || keyword.match(
-          /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?$/,
-        )?.[1];
+        const page=searchPage(keyword,offset,sort.value,!!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
+        const id=page.id;
         const fetchResults = async () => id
           ? { data: [await this.bgm().call("/v0/subjects/" + id)], total: 1 }
           : await this.bgm().search(keyword, offset, sort.value);

@@ -349,3 +349,19 @@ test("duplicate collection pages cannot overwrite local ratings", async () => {
   await assert.rejects(p.pullAccount(), /重复/);
   assert.equal(s.rate, 9);
 });
+
+test("concurrent task refresh cannot consume a native index rescan", async () => {
+  const p = plugin(harness().http);
+  p.rescanRequested = true;
+  p.readDownloadFiles = async () => {};
+  await p.syncDownloadFiles();
+  assert.equal(p.rescanRequested, true);
+});
+
+test("desktop progress action requests incremental repaint", async () => {
+  const p = plugin(harness().http);
+  const draws = [];
+  p.redraw = (quiet) => draws.push(quiet);
+  await p.run(async () => {}, false, true);
+  assert.deepEqual(draws, [true]);
+});

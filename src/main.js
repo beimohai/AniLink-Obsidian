@@ -474,20 +474,6 @@ class AniLink extends Plugin {
       },
     });
     this.addSettingTab(new Connections(this.app, this));
-    this.registerInterval(
-      window.setInterval(() => {
-        if (
-          this.state.settings.autoRefresh !== false &&
-          Date.now() - (this.lastPoll || 0) >=
-            Math.max(1, Number(this.state.settings.rssRefreshMinutes) || 1) * 60000
-        )
-          this.run(async () => {
-            const online = await this.qb().call("app/version").then(() => true, () => false);
-            if (online) await this.refreshRssSubscriptions();
-            await this.refresh(false);
-          }, true);
-      }, 10000),
-    );
   }
   async open() {
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
@@ -524,11 +510,7 @@ class AniLink extends Plugin {
     }
   }
   persist() {
-    const data = JSON.parse(JSON.stringify(this.state));
-    this.saveChain = this.saveChain
-      .catch(() => {})
-      .then(() => this.saveData(data));
-    return this.saveChain;
+    return saveSnapshot(this);
   }
   qb() {
     const settings = this.state.settings;
@@ -698,50 +680,11 @@ class AniLink extends Plugin {
           });
       }).open();
   }
-  localPlayerName() {
-    const name = String(this.state.settings.playerExe || "").split(/[\\/]/).pop().replace(/\.(exe|app)$/i, "");
-    if (/^dandanplay/i.test(name)) return "弹弹play";
-    if (/^potplayer/i.test(name)) return "PotPlayer";
-    if (/^vlc$/i.test(name)) return "VLC";
-    if (/^mpv$/i.test(name)) return "mpv";
-    return name || "播放器";
-  }
-  async play(s, e, f, showOpenedNotice = true, danmakuPath) {
-    if (s.demo) {
-      new Notice("这是演练文件，不会启动真实播放器");
-      return;
-    }
-    await fs.access(f.path);
-    const exe = this.state.settings.playerExe;
-    if (!exe || !path.isAbsolute(exe))
-      throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
-    await fs.access(exe);
-    const files = [];
-    if (process.platform === "win32" && this.localPlayerName() === "弹弹play") {
-
-      if (danmakuPath) files.push(danmakuPath);
-      try {
-        const subtitle = await this.preferredDandanSubtitle(f.path, exe);
-        if (subtitle) files.push(subtitle);
-      } catch (error) { C.record(this.state, "自动选择字幕失败：" + error.message); }
-    }
-    const launch = C.playerLaunch(exe, process.platform, f.path, files);
-    await new Promise((resolve, reject) => {
-      const child = spawn(launch.command, launch.args, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.once("error", reject);
-      child.once("spawn", () => {
-        child.unref();
-        resolve();
-      });
-    });
-    C.record(this.state, `已交给${this.localPlayerName()}：${s.title} 第 ${e.sort} 集`);
-    await this.persist();
-    if (showOpenedNotice) this.notify("playback", "已打开" + this.localPlayerName());
-  }
+  localPlayerName() { return playerLabel(this.state.settings.playerExe); }
+  play(...args) { return playLocal.apply(this,args); }
+  seasonUrl(now) { return seasonUrl(now); }
+  validateSetting(key,value) { return validateSetting(key,value); }
+  searchPage(...args) { return searchPage(...args); }
   async mappingModal(s) {
     const settings = this.state.settings;
     if (settings.remoteEnabled) {

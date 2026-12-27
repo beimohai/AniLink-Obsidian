@@ -1,5 +1,3 @@
-import { Setting } from "obsidian";
-
 export class QueryCache {
   private entries = new Map<
     string,
@@ -15,11 +13,16 @@ export class QueryCache {
     this.entries.delete(key);
     const result = Promise.resolve()
       .then(load)
+      .then((value) => {
+        const entry = this.entries.get(key);
+        if (entry?.result === result) entry.expires = Date.now() + ttl;
+        return value;
+      })
       .catch((error) => {
         if (this.entries.get(key)?.result === result) this.entries.delete(key);
         throw error;
       });
-    this.entries.set(key, { expires: Date.now() + ttl, result });
+    this.entries.set(key, { expires: Infinity, result });
     if (this.entries.size > 64)
       this.entries.delete(this.entries.keys().next().value!);
     return result;
@@ -28,21 +31,14 @@ export class QueryCache {
     this.entries.clear();
   }
 }
-export function seasonUrl(now = new Date()) {
-  const month = 1 + 3 * Math.floor(now.getMonth() / 3);
-  return (
-    "https://yuc.wiki/" +
-    now.getFullYear() +
-    String(month).padStart(2, "0") +
-    "/"
-  );
-}
 type View = {
   contentEl: HTMLElement;
   filter: string;
   query: string;
   seasonFilter?: string;
+  sortMode?: string;
   selected?: number;
+  episodeFocus?: number;
   renderCards(cards: HTMLElement): void;
   renderDetail(el: HTMLElement, s: AniLinkData.Show): void;
 };
@@ -61,6 +57,10 @@ export class ShelfUpdates {
       view.filter,
       view.query,
       view.seasonFilter,
+      view.sortMode,
+      state.settings.dateFormat,
+      state.settings.bgmMirror,
+      state.settings.bgmMirrorData,
       view.selected,
       state.hiddenShows,
       state.settings.shelfSort,
@@ -79,6 +79,9 @@ export class ShelfUpdates {
         s.ruleError,
         s.episodes.map((e) => [
           e.id,
+          e.type,
+          e.sort,
+          e.ep,
           e.watched,
           e.airdate,
           e.files.map((f) => [f.progress === 1, f.localExists, f.completedAt]),
@@ -102,6 +105,13 @@ export class ShelfUpdates {
       }
     }
     const detail = JSON.stringify([
+      view.episodeFocus,
+      state.settings.dateFormat,
+      show?.name,
+      show?.total,
+      show?.metadataError,
+      show?.remoteConflict,
+      show?.rssError,
       show?.id,
       show?.displayMetadata,
       show?.title,
@@ -151,131 +161,4 @@ export class ShelfUpdates {
         owner: previous?.owner,
       });
   }
-}
-export function settingsControls(
-  el: HTMLElement,
-  s: Record<string, unknown>,
-  save: (key: string, value: string | boolean) => Promise<void>,
-  run: (fn: () => Promise<void>) => void,
-) {
-  const choice = (
-    name: string,
-    key: string,
-    values: Record<string, string>,
-    fallback: string,
-    description = "",
-  ) =>
-    new Setting(el)
-      .setName(name)
-      .setDesc(description)
-      .addDropdown((c) =>
-        c
-          .addOptions(values)
-          .setValue(String(s[key] ?? fallback))
-          .onChange((value) => {
-            if (Object.hasOwn(values, value)) run(() => save(key, value));
-          }),
-      );
-  const toggle = (
-    name: string,
-    key: string,
-    fallback: boolean,
-    description = "",
-    changed: (value: boolean) => void = () => {},
-  ) => {
-    const row = new Setting(el).setName(name).setDesc(description);
-    let input: HTMLElement;
-    row.addToggle((c) => {
-      input = c.toggleEl;
-      c.setValue(typeof s[key] === "boolean" ? s[key] : fallback).onChange(
-        (value) => {
-          changed(value);
-          run(() => save(key, value));
-        },
-      );
-    });
-    return { row, input: () => input };
-  };
-  return { choice, toggle };
-}
-
-type DetailView = {
-  renderingSections: boolean;
-  renderWatchSection(el: HTMLElement, show: AniLinkData.Show): void;
-  alignWorkspace?(): void;
-  fitInformation?(): void;
-};
-export function renderSections(
-  view: DetailView,
-  el: HTMLElement,
-  show: AniLinkData.Show,
-) {
-  const body = el.querySelector<HTMLElement>(".al2-flat-workspace");
-  const preview = body?.querySelector<HTMLElement>(".al2-section-trend");
-  const head = el.querySelector(".al2-detail-head");
-  if (!body || !preview || !head) return false;
-  const temp = el.ownerDocument.createElement("div");
-  view.renderingSections = true;
-  try {
-    view.renderWatchSection(temp, show);
-  } finally {
-    view.renderingSections = false;
-  }
-  const updated = temp.querySelector(".al2-detail-head");
-  const sections = temp.querySelector(".al2-flat-workspace");
-  if (!updated || !sections) return false;
-  head.replaceWith(updated);
-  for (const c of Array.from(body.children)) if (c !== preview) c.remove();
-  for (const c of Array.from(sections.children)) body.insertBefore(c, preview);
-  view.alignWorkspace?.();
-  view.fitInformation?.();
-  return true;
-}
-export function validateSetting(key: string, value: string) {
-  if (["rssRefreshMinutes", "bgmSyncMinutes"].includes(key)) {
-    if (
-      !/^\d+$/.test(value) ||
-      !Number.isSafeInteger(+value) ||
-      (+value === 0 && key === "rssRefreshMinutes")
-    )
-      return key === "rssRefreshMinutes"
-        ? "请输入正整数分钟"
-        : "请输入非负整数分钟";
-  }
-  if (key === "qbUrl" && value) {
-    try {
-      const url = new URL(value);
-      if (
-        !/^https?:$/.test(url.protocol) ||
-        url.username ||
-        url.password ||
-        url.search ||
-        url.hash
-      )
-        throw Error();
-    } catch {
-      return "请输入 HTTP 或 HTTPS 地址，账号和密码请单独填写";
-    }
-  }
-  return "";
-}
-export function searchPage(
-  keyword: string,
-  offset: number,
-  sort: string,
-  mirror: boolean,
-) {
-  const id = keyword.match(
-    /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?(?:[?#].*)?$/i,
-  )?.[1];
-  return {
-    id,
-    key: JSON.stringify([
-      "search",
-      id || keyword,
-      id ? 0 : offset,
-      id ? "" : sort,
-      mirror,
-    ]),
-  };
 }

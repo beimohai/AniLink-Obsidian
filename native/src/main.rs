@@ -19,48 +19,82 @@ fn local(root: &Path, name: &str) -> R<PathBuf> {
     }
     Ok(path)
 }
-fn scan(dir: &Path, root: &Path, db: &Connection) -> R<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
+fn video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|ext| {
+            ["mp4", "mkv", "webm", "avi", "mov", "m4v"]
+                .iter()
+                .any(|v| ext.eq_ignore_ascii_case(v))
+        })
+}
+fn stage_files(batch: &[PathBuf], root: &Path, db: &Connection) -> R<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let workers = if batch.len() < 64 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
+    let inspect = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|p| p.symlink_metadata())
+            .collect::<io::Result<Vec<_>>>()
+    };
+    let stats = if workers == 1 {
+        inspect(batch)?
+    } else {
+        std::thread::scope(|scope| -> io::Result<Vec<_>> {
+            let handles = batch
+                .chunks(batch.len().div_ceil(workers))
+                .map(|chunk| scope.spawn(move || inspect(chunk)))
+                .collect::<Vec<_>>();
+            let mut out = Vec::with_capacity(batch.len());
+            for h in handles {
+                out.extend(
+                    h.join()
+                        .map_err(|_| io::Error::other("scan worker failed"))??,
+                );
+            }
+            Ok(out)
+        })?
+    };
+    let mut insert = db.prepare_cached("INSERT INTO seen VALUES(?,?,?)")?;
+    for (path, m) in batch.iter().zip(stats) {
+        if !m.is_file() {
             continue;
         }
-        if kind.is_dir() {
-            scan(&path, root, db)?;
-            continue;
-        }
-        stage(&path, root, db)?;
+        let name = path.strip_prefix(root)?.to_str().ok_or("invalid path")?;
+        let stamp = m
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_nanos()
+            .to_string();
+        insert.execute(params![name, m.len(), stamp])?;
     }
     Ok(())
 }
-fn stage(path: &Path, root: &Path, db: &Connection) -> R<()> {
-    if !path.is_file()
-        || !["mp4", "mkv", "webm", "avi", "mov", "m4v"].contains(
-            &path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase()
-                .as_str(),
-        )
-    {
-        return Ok(());
+fn scan(dir: &Path, root: &Path, db: &Connection) -> R<()> {
+    let mut dirs = vec![dir.to_owned()];
+    let mut batch = Vec::with_capacity(512);
+    while let Some(folder) = dirs.pop() {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path())
+            } else if kind.is_file() && video(&entry.path()) {
+                batch.push(entry.path());
+                if batch.len() == 512 {
+                    stage_files(&batch, root, db)?;
+                    batch.clear();
+                }
+            }
+        }
     }
-    let m = path.metadata()?;
-    let name = path.strip_prefix(root)?.to_str().ok_or("invalid path")?;
-    let stamp = m
-        .modified()?
-        .duration_since(UNIX_EPOCH)?
-        .as_nanos()
-        .to_string();
-    db.execute(
-        "INSERT INTO seen VALUES(?,?,?)",
-        params![name, m.len(), stamp],
-    )?;
-
-    Ok(())
+    stage_files(&batch, root, db)
 }
 enum Input {
     Request(String),
@@ -80,7 +114,9 @@ fn delta(db: &mut Connection, root: &Path, changed: &std::collections::HashSet<P
             if !path.canonicalize()?.starts_with(root) {
                 return Err("outside media root".into());
             }
-            stage(path, root, &tx)?;
+            if video(path) {
+                stage_files(std::slice::from_ref(path), root, &tx)?;
+            }
         } else {
             let prefix = format!("{}{}", name, std::path::MAIN_SEPARATOR);
             tx.execute(
@@ -447,7 +483,17 @@ fn main() -> R<()> {
             Ok(Input::Request(s)) => s,
             Err(_) => continue,
         };
-        let req: Value = serde_json::from_str(&line)?;
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(req) => req,
+            Err(_) => {
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    json!({"id":null,"error":"invalid request"})
+                )?;
+                continue;
+            }
+        };
         let id = req["id"].clone();
         let response = match handle(&mut db, &root, req) {
             Ok(value) => json!({"id":id,"value":value}),

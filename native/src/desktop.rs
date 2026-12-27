@@ -4,7 +4,8 @@ use std::path::Component;
 
 pub fn initialize(db: &mut Connection) -> R<()> {
     let tx = db.transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS feed_plan(subject INTEGER,episode INTEGER, resource TEXT NOT NULL, PRIMARY KEY(subject,episode));
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS submission_retry(hash TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS feed_plan(subject INTEGER,episode INTEGER, resource TEXT NOT NULL, PRIMARY KEY(subject,episode));
     CREATE TABLE IF NOT EXISTS task_receipts(subject INTEGER, hash TEXT, episode INTEGER NOT NULL, single_video INTEGER NOT NULL, PRIMARY KEY(subject,hash));
     CREATE TABLE IF NOT EXISTS task_files(subject INTEGER,hash TEXT,idx INTEGER,episode INTEGER NOT NULL,size INTEGER NOT NULL,manual INTEGER NOT NULL,PRIMARY KEY(subject,hash,idx));
     CREATE INDEX IF NOT EXISTS ix_files_task ON files(hash,idx,episode);

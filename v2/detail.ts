@@ -24,7 +24,21 @@ type Stats = { number: number; date: number; label: string };
 type Ranked = Stats & { group: Group; articles: Article[] | null };
 type Releases = Map<string, Map<number, boolean>>;
 interface PluginActions {
-  run(fn: () => unknown): unknown;
+  state: AniLinkData.State;
+  run(
+    fn: () => unknown,
+    quiet?: boolean,
+    progressOnly?: boolean,
+  ): Promise<unknown>;
+  scanLocalVideos(shows: Show[]): Promise<void>;
+  persist(): Promise<void>;
+  redraw(): void;
+  pickFile(show: Show, e: Episode, files: AniLinkData.MediaFile[]): unknown;
+  downloadEpisode(show: Show, e: Episode): unknown;
+  markThrough(show: Show, e: Episode): unknown;
+  markWatched(show: Show, e: Episode, watched: boolean): unknown;
+  deleteEpisodeFiles(show: Show, e: Episode): unknown;
+  mappingModal(show: Show): unknown;
   changeStatus(s: Show, n: number): unknown;
   subscriptionModal(s: Show): void;
   toggleSubscription(s: Show): void;
@@ -50,7 +64,7 @@ declare const C: {
     fn: (a: Article) => Episode | null | undefined,
   ): Stats;
   compareGroups(a: Stats, b: Stats): number;
-  formatDate(n: number, format: string): string;
+  formatDate(n: number | string, format: string): string;
 };
 export function detailGrid(
   this: {
@@ -295,4 +309,101 @@ export function taskRelease(task: AniLinkData.Torrent, releases: Releases) {
   if (candidates.size !== 1) return undefined;
   const [[rssEpisodeId, rssSingleEpisode]] = candidates;
   return { rssEpisodeId, rssSingleEpisode };
+}
+
+declare const Notice: typeof import("obsidian").Notice,
+  Platform: typeof import("obsidian").Platform,
+  shell: { showItemInFolder(path: string): void };
+export function detailActions(
+  this: ThisParameterType<typeof detailGrid>,
+  body: HTMLElement,
+  s: Show,
+  p: PluginActions,
+) {
+  const selected = detailGrid.call(this, body, s, p);
+  if (!selected) {
+    body.createEl("p", {
+      text: s.metadataError
+        ? "分集读取失败，将自动重试"
+        : "分集尚未公布，稍后自动更新",
+    });
+    return;
+  }
+  const e = selected,
+    focus = body.createDiv("al-episode-focus");
+  focus.createEl("h3", {
+    text: `${e.type === 0 ? "第 " + (e.ep || e.sort) + " 集" : "特别篇 " + e.sort} · ${e.title || "标题未公布"}`,
+  });
+  focus.createEl("p", {
+    text: [
+      C.formatDate(e.airdate, p.state.settings.dateFormat),
+      e.watched ? "已看" : "未看",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    cls: "al-muted",
+  });
+  const actions = focus.createDiv("al-actions"),
+    files = (e.files || []).filter(
+      (f) => f.progress === 1 && f.localExists !== false,
+    ),
+    airState = C.episodeAirState(e.airdate, C.japanBroadcastDate()),
+    future = airState === "future";
+  if (
+    !e.watched &&
+    !Platform.isMobile &&
+    !files.length &&
+    e.files?.some((f) => f.localExists === false)
+  ) {
+    button(actions, "重新检查文件", () =>
+      p.run(async () => {
+        await p.scanLocalVideos([s]);
+        await p.persist();
+        p.redraw();
+        new Notice(
+          e.files.some((f) => f.localExists && f.progress === 1)
+            ? "已恢复绑定"
+            : "未找到相同文件，请检查目录或手动绑定",
+        );
+      }),
+    );
+  }
+  if (files.length)
+    button(actions, "播放", () => p.pickFile(s, e, files), "mod-cta");
+  else if (!future)
+    button(
+      actions,
+      "下载本集",
+      () => p.run(() => p.downloadEpisode(s, e)),
+      "mod-cta",
+    );
+  const mark = button(actions, e.watched ? "已看到这里" : "看到这里", () => {
+    mark.disabled = true;
+    mark.textContent = "标记中…";
+    p.run(() => p.markThrough(s, e), false, true).finally(() => {
+      if (mark.isConnected) {
+        mark.disabled = !!e.watched;
+        mark.textContent = e.watched ? "已看到这里" : "看到这里";
+      }
+    });
+  });
+  mark.disabled = !!future || e.watched;
+  if (e.watched)
+    button(actions, "设为未看", () =>
+      p.run(() => p.markWatched(s, e, false), false, true),
+    );
+  if (files.length) {
+    button(actions, "打开文件位置", () =>
+      shell.showItemInFolder(files[0].path),
+    );
+    button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
+  }
+  if (
+    !e.watched &&
+    !e.files?.some((f) => f.localExists !== false) &&
+    airState !== "future" &&
+    (p.state.settings.remoteEnabled ||
+      (Platform.isDesktop && s.unmatched?.length))
+  )
+    button(actions, "绑定未识别文件", () => p.mappingModal(s));
 }

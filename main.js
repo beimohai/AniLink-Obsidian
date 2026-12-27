@@ -461,19 +461,92 @@ function taskRelease(task, releases) {
   const [[rssEpisodeId, rssSingleEpisode]] = candidates;
   return { rssEpisodeId, rssSingleEpisode };
 }
+function detailActions(body, s, p) {
+  const selected = detailGrid.call(this, body, s, p);
+  if (!selected) {
+    body.createEl("p", {
+      text: s.metadataError ? "\u5206\u96C6\u8BFB\u53D6\u5931\u8D25\uFF0C\u5C06\u81EA\u52A8\u91CD\u8BD5" : "\u5206\u96C6\u5C1A\u672A\u516C\u5E03\uFF0C\u7A0D\u540E\u81EA\u52A8\u66F4\u65B0"
+    });
+    return;
+  }
+  const e = selected, focus = body.createDiv("al-episode-focus");
+  focus.createEl("h3", {
+    text: `${e.type === 0 ? "\u7B2C " + (e.ep || e.sort) + " \u96C6" : "\u7279\u522B\u7BC7 " + e.sort} \xB7 ${e.title || "\u6807\u9898\u672A\u516C\u5E03"}`
+  });
+  focus.createEl("p", {
+    text: [
+      C.formatDate(e.airdate, p.state.settings.dateFormat),
+      e.watched ? "\u5DF2\u770B" : "\u672A\u770B"
+    ].filter(Boolean).join(" \xB7 "),
+    cls: "al-muted"
+  });
+  const actions = focus.createDiv("al-actions"), files = (e.files || []).filter(
+    (f) => f.progress === 1 && f.localExists !== false
+  ), airState = C.episodeAirState(e.airdate, C.japanBroadcastDate()), future = airState === "future";
+  if (!e.watched && !Platform.isMobile && !files.length && e.files?.some((f) => f.localExists === false)) {
+    button(
+      actions,
+      "\u91CD\u65B0\u68C0\u67E5\u6587\u4EF6",
+      () => p.run(async () => {
+        await p.scanLocalVideos([s]);
+        await p.persist();
+        p.redraw();
+        new Notice(
+          e.files.some((f) => f.localExists && f.progress === 1) ? "\u5DF2\u6062\u590D\u7ED1\u5B9A" : "\u672A\u627E\u5230\u76F8\u540C\u6587\u4EF6\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u6216\u624B\u52A8\u7ED1\u5B9A"
+        );
+      })
+    );
+  }
+  if (files.length)
+    button(actions, "\u64AD\u653E", () => p.pickFile(s, e, files), "mod-cta");
+  else if (!future)
+    button(
+      actions,
+      "\u4E0B\u8F7D\u672C\u96C6",
+      () => p.run(() => p.downloadEpisode(s, e)),
+      "mod-cta"
+    );
+  const mark = button(actions, e.watched ? "\u5DF2\u770B\u5230\u8FD9\u91CC" : "\u770B\u5230\u8FD9\u91CC", () => {
+    mark.disabled = true;
+    mark.textContent = "\u6807\u8BB0\u4E2D\u2026";
+    p.run(() => p.markThrough(s, e), false, true).finally(() => {
+      if (mark.isConnected) {
+        mark.disabled = !!e.watched;
+        mark.textContent = e.watched ? "\u5DF2\u770B\u5230\u8FD9\u91CC" : "\u770B\u5230\u8FD9\u91CC";
+      }
+    });
+  });
+  mark.disabled = !!future || e.watched;
+  if (e.watched)
+    button(
+      actions,
+      "\u8BBE\u4E3A\u672A\u770B",
+      () => p.run(() => p.markWatched(s, e, false), false, true)
+    );
+  if (files.length) {
+    button(
+      actions,
+      "\u6253\u5F00\u6587\u4EF6\u4F4D\u7F6E",
+      () => shell.showItemInFolder(files[0].path)
+    );
+    button(actions, "\u5220\u9664\u6587\u4EF6", () => p.deleteEpisodeFiles(s, e));
+  }
+  if (!e.watched && !e.files?.some((f) => f.localExists !== false) && airState !== "future" && (p.state.settings.remoteEnabled || Platform.isDesktop && s.unmatched?.length))
+    button(actions, "\u7ED1\u5B9A\u672A\u8BC6\u522B\u6587\u4EF6", () => p.mappingModal(s));
+}
 
 function scanTasks(host) {
   if (host.downloadFileSync) {
-    host.rescanRequested = true;
+    host.downloadRescanRequested = true;
     return host.downloadFileSync;
   }
   host.downloadFileSync = Promise.resolve().then(async () => {
     try {
       do {
-        host.rescanRequested = false;
+        host.downloadRescanRequested = false;
         if (host.disposed) return;
         await host.readDownloadFiles();
-      } while (host.rescanRequested);
+      } while (host.downloadRescanRequested);
     } finally {
       host.downloadFileSync = void 0;
     }
@@ -583,6 +656,224 @@ function verifiedTaskFiles(show, videos, files) {
     const f = matched.get(video.index);
     return f && f.progress === 1 && f.localExists && f.episodeId && show.episodes.some((ep) => ep.id === f.episodeId && ep.files.includes(f));
   });
+}
+
+function seasonUrl(now = /* @__PURE__ */ new Date()) {
+  const month = 1 + 3 * Math.floor(now.getMonth() / 3);
+  return "https://yuc.wiki/" + now.getFullYear() + String(month).padStart(2, "0") + "/";
+}
+function settingsControls(el, s, save, run) {
+  const choice = (name, key, values, fallback, description = "") => new Setting(el).setName(name).setDesc(description).addDropdown(
+    (c) => c.addOptions(values).setValue(String(s[key] ?? fallback)).onChange((value) => {
+      if (Object.hasOwn(values, value)) run(() => save(key, value));
+    })
+  );
+  const toggle = (name, key, fallback, description = "", changed = () => {
+  }) => {
+    const row = new Setting(el).setName(name).setDesc(description);
+    let input;
+    row.addToggle((c) => {
+      input = c.toggleEl;
+      c.setValue(typeof s[key] === "boolean" ? s[key] : fallback).onChange(
+        (value) => {
+          changed(value);
+          run(() => save(key, value));
+        }
+      );
+    });
+    return { row, input: () => input };
+  };
+  const text = (name, key, description = "", password = false) => {
+    const row = new Setting(el).setName(name).setDesc(description);
+    let input;
+    row.addText((control) => {
+      input = control.inputEl;
+      control.setValue(String(s[key] ?? ""));
+      input.type = password ? "password" : "text";
+      input.addEventListener("blur", () => {
+        if (!input.validity.valid) input.reportValidity();
+      });
+      control.onChange((value) => {
+        const error = validateSetting(key, password ? value : value.trim()) || "";
+        input.setCustomValidity(error);
+        if (!error) run(() => save(key, password ? value : value.trim()));
+      });
+    });
+    if (password) row.settingEl.addClass("al-password-setting");
+    if (password)
+      row.addExtraButton((control) => {
+        const refresh = () => control.setIcon(input.type === "password" ? "eye-off" : "eye");
+        refresh();
+        control.setTooltip("\u663E\u793A\u6216\u9690\u85CF\u5BC6\u7801").onClick(() => {
+          input.type = input.type === "password" ? "text" : "password";
+          refresh();
+        });
+      });
+    return { row, input: () => input };
+  };
+  return { choice, toggle, text };
+}
+function renderSections(view, el, show) {
+  const body = el.querySelector(".al-flat-workspace");
+  const preview = body?.querySelector(".al-section-trend");
+  const head = el.querySelector(".al-detail-head");
+  if (!body || !preview || !head) return false;
+  const temp = el.ownerDocument.createElement("div");
+  view.renderingSections = true;
+  try {
+    view.renderWatchSection(temp, show);
+  } finally {
+    view.renderingSections = false;
+  }
+  const updated = temp.querySelector(".al-detail-head");
+  const sections = temp.querySelector(".al-flat-workspace");
+  if (!updated || !sections) return false;
+  head.replaceWith(updated);
+  for (const c of Array.from(body.children)) if (c !== preview) c.remove();
+  for (const c of Array.from(sections.children))
+    if (!c.classList.contains("al-section-trend"))
+      body.insertBefore(c, preview);
+  view.alignWorkspace?.();
+  view.fitInformation?.();
+  return true;
+}
+function validateSetting(key, value) {
+  if ([
+    "rssRefreshMinutes",
+    "bgmSyncMinutes",
+    "idleMinutes",
+    "wakeMinutes"
+  ].includes(key)) {
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(+value) || +value === 0 && ["rssRefreshMinutes", "wakeMinutes"].includes(key))
+      return ["rssRefreshMinutes", "wakeMinutes"].includes(key) ? "\u8BF7\u8F93\u5165\u6B63\u6574\u6570\u5206\u949F" : "\u8BF7\u8F93\u5165\u975E\u8D1F\u6574\u6570\u5206\u949F";
+  }
+  if (key === "qbUrl" && value) {
+    try {
+      const url = new URL(value);
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash)
+        throw Error();
+    } catch {
+      return "\u8BF7\u8F93\u5165 HTTP \u6216 HTTPS \u5730\u5740\uFF0C\u8D26\u53F7\u548C\u5BC6\u7801\u8BF7\u5355\u72EC\u586B\u5199";
+    }
+  }
+  return "";
+}
+function searchPage(keyword, offset, sort, mirror) {
+  const id = keyword.match(
+    /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?(?:[?#].*)?$/i
+  )?.[1];
+  return {
+    id,
+    key: JSON.stringify([
+      "search",
+      id || keyword,
+      id ? 0 : offset,
+      id ? "" : sort,
+      mirror
+    ])
+  };
+}
+
+function playerLabel(executable) {
+  const name = String(executable || "").split(/[\\/]/).pop().replace(/\.(exe|app)$/i, "");
+  if (/^dandanplay/i.test(name)) return "\u5F39\u5F39play";
+  if (/^potplayer/i.test(name)) return "PotPlayer";
+  if (/^vlc$/i.test(name)) return "VLC";
+  if (/^mpv$/i.test(name)) return "mpv";
+  return name || "\u64AD\u653E\u5668";
+}
+async function playLocal(s, e, f, showOpenedNotice = true, danmakuPath) {
+  if (s.demo) {
+    new Notice("\u8FD9\u662F\u6F14\u7EC3\u6587\u4EF6\uFF0C\u4E0D\u4F1A\u542F\u52A8\u771F\u5B9E\u64AD\u653E\u5668");
+    return;
+  }
+  await fs.access(f.path);
+  const exe = this.state.settings.playerExe;
+  if (!exe || !path.isAbsolute(exe))
+    throw Error("\u8BF7\u5148\u5728\u8FDE\u63A5\u8BBE\u7F6E\u4E2D\u586B\u5199\u64AD\u653E\u5668\u53EF\u6267\u884C\u6587\u4EF6\u7684\u7EDD\u5BF9\u8DEF\u5F84");
+  await fs.access(exe);
+  const files = [];
+  if (process.platform === "win32" && this.localPlayerName() === "\u5F39\u5F39play") {
+    if (danmakuPath) files.push(danmakuPath);
+    try {
+      const subtitle = await this.preferredDandanSubtitle(f.path, exe);
+      if (subtitle) files.push(subtitle);
+    } catch (error) {
+      C.record(this.state, "\u81EA\u52A8\u9009\u62E9\u5B57\u5E55\u5931\u8D25\uFF1A" + String(error));
+    }
+  }
+  const launch = C.playerLaunch(exe, process.platform, f.path, files);
+  await new Promise((resolve, reject) => {
+    const child = spawn(launch.command, launch.args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+  C.record(
+    this.state,
+    `\u5DF2\u4EA4\u7ED9${this.localPlayerName()}\uFF1A${s.title} \u7B2C ${e.sort} \u96C6`
+  );
+  await this.persist();
+  if (showOpenedNotice)
+    this.notify("playback", "\u5DF2\u6253\u5F00" + this.localPlayerName());
+}
+
+function installPolling(p) {
+  let lastSync = Date.now(), lastAttempt = 0;
+  const account = async () => {
+    if (p.disposed || !p.state.settings.bgmToken) return;
+    const token = p.state.settings.bgmToken;
+    lastSync = Date.now();
+    await p.pullAccount();
+    if (!p.disposed && token === p.state.settings.bgmToken) await p.sync();
+  };
+  const downloads = async () => {
+    if (p.disposed || p.state.settings.autoRefresh === false) return;
+    const online = await p.qb().call("app/version").then(
+      () => true,
+      () => false
+    );
+    if (p.disposed) return;
+    if (online) {
+      await p.retryFeedRemovals();
+      if (!p.disposed) await p.refreshRssSubscriptions();
+    }
+    if (!p.disposed) await p.refresh(false);
+  };
+  const tick = () => {
+    if (p.disposed) return;
+    const s = p.state.settings, now = Date.now();
+    const sync = Number(s.bgmSyncMinutes);
+    if (s.bgmToken && sync > 0 && (now < lastSync || now - lastSync >= Math.max(1, sync) * 6e4)) {
+      lastSync = now;
+      void p.background("Bangumi \u81EA\u52A8\u540C\u6B65", account);
+    }
+    const last = Math.max(p.lastPoll || 0, lastAttempt);
+    if (s.autoRefresh !== false && (now < last || now - last >= Math.max(1, Number(s.rssRefreshMinutes) || 1) * 6e4)) {
+      lastAttempt = now;
+      void p.background("\u4E0B\u8F7D\u5237\u65B0", downloads);
+    }
+  };
+  p.registerInterval(window.setInterval(tick, 1e4));
+  if (p.state.settings.bgmSyncStartup !== false && p.state.settings.bgmToken)
+    void p.background("Bangumi \u81EA\u52A8\u540C\u6B65", account);
+}
+function saveSnapshot(host) {
+  const json = JSON.stringify(host.state);
+  if (host.pendingSnapshot === json) return host.saveChain;
+  host.pendingSnapshot = json;
+  const next = host.saveChain.catch(() => {
+  }).then(() => host.saveData(JSON.parse(json))).finally(() => {
+    if (host.saveChain === next) delete host.pendingSnapshot;
+  });
+  host.saveChain = next;
+  return next;
 }
 
 
@@ -2602,20 +2893,6 @@ class AniLink extends Plugin {
       },
     });
     this.addSettingTab(new Connections(this.app, this));
-    this.registerInterval(
-      window.setInterval(() => {
-        if (
-          this.state.settings.autoRefresh !== false &&
-          Date.now() - (this.lastPoll || 0) >=
-            Math.max(1, Number(this.state.settings.rssRefreshMinutes) || 1) * 60000
-        )
-          this.run(async () => {
-            const online = await this.qb().call("app/version").then(() => true, () => false);
-            if (online) await this.refreshRssSubscriptions();
-            await this.refresh(false);
-          }, true);
-      }, 10000),
-    );
   }
   async open() {
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
@@ -2652,11 +2929,7 @@ class AniLink extends Plugin {
     }
   }
   persist() {
-    const data = JSON.parse(JSON.stringify(this.state));
-    this.saveChain = this.saveChain
-      .catch(() => {})
-      .then(() => this.saveData(data));
-    return this.saveChain;
+    return saveSnapshot(this);
   }
   qb() {
     const settings = this.state.settings;
@@ -2826,50 +3099,11 @@ class AniLink extends Plugin {
           });
       }).open();
   }
-  localPlayerName() {
-    const name = String(this.state.settings.playerExe || "").split(/[\\/]/).pop().replace(/\.(exe|app)$/i, "");
-    if (/^dandanplay/i.test(name)) return "弹弹play";
-    if (/^potplayer/i.test(name)) return "PotPlayer";
-    if (/^vlc$/i.test(name)) return "VLC";
-    if (/^mpv$/i.test(name)) return "mpv";
-    return name || "播放器";
-  }
-  async play(s, e, f, showOpenedNotice = true, danmakuPath) {
-    if (s.demo) {
-      new Notice("这是演练文件，不会启动真实播放器");
-      return;
-    }
-    await fs.access(f.path);
-    const exe = this.state.settings.playerExe;
-    if (!exe || !path.isAbsolute(exe))
-      throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
-    await fs.access(exe);
-    const files = [];
-    if (process.platform === "win32" && this.localPlayerName() === "弹弹play") {
-
-      if (danmakuPath) files.push(danmakuPath);
-      try {
-        const subtitle = await this.preferredDandanSubtitle(f.path, exe);
-        if (subtitle) files.push(subtitle);
-      } catch (error) { C.record(this.state, "自动选择字幕失败：" + error.message); }
-    }
-    const launch = C.playerLaunch(exe, process.platform, f.path, files);
-    await new Promise((resolve, reject) => {
-      const child = spawn(launch.command, launch.args, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.once("error", reject);
-      child.once("spawn", () => {
-        child.unref();
-        resolve();
-      });
-    });
-    C.record(this.state, `已交给${this.localPlayerName()}：${s.title} 第 ${e.sort} 集`);
-    await this.persist();
-    if (showOpenedNotice) this.notify("playback", "已打开" + this.localPlayerName());
-  }
+  localPlayerName() { return playerLabel(this.state.settings.playerExe); }
+  play(...args) { return playLocal.apply(this,args); }
+  seasonUrl(now) { return seasonUrl(now); }
+  validateSetting(key,value) { return validateSetting(key,value); }
+  searchPage(...args) { return searchPage(...args); }
   async mappingModal(s) {
     const settings = this.state.settings;
     if (settings.remoteEnabled) {
@@ -3348,10 +3582,8 @@ AniLink.prototype.searchModal = function () {
       results.createEl("p", { text: "搜索中…" });
       prev.disabled = next.disabled = true;
       try {
-        const page = this.searchPage?.(keyword, offset, sort.value, !!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
-        const id = page?.id || keyword.match(
-          /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?$/,
-        )?.[1];
+        const page=searchPage(keyword,offset,sort.value,!!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
+        const id=page.id;
         const fetchResults = async () => id
           ? { data: [await this.bgm().call("/v0/subjects/" + id)], total: 1 }
           : await this.bgm().search(keyword, offset, sort.value);
@@ -5066,72 +5298,7 @@ Dashboard.prototype.renderFullDetail = function (el, s) {
   const p = this.p,
     body = el.querySelector(".al-tab-body");
   body.empty();
-  const selected = detailGrid.call(this, body, s, p);
-  if (!selected) {
-    body.createEl("p", {
-      text: s.metadataError
-        ? "分集读取失败，将自动重试"
-        : "分集尚未公布，稍后自动更新",
-    });
-    return;
-  }
-  const e = selected,
-    focus = body.createDiv("al-episode-focus");
-  focus.createEl("h3", {
-    text: `${e.type === 0 ? "第 " + (e.ep || e.sort) + " 集" : "特别篇 " + e.sort} · ${e.title || "标题未公布"}`,
-  });
-  focus.createEl("p", {
-    text: [C.formatDate(e.airdate, p.state.settings.dateFormat), e.watched ? "已看" : "未看"].filter(Boolean).join(" · "),
-    cls: "al-muted",
-  });
-  const actions = focus.createDiv("al-actions"),
-    files = (e.files || []).filter(
-      (f) => f.progress === 1 && f.localExists !== false,
-    ),
-    airState = C.episodeAirState(e.airdate, C.japanBroadcastDate()),
-      future = airState === "future";
-  if (!e.watched && !Platform.isMobile && !files.length && e.files?.some(f => f.localExists === false)) {
-    button(actions, "重新检查文件", () => p.run(async () => {
-      await p.scanLocalVideos([s]);
-      await p.persist();
-      p.redraw();
-      new Notice(e.files.some(f => f.localExists && f.progress === 1) ? "已恢复绑定" : "未找到相同文件，请检查目录或手动绑定");
-    }));
-  }
-  if (files.length)
-    button(actions, "播放", () => p.pickFile(s, e, files), "mod-cta");
-  else if (!future)
-    button(
-      actions,
-      "下载本集",
-      () => p.run(() => p.downloadEpisode(s, e)),
-      "mod-cta",
-    );
-  const mark = button(
-    actions,
-    e.watched ? "已看到这里" : "看到这里",
-    () => {
-      mark.disabled = true;
-      mark.textContent = "标记中…";
-      p.run(() => p.markThrough(s, e)).finally(() => {
-        if (mark.isConnected) { mark.disabled = !!e.watched; mark.textContent = e.watched ? "已看到这里" : "看到这里"; }
-      });
-    },
-  );
-  mark.disabled =
-    !!future ||
-    e.watched;
-  if (e.watched)
-    button(actions, "设为未看", () => p.run(() => p.markWatched(s, e, false)));
-  if (files.length) {
-    button(actions, "打开文件位置", () =>
-      shell.showItemInFolder(files[0].path),
-    );
-    button(actions, "删除文件", () => p.deleteEpisodeFiles(s, e));
-  }
-  if (!e.watched && !e.files?.some(f => f.localExists !== false) && airState !== "future" &&
-      (p.state.settings.remoteEnabled || (Platform.isDesktop && s.unmatched?.length)))
-    button(actions, "绑定未识别文件", () => p.mappingModal(s));
+  detailActions.call(this, body, s, p);
 };
 // Use stable subject IDs, not titles, for card metadata (different seasons can share titles).
 Dashboard.prototype.bindDashboardActions = function () {
@@ -5269,7 +5436,7 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
     if (this.retireCompletedFeed(s)) {
       await this.persist();
     }
-    this.redraw();
+    this.redraw(!!this.incrementalProgress);
     return;
   }
   if (s.subscription.enabled) {
@@ -5686,7 +5853,7 @@ AniLink.prototype.markThrough = async function (s, target) {
     if (leaf.view.selected !== s.id) continue;
     const next = C.nextEpisode(s, target);
     if (next) leaf.view.episodeFocus = next.id;
-    leaf.view.render();
+    if (!this.updateProgressView?.(leaf.view)) leaf.view.render();
   }
   this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
@@ -6591,7 +6758,7 @@ AniLink.prototype.preferredDandanSubtitle = async function (video, exe) {
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-AniLink.prototype.run = function (fn, quiet = false) {
+AniLink.prototype.run = function (fn, quiet = false, progressOnly = false) {
   if (quiet) return this.background("下载刷新", fn);
   const execute = async () => {
     if (this.disposed) return;
@@ -6606,7 +6773,7 @@ AniLink.prototype.run = function (fn, quiet = false) {
       new Notice(message, 8000);
     } finally {
       this.busy = false;
-      this.redraw();
+      this.redraw(progressOnly && !!this.incrementalProgress);
     }
   };
   this.foregroundChain = (this.foregroundChain || Promise.resolve()).then(
@@ -7164,25 +7331,10 @@ Dashboard.prototype.renderStableWorkspace = function (el, s) {
     this.trendSubject === s.id &&
     this.trendGuest?.isConnected
   ) {
-    if (this.p.renderSections?.(this, el, s)) return;
-    const temp = el.ownerDocument.createElement("div");
-    this.renderingSections = true;
-    try {
-      this.renderWatchSection(temp, s);
-    } finally {
-      this.renderingSections = false;
-    }
-    el.querySelector(".al-detail-head").replaceWith(
-      temp.querySelector(".al-detail-head"),
-    );
-    for (const child of [...body.children]) if (child !== trend) child.remove();
-    for (const child of [...temp.querySelector(".al-flat-workspace").children])
-      if (!child.classList.contains("al-section-trend"))
-        body.insertBefore(child, trend);
-  } else {
-    el.empty();
-    this.renderWatchSection(el, s);
+    if(renderSections(this,el,s))return;
   }
+  el.empty();
+  this.renderWatchSection(el, s);
   this.alignWorkspace?.();
   this.fitInformation?.();
 };
@@ -7498,15 +7650,7 @@ Dashboard.prototype.bindRefreshAction = function () {
     refresh.textContent = "刷新";
     refresh.onclick = () => this.p.refreshAndReopen();
   }
-  button(bar, "新番表", () => {
-    if (this.p.seasonUrl) return this.p.openWebsite(this.p.seasonUrl());
-    const now = new Date();
-    const month = String(Math.floor(now.getMonth() / 3) * 3 + 1).padStart(
-      2,
-      "0",
-    );
-    this.p.openWebsite(`https://yuc.wiki/${now.getFullYear()}${month}/`);
-  });
+  button(bar, "新番表", () => this.p.openWebsite(seasonUrl()));
 };
 Dashboard.prototype.renderSubscriptionToggle = function (el, show) {
   this.renderInlineSubscription(el, show);
@@ -8635,50 +8779,7 @@ Connections.prototype.display = function () {
     if (["bgmMirror", "bgmMirrorWeb", "bgmMirrorApi", "bgmMirrorData"].includes(key)) p.background("更新番剧数据源", () => p.refreshDisplayMetadata());
     if (key === "rssDefaultQuality" || key === "rssDefaultLanguage" || key === "rssDefaultExclude") await p.applyRssDefaults();
   };
-  const text = (name, key, description = "", password = false) => {
-    const row = new Setting(el).setName(name).setDesc(description);
-    let input;
-    row.addText((control) => {
-      input = control.inputEl;
-      control.setValue(String(s[key] ?? ""));
-      input.type = password ? "password" : "text";
-      input.addEventListener("blur", () => { if (!input.validity.valid) input.reportValidity(); });
-      control.onChange((value) => {
-        const error = p.validateSetting?.(key, value.trim()) || "";
-        input.setCustomValidity(error);
-        if (!error) p.run(() => save(key, value.trim()));
-      });
-    });
-    if (password)
-      row.settingEl.addClass("al-password-setting");
-    if (password)
-      row.addExtraButton((control) => {
-        const refresh = () => control.setIcon(input.type === "password" ? "eye-off" : "eye");
-        refresh();
-        control.setTooltip("显示或隐藏密码").onClick(() => {
-          input.type = input.type === "password" ? "text" : "password";
-          refresh();
-        });
-      });
-    return { row, input: () => input };
-  };
-  const widgets = p.settingsControls?.(el, s, save, fn => p.run(fn));
-  const choice = widgets?.choice || ((name, key, values, fallback, description = "") =>
-    new Setting(el).setName(name).setDesc(description).addDropdown((control) =>
-      control.addOptions(values).setValue(String(s[key] ?? fallback)).onChange((value) => p.run(() => save(key, value))),
-    ));
-  const toggle = widgets?.toggle || ((name, key, fallback, description = "", changed = () => {}) => {
-    const row = new Setting(el).setName(name).setDesc(description);
-    let input;
-    row.addToggle((control) => {
-      input = control.toggleEl;
-      control.setValue(s[key] ?? fallback).onChange((value) => {
-        changed(value);
-        p.run(() => save(key, value));
-      });
-    });
-    return { row, input: () => input };
-  });
+  const {text,choice,toggle}=settingsControls(el,s,save,fn=>p.run(fn));
   const picker = (row, getInput, directory) =>
     sideAction(row, "选择路径", () =>
       p.run(async () => {
@@ -9834,24 +9935,7 @@ Dashboard.prototype.renderDetail = function (el, show) {
 const settingsOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await settingsOnload.call(this);
-  const synchronize = async () => {
-    if (this.settingsSyncRunning || !this.state.settings.bgmToken) return;
-    this.settingsSyncRunning = true;
-    try {
-      await this.pullAccount();
-      await this.sync();
-      this.lastSettingsSync = Date.now();
-    } finally {
-      this.settingsSyncRunning = false;
-    }
-  };
-  this.lastSettingsSync = Date.now();
-  this.registerInterval(window.setInterval(() => {
-    const minutes = Number(this.state.settings.bgmSyncMinutes);
-    if (minutes > 0 && Date.now() - this.lastSettingsSync >= Math.max(1, minutes) * 60000)
-      this.background("Bangumi 自动同步", synchronize);
-  }, 30000));
-  if (this.state.settings.bgmSyncStartup !== false) this.background("Bangumi 启动同步", synchronize);
+  installPolling(this);
 };
 
 const settingsUnload = AniLink.prototype.onunload;

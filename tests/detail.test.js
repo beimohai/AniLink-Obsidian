@@ -100,3 +100,61 @@ test("multi-video coordinates require unique indexes, matching sizes and current
   s.episodes.pop();
   assert.equal(knownCoordinates(s, "ABC", [a, b]), false);
 });
+
+test("polling coalesces timers, retires before RSS and stops on unload", async () => {
+  const events = [],
+    tasks = [];
+  let tick;
+  const poll = vm.runInNewContext(
+    require("../scripts/shelf-source.cjs") + ";installPolling",
+    {
+      window: {
+        setInterval(fn) {
+          tick = fn;
+          return 1;
+        },
+      },
+    },
+  );
+  const p = {
+    state: { settings: { autoRefresh: true } },
+    registerInterval() {},
+    background(k, fn) {
+      tasks.push(fn());
+    },
+    qb: () => ({ call: async () => true }),
+    retryFeedRemovals: async () => events.push("remove"),
+    refreshRssSubscriptions: async () => events.push("rss"),
+    refresh: async () => events.push("scan"),
+  };
+  poll(p);
+  tick();
+  tick();
+  await Promise.all(tasks);
+  assert.deepEqual(events, ["remove", "rss", "scan"]);
+  p.disposed = true;
+  tick();
+  assert.equal(tasks.length, 1);
+});
+
+test("pending identical writes coalesce, changed snapshots stay ordered and failed writes retry", async () => {
+  const save = vm.runInNewContext(
+    require("../scripts/shelf-source.cjs") + ";saveSnapshot",
+  );
+  const seen = [];
+  const p = {
+    state: { n: 1 },
+    saveChain: Promise.resolve(),
+    saveData: async (s) => {
+      seen.push(s.n);
+      if (seen.length === 3) throw Error("offline");
+    },
+  };
+  const first = save(p);
+  assert.equal(save(p), first);
+  p.state.n = 2;
+  await save(p);
+  await assert.rejects(save(p), /offline/);
+  await save(p);
+  assert.deepEqual(seen, [1, 2, 2, 2]);
+});

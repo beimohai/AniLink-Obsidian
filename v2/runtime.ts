@@ -1,12 +1,4 @@
-import {
-  QueryCache,
-  ShelfUpdates,
-  seasonUrl,
-  settingsControls,
-  renderSections,
-  validateSetting,
-  searchPage,
-} from "./interface";
+import { QueryCache, ShelfUpdates } from "./interface";
 import { Lane } from "./scheduler";
 import {
   type SyncHost,
@@ -165,14 +157,15 @@ class Desktop extends (Base as new (
     );
     return migrate(raw, JSON.parse(meta), this.dir);
   }
-  readonly renderSections = renderSections;
-  readonly validateSetting = validateSetting;
-  readonly searchPage = searchPage;
-  readonly settingsControls = settingsControls;
-  readonly seasonUrl = seasonUrl;
+  readonly incrementalProgress = true;
   readonly queries = new QueryCache();
   private shelfUpdates = new ShelfUpdates();
   private frame?: number;
+  updateProgressView(target:Parameters<ShelfUpdates["update"]>[0]){
+    if(!target.contentEl?.querySelector(".al2-cards")?.isConnected)return false;
+    this.shelfUpdates.update(target,this.state);
+    return true;
+  }
   redraw(quiet = false) {
     if (
       !quiet ||
@@ -211,7 +204,7 @@ class Desktop extends (Base as new (
       (this.retryTimer as unknown as NodeJS.Timeout).unref?.();
     }).finally(() => {
       this.pushTask = undefined;
-      if (!this.disposed) this.redraw();
+      if (!this.disposed) this.redraw(true);
     });
     return this.pushTask;
   }
@@ -292,14 +285,15 @@ class Desktop extends (Base as new (
     ) => Element[],
   ) {
     const incoming = Array.from(fresh),
-      previous = Array.from(saved).filter((n) => n.hasAttribute("p"));
+      allSaved = Array.from(saved),
+      previous = allSaved.filter((n) => n.hasAttribute("p"));
     if (this.engine) {
       try {
         const pairs = incoming.map((n) => [
           n.getAttribute("anilink-key") || "",
           n.getAttribute("p")?.split(",")[7] || "",
         ]);
-        if (previous.length !== Array.from(saved).length)
+        if (previous.length !== allSaved.length)
           throw Error("invalid saved row");
         const indices = await this.engine.call("retainComments", {
           xml,
@@ -316,10 +310,19 @@ class Desktop extends (Base as new (
     }
     return fallback(incoming, previous, align);
   }
+  private feedXml = new QueryCache();
   async parseNativeFeed(xml: string) {
     if (!this.engine) return;
     try {
-      return await this.engine.call("feed", { xml });
+      const engine = this.engine;
+      if (xml.length > 524288) return await engine.call("feed", { xml });
+      const key = createHash("sha256").update(xml).digest("hex");
+      const rows = await this.feedXml.get(
+        key,
+        () => engine.call("feed", { xml }),
+        60000,
+      );
+      return rows.map((row) => ({ ...row }));
     } catch {
       return undefined;
     } // DOM parser retains compatibility with unusual XML.
@@ -531,6 +534,7 @@ class Desktop extends (Base as new (
     );
     this.register(() => {
       this.queries.clear();
+      this.feedXml.clear();
       if (this.frame !== undefined) window.cancelAnimationFrame(this.frame);
       this.subscriptions.close();
       this.submissions.close();
