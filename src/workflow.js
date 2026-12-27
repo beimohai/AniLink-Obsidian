@@ -164,11 +164,11 @@ AniLink.prototype.markThrough = async function (s, target) {
   C.record(this.state, `${s.title}：已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
 };
-AniLink.prototype.queueWatchedCleanup = function (show, episodes, completed = false) {
+AniLink.prototype.queueWatchedCleanup = function (show, episodes, completed = false, retryHashes) {
   this.cleanupChain = (this.cleanupChain || Promise.resolve()).catch(() => {}).then(async () => {
     try {
       if (completed && Number(show.status) !== 2) return;
-      await this.cleanupWatched(show, episodes, completed);
+      await this.cleanupWatched(show, episodes, completed, retryHashes);
       if (completed) await this.removeEmptyShowFolder(show);
       await this.persist();
       this.redraw(true);
@@ -256,10 +256,10 @@ async function pairedDanmakuPaths(file) {
   if (siblings && !anotherVideo) paths.push(file.path.replace(/\.[^.]+$/, ".xml"));
   return paths;
 }
-AniLink.prototype.cleanupWatched = async function (s, episodes, completed = false) {
+AniLink.prototype.cleanupWatched = async function (s, episodes, completed = false, retryHashes) {
   if (this.state.settings.cleanupMode === "none") return;
   const watched = (episode) => episode.watched && episodes.includes(episode);
-  for (const episode of episodes.filter(watched)) {
+  for (const episode of retryHashes ? [] : episodes.filter(watched)) {
     for (const file of [...(episode.files || [])]) {
       if (file.progress !== 1 || file.localExists === false || (file.hash && !file.localOnly)) continue;
       if (file.localIdentity && !file.remotePath) {
@@ -288,7 +288,14 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
         .filter((f) => f.progress === 1 && f.hash && !f.localOnly)
         .map((f) => f.hash),
     );
-  if (hashes.size && this.ensureDownloader) await this.ensureDownloader({ allowStart: true });
+  if (retryHashes) for (const hash of hashes) if (!retryHashes.includes(hash)) hashes.delete(hash);
+  if (completed && hashes.size) {
+    // Never launch the downloader from the final progress action.
+    if (s.pendingFeedRemoval || !await this.qb().call("app/version").then(() => true, () => false)) {
+      s.deferredWatched = { ids: episodes.filter(watched).map(e => e.id), hashes: [...hashes] };
+      return;
+    }
+  } else if (hashes.size && this.ensureDownloader) await this.ensureDownloader({ allowStart: true });
   for (const hash of hashes) {
     const qb = this.qb();
     const group = files.filter((f) => f.hash === hash);
