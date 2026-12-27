@@ -22,6 +22,7 @@ export type Coordinate = {
   manual: boolean;
 };
 type Operations = {
+  retainComments: [{ xml: string; fresh: string[][] }, number[]];
   coordinates: [
     { subject: number; hash: string; rows?: Coordinate[] },
     Coordinate[],

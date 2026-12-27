@@ -90,15 +90,7 @@ class MobileAniLink extends AniLink {
     DeviceModel.apply(this.state, combined, C.newShow);
     this.document = { ...incoming, records: combined, state: this.state };
     this.mobileBaseline = DeviceModel.project(this.state);
-    for (const job of this.state.queue) {
-      const show = this.state.shows.find((item) => item.id === job.showId);
-      if (!show) continue;
-      if (job.kind === "collection") C.queueJob(this.state, { ...job, payload: { type: show.status, rate: show.rate, comment: show.comment, private: show.private } });
-      if (job.kind === "episode") {
-        const episode = show.episodes.find((item) => item.id === job.episodeId);
-        if (episode) C.queueJob(this.state, { ...job, payload: { type: episode.watched ? 2 : 0 } });
-      }
-    }
+    C.reconcileQueue(this.state);
     await this.persist();
     this.redraw();
   }
@@ -134,17 +126,13 @@ class MobileAniLink extends AniLink {
     await this.persist();
   }
   async loadMobileEpisodes(show) {
+    const listed = this.state.shows.includes(show);
     const revision = show.localRevision || 0;
     await this.updateEpisodes(show);
     const progress = await this.bgm().pages(`/v0/users/-/collections/${show.id}/episodes`);
     if ((show.localRevision || 0) !== revision) return;
-    const pending = new Set(this.state.queue.filter((job) => job.kind === "episode").map((job) => job.episodeId));
-    const episodes = new Map(show.episodes.map((episode) => [episode.id, episode]));
-    for (const entry of progress) {
-      const episode = episodes.get(entry.episode.id);
-      if (episode && !pending.has(episode.id)) episode.watched = entry.type === 2;
-    }
-    show.progressAt = Date.now();
+    if (this.disposed || (listed && !this.state.shows.includes(show))) return;
+    C.applyMobileProgress(this.state, show, progress);
   }
   async syncMobile() {
     if (this.mobileSyncTask) return this.mobileSyncTask;

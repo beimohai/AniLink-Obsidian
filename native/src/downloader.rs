@@ -38,14 +38,20 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
     let torrents = get(format!("{api}/info?hashes={hash}"))?;
     let rows = torrents.as_array().ok_or("bad response")?;
     if rows.is_empty() {
-        if !eligible(&serde_json::from_slice(&fs::read("data.json")?)?, jobs) {
+        let snapshot: Value = serde_json::from_slice(&fs::read("data.json")?)?;
+        let Some(show) = eligible_show(&snapshot, jobs) else {
             return Ok(false);
-        }
+        };
         if torrent::identity(root, task)? != hash {
             return Err("task hash mismatch".into());
         }
         let bytes = fs::read(local(root, task["torrent"].as_str().ok_or("torrent")?)?)?;
-        let tag = format!("AniLinkLab-{hash}");
+        let mut tag = format!("AniLinkLab-{hash}");
+        if let Some(id) = show["id"].as_u64().filter(|id| *id > 0)
+            && jobs.len() == 1
+        {
+            tag.push_str(&format!(",LabAniLink-{id}-Episode-{}", jobs[0]["episode"]));
+        }
         let boundary = format!("lab{hash}");
         let mut data = Vec::new();
         for (key, value) in [
@@ -81,7 +87,15 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
                     format!("multipart/form-data; boundary={boundary}"),
                 )
                 .send(data.as_slice())?;
-            if response.body_mut().read_to_string()?.trim() != "Ok." {
+            let body = response.body_mut().read_to_string()?;
+            if body.trim() != "Ok."
+                && !serde_json::from_str::<Value>(&body).is_ok_and(|result| {
+                    result["failure_count"] == 0
+                        && result["added_torrent_ids"]
+                            .as_array()
+                            .is_some_and(|ids| !ids.is_empty())
+                })
+            {
                 return Err("download not accepted".into());
             }
         }
@@ -113,22 +127,34 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
 
 // Download decisions use a fresh subscription snapshot. Existing files may
 // still be verified after a show is marked watched.
+#[cfg(test)]
 fn eligible(data: &Value, jobs: &[Value]) -> bool {
+    eligible_show(data, jobs).is_some()
+}
+fn eligible_show<'a>(data: &'a Value, jobs: &[Value]) -> Option<&'a Value> {
+    if jobs.is_empty() {
+        return None;
+    }
     let data = data.get("state").unwrap_or(data);
-    data["shows"].as_array().is_some_and(|shows| {
-        shows.iter().any(|show| {
-            (show["subscription"]["enabled"] == true
-                || (show.get("subscription").is_none() && show["subscribed"] == true))
-                && matches!(show["status"].as_u64(), Some(1 | 3))
-                && show["episodes"].as_array().is_some_and(|episodes| {
-                    jobs.iter().all(|job| {
-                        episodes
-                            .iter()
-                            .any(|ep| ep["id"] == job["episode"] && ep["watched"] == false)
+    let mut candidates = data["shows"].as_array()?.iter().filter(|show| {
+        (show["subscription"]["enabled"] == true
+            || (show.get("subscription").is_none() && show["subscribed"] == true))
+            && matches!(show["status"].as_u64(), Some(1 | 3))
+            && show["episodes"].as_array().is_some_and(|episodes| {
+                jobs.iter().all(|job| {
+                    episodes.iter().any(|ep| {
+                        ep["id"] == job["episode"]
+                            && ep["watched"] == false
+                            && ep["skipBackfill"] != true
+                            && !ep["files"].as_array().is_some_and(|files| {
+                                files.iter().any(|f| f["localExists"] != false)
+                            })
                     })
                 })
-        })
-    })
+            })
+    });
+    let show = candidates.next()?;
+    candidates.next().is_none().then_some(show)
 }
 #[cfg(test)]
 mod tests {

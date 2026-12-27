@@ -201,6 +201,72 @@ function rememberRelease(show, hashes, id, single) {
 function localMediaIdentity(stat) {
   return stat?.ino && stat.birthtimeMs ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}` : "";
 }
+function reconcileQueue(state) {
+  const shows = new Map(state.shows.map((s) => [s.id, s]));
+  for (const job of state.queue) {
+    const s = shows.get(job.showId);
+    if (!s) continue;
+    let current;
+    if (job.kind === "collection")
+      current = {
+        type: s.status,
+        rate: s.rate,
+        comment: s.comment,
+        private: s.private
+      };
+    else if (job.kind === "episode") {
+      const ep = s.episodes.find((e) => e.id === job.episodeId);
+      if (!ep) continue;
+      current = { type: ep.watched ? 2 : 0 };
+    } else continue;
+    const changed = Object.entries(current).filter(
+      ([key, value]) => job.payload && Object.hasOwn(job.payload, key) && value !== job.payload[key]
+    );
+    if (changed.length)
+      queueJob(state, { ...job, payload: Object.fromEntries(changed) });
+  }
+}
+function applyMobileProgress(state, show, entries) {
+  const pending = new Set(
+    state.queue.filter((j) => j.kind === "episode").map((j) => j.episodeId)
+  );
+  const episodes = new Map(show.episodes.map((e) => [e.id, e]));
+  for (const row of entries) {
+    const ep = row?.episode && episodes.get(row.episode.id);
+    if (ep && !pending.has(ep.id) && Number.isInteger(row.type))
+      ep.watched = row.type === 2;
+  }
+  show.progressAt = Date.now();
+}
+function playerLaunch(exe, platform, video, extras) {
+  const files = [video, ...new Set(extras.filter((v) => v && v !== video))];
+  if (files.some((v) => v.includes("\0") || files.length > 1 && v.includes("|")))
+    throw Error("\u65E0\u6548\u64AD\u653E\u8DEF\u5F84");
+  const arg = files.length > 1 ? "ddplay:" + encodeURIComponent(files.join("|")) : video;
+  const mac = platform === "darwin" && /\.app$/i.test(exe);
+  return { command: mac ? "open" : exe, args: mac ? ["-a", exe, arg] : [arg] };
+}
+function groupUpdate(rows, single, resolve) {
+  const kinds = /* @__PURE__ */ new Set();
+  let number = 0, date = Infinity;
+  for (const row of rows || []) {
+    const e = resolve(row);
+    if (!e || !single && e.type !== 0) continue;
+    if (single) kinds.add(e.type === 0 ? "\u6B63\u7247" : "SP");
+    const n = single ? 1 : e.ep || e.sort;
+    const published = Date.parse(row.date || "");
+    if (n > number) {
+      number = n;
+      date = Infinity;
+    }
+    if (n === number && Number.isFinite(published))
+      date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
+  }
+  return { number, date, label: [...kinds].sort().reverse().join("+") };
+}
+function compareGroups(a, b) {
+  return b.number - a.number || (a.date === b.date ? 0 : a.date - b.date);
+}
 class Http {
   timeoutMs;
   transport;
@@ -1469,6 +1535,7 @@ function subscriptionHealth(show, rows, connected) {
   return { stats, messages };
 }
 module.exports = {
+  reconcileQueue, applyMobileProgress, playerLaunch, groupUpdate, compareGroups,
   subscriptionHealth, rememberMedia, rememberRelease, releaseEpisode, missingReleases,
   DEFAULT_BILI_UPLOADERS,
   biliUploaderIds,
@@ -2345,19 +2412,18 @@ class AniLink extends Plugin {
     if (!exe || !path.isAbsolute(exe))
       throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
     await fs.access(exe);
-    let argument = f.path;
+    const files = [];
     if (process.platform === "win32" && this.localPlayerName() === "弹弹play") {
-      const files = [f.path];
+
       if (danmakuPath) files.push(danmakuPath);
       try {
         const subtitle = await this.preferredDandanSubtitle(f.path, exe);
         if (subtitle) files.push(subtitle);
       } catch (error) { C.record(this.state, "自动选择字幕失败：" + error.message); }
-      if (files.length > 1) argument = "ddplay:" + encodeURIComponent(files.join("|"));
     }
+    const launch = C.playerLaunch(exe, process.platform, f.path, files);
     await new Promise((resolve, reject) => {
-      const macApplication = process.platform === "darwin" && exe.endsWith(".app");
-      const child = spawn(macApplication ? "open" : exe, macApplication ? ["-a", exe, argument] : [argument], {
+      const child = spawn(launch.command, launch.args, {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
@@ -3128,32 +3194,18 @@ AniLink.prototype.subscriptionModal = function (s) {
         for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
           ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
             const articles = await this.readFeed(group.feed).catch(() => null);
-            const kinds = new Set();
-            let number = 0;
-            let date = Infinity;
-            for (const article of articles || []) {
+            const stats = C.groupUpdate(articles, single, article => {
               const explicit = C.rssEpisodeId(s, article);
-              const episode = single ? C.singleTarget(s, article) : explicit === undefined
-                ? C.resolveEpisode(s, article.title, null)
-                : episodesById.get(explicit);
-              if (!episode || (!single && episode.type !== 0)) continue;
-              if (single) kinds.add(episode.type === 0 ? "正片" : "SP");
-              const episodeNumber = single ? 1 : episode.ep || episode.sort;
-              const published = Date.parse(article.date);
-              if (episodeNumber > number) {
-                number = episodeNumber;
-                date = Infinity;
-              }
-              if (episodeNumber === number && Number.isFinite(published))
-                date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
-            }
-            return { group, articles, number, date, label: [...kinds].sort().reverse().join("+") };
+              return single ? C.singleTarget(s, article) : explicit === undefined
+                ? C.resolveEpisode(s, article.title, null) : episodesById.get(explicit);
+            });
+            return { group, articles, ...stats };
           })));
         }
         if (current !== gen) return;
         output.empty();
         if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
-        ranked.sort((a, b) => b.number - a.number || a.date - b.date);
+        ranked.sort(C.compareGroups);
         for (const { group, articles: cachedArticles, number, date, label } of ranked) {
             const row = output.createDiv("al-result al-group-row");
             row.createEl("strong", { text: group.name });
@@ -7690,7 +7742,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
     const old = new DOMParser().parseFromString(existing, "text/xml");
     if (old.querySelector("parsererror")) throw Error("已有弹幕 XML 无法解析，已保留原文件");
     const alignments = new Map(sources.map(({ cid, calibration }) => [String(cid), (time) => time + calibration.offsetSeconds]));
-    for (const node of mergeDanmakuNodes(freshNodes.values(), old.querySelectorAll("d"), alignments)) {
+    for (const node of (this.retainedDanmaku ? await this.retainedDanmaku(existing, freshNodes.values(), old.querySelectorAll("d"), alignments, mergeDanmakuNodes) : mergeDanmakuNodes(freshNodes.values(), old.querySelectorAll("d"), alignments))) {
       const identity = node.getAttribute("anilink-key") || node.getAttribute("p") + "|" + node.textContent;
       comments.set(identity, new XMLSerializer().serializeToString(node));
     }
@@ -9066,21 +9118,7 @@ AniLink.prototype.onExternalSettingsChange = async function () {
   DeviceModel.apply(this.state, combined, C.newShow);
   this.records = combined;
   this.deviceBaseline = DeviceModel.project(this.state);
-  for (const job of this.state.queue) {
-    const show = this.state.shows.find((show) => show.id === job.showId);
-    if (!show) continue;
-    // Preserve partial updates and retry state when unrelated records change.
-    let payload;
-    if (job.kind === "collection") {
-      const current = { type: show.status, rate: show.rate, comment: show.comment, private: show.private };
-      payload = Object.fromEntries(Object.keys(job.payload || {}).filter((key) => Object.hasOwn(current, key)).map((key) => [key, current[key]]));
-    } else if (job.kind === "episode") {
-      const episode = show.episodes.find((episode) => episode.id === job.episodeId);
-      if (episode) payload = { type: episode.watched ? 2 : 0 };
-    }
-    if (payload && Object.keys(payload).some((key) => job.payload?.[key] !== payload[key]))
-      C.queueJob(this.state, { ...job, payload });
-  }
+  C.reconcileQueue(this.state);
   await this.persist();
   this.redraw();
 };
@@ -9429,7 +9467,7 @@ AniLink.prototype.runDanmakuJob = async function (show, episode, file) {
             if (!this.danmakuResetPaths?.has(target) &&
               (!file.danmakuOptions || file.danmakuOptions === danmakuOptions(this.state.settings, show, episode))) {
               const alignments = new Map([[String(match.cid), align]]);
-              for (const node of mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments))
+              for (const node of (this.retainedDanmaku ? await this.retainedDanmaku(existing, document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments, mergeDanmakuNodes) : mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments)))
                 document.documentElement.appendChild(document.importNode(node, true));
             }
           } catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -9855,15 +9893,7 @@ class MobileAniLink extends AniLink {
     DeviceModel.apply(this.state, combined, C.newShow);
     this.document = { ...incoming, records: combined, state: this.state };
     this.mobileBaseline = DeviceModel.project(this.state);
-    for (const job of this.state.queue) {
-      const show = this.state.shows.find((item) => item.id === job.showId);
-      if (!show) continue;
-      if (job.kind === "collection") C.queueJob(this.state, { ...job, payload: { type: show.status, rate: show.rate, comment: show.comment, private: show.private } });
-      if (job.kind === "episode") {
-        const episode = show.episodes.find((item) => item.id === job.episodeId);
-        if (episode) C.queueJob(this.state, { ...job, payload: { type: episode.watched ? 2 : 0 } });
-      }
-    }
+    C.reconcileQueue(this.state);
     await this.persist();
     this.redraw();
   }
@@ -9899,17 +9929,13 @@ class MobileAniLink extends AniLink {
     await this.persist();
   }
   async loadMobileEpisodes(show) {
+    const listed = this.state.shows.includes(show);
     const revision = show.localRevision || 0;
     await this.updateEpisodes(show);
     const progress = await this.bgm().pages(`/v0/users/-/collections/${show.id}/episodes`);
     if ((show.localRevision || 0) !== revision) return;
-    const pending = new Set(this.state.queue.filter((job) => job.kind === "episode").map((job) => job.episodeId));
-    const episodes = new Map(show.episodes.map((episode) => [episode.id, episode]));
-    for (const entry of progress) {
-      const episode = episodes.get(entry.episode.id);
-      if (episode && !pending.has(episode.id)) episode.watched = entry.type === 2;
-    }
-    show.progressAt = Date.now();
+    if (this.disposed || (listed && !this.state.shows.includes(show))) return;
+    C.applyMobileProgress(this.state, show, progress);
   }
   async syncMobile() {
     if (this.mobileSyncTask) return this.mobileSyncTask;

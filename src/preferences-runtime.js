@@ -342,7 +342,7 @@ AniLink.prototype.runDanmakuJob = async function (show, episode, file) {
             if (!this.danmakuResetPaths?.has(target) &&
               (!file.danmakuOptions || file.danmakuOptions === danmakuOptions(this.state.settings, show, episode))) {
               const alignments = new Map([[String(match.cid), align]]);
-              for (const node of mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments))
+              for (const node of (this.retainedDanmaku ? await this.retainedDanmaku(existing, document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments, mergeDanmakuNodes) : mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments)))
                 document.documentElement.appendChild(document.importNode(node, true));
             }
           } catch (error) { if (error.code !== "ENOENT") throw error; }

@@ -275,6 +275,42 @@ class Desktop extends (Base as new (
     );
     return errors;
   }
+  async retainedDanmaku(
+    xml: string,
+    fresh: Iterable<Element>,
+    saved: Iterable<Element>,
+    align: Map<string, (t: number) => number>,
+    fallback: (
+      a: Element[],
+      b: Element[],
+      m: Map<string, (t: number) => number>,
+    ) => Element[],
+  ) {
+    const incoming = Array.from(fresh),
+      previous = Array.from(saved).filter((n) => n.hasAttribute("p"));
+    if (this.engine) {
+      try {
+        const pairs = incoming.map((n) => [
+          n.getAttribute("anilink-key") || "",
+          n.getAttribute("p")?.split(",")[7] || "",
+        ]);
+        if (previous.length !== Array.from(saved).length)
+          throw Error("invalid saved row");
+        const indices = await this.engine.call("retainComments", {
+          xml,
+          fresh: pairs,
+        });
+        return fallback(
+          [],
+          indices.map((i) => previous[i]).filter(Boolean),
+          align,
+        );
+      } catch (e) {
+        console.warn("AniLink Lab 弹幕合并", e);
+      }
+    }
+    return fallback(incoming, previous, align);
+  }
   async parseNativeFeed(xml: string) {
     if (!this.engine) return;
     try {

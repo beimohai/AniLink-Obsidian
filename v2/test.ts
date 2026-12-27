@@ -135,6 +135,13 @@ async function test() {
   console.log(
     "Scheduler, feed, receipt rollback, restart and guarded media operations OK",
   );
+  assert.deepEqual(
+    await engine.call("retainComments", {
+      fresh: [["1:2", "2"]],
+      xml: '<i><d p="0,1,1,1,1,1,1,2">old</d><d p="1" anilink-key="1:2">old</d><d p="2" anilink-key="9:3">keep</d><d p="3" anilink-key="9:3">duplicate</d></i>',
+    }),
+    [2],
+  );
   const circular: Record<string, unknown> = {};
   circular.self = circular;
   await assert.rejects(engine.call("list", circular), /circular/i);
@@ -378,7 +385,7 @@ async function test() {
           return;
         }
         posts++;
-        res.end("Ok.");
+        res.end(JSON.stringify({ failure_count: 0, added_torrent_ids: [h] }));
         setTimeout(
           () => writeFileSync(join(other, "media", "bar.mkv"), "xyz"),
           300,
@@ -437,6 +444,14 @@ async function test() {
     for (let i = 0; i < 64 && !filesRead; i++) await pause(100);
     assert.equal(posts, 1);
     assert.ok(filesRead);
+    const duplicate = spawn(join(root, exe), ["--daemon"], {
+      cwd: other,
+      windowsHide: true,
+    });
+    const timeout = setTimeout(() => duplicate.kill(), 3000);
+    const [code] = await once(duplicate, "exit");
+    clearTimeout(timeout);
+    assert.ok(typeof code === "number" && code !== 0);
     await pause(400);
   } finally {
     daemon.kill();

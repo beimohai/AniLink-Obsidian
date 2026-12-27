@@ -170,6 +170,48 @@ fn xml(req: &Value) -> R<Value> {
     }
     Ok(Value::Array(rows))
 }
+fn retain_comments(q: &Value) -> R<Value> {
+    let source = q["xml"].as_str().ok_or("xml")?;
+    if source.len() > 16777216 {
+        return Err("oversized XML".into());
+    }
+    let doc = roxmltree::Document::parse(source)?;
+    let mut keys = std::collections::HashSet::new();
+    let mut rows = std::collections::HashSet::new();
+    for pair in q["fresh"].as_array().ok_or("fresh")? {
+        if let Some(key) = pair[0].as_str().filter(|s| !s.is_empty()) {
+            keys.insert(key.to_string());
+        }
+        if let Some(row) = pair[1].as_str().filter(|s| !s.is_empty()) {
+            rows.insert(row);
+        }
+    }
+    let mut indices = vec![];
+    for (idx, node) in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "d")
+        .enumerate()
+    {
+        let Some(p) = node.attribute("p") else {
+            continue;
+        };
+        let row = p.split(',').nth(7).unwrap_or("");
+        let key = if let Some(key) = node.attribute("anilink-key").filter(|k| !k.is_empty()) {
+            key.to_owned()
+        } else if !row.is_empty() {
+            if rows.contains(row) {
+                continue;
+            }
+            format!("legacy:{row}")
+        } else {
+            format!("{p}|{}", node.text().unwrap_or(""))
+        };
+        if keys.insert(key) {
+            indices.push(idx);
+        }
+    }
+    Ok(json!(indices))
+}
 fn merge(q: &Value) -> R<Value> {
     let sources = q["sources"].as_array().ok_or("missing sources")?;
     if sources.len() > 32 {
@@ -282,6 +324,7 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
             Ok(Value::Array(rows))
         }
         "xml" | "feed" => xml(&q),
+        "retainComments" => retain_comments(&q),
         "merge" => merge(&q),
         "bind" => torrent::bind(db, root, &q),
         "verifyTask" => {
@@ -343,6 +386,18 @@ fn main() -> R<()> {
     })?;
     watcher.watch(&root, notify::RecursiveMode::Recursive)?;
     let standalone = std::env::args().any(|v| v == "--daemon");
+    let _daemon_lock = if standalone {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open("daemon.lock")?;
+        lock.try_lock().map_err(|_| "daemon already running")?;
+        Some(lock)
+    } else {
+        None
+    };
     if !standalone {
         std::thread::spawn(move || {
             for line in io::stdin().lock().lines().map_while(Result::ok) {

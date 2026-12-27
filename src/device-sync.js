@@ -90,21 +90,7 @@ AniLink.prototype.onExternalSettingsChange = async function () {
   DeviceModel.apply(this.state, combined, C.newShow);
   this.records = combined;
   this.deviceBaseline = DeviceModel.project(this.state);
-  for (const job of this.state.queue) {
-    const show = this.state.shows.find((show) => show.id === job.showId);
-    if (!show) continue;
-    // Preserve partial updates and retry state when unrelated records change.
-    let payload;
-    if (job.kind === "collection") {
-      const current = { type: show.status, rate: show.rate, comment: show.comment, private: show.private };
-      payload = Object.fromEntries(Object.keys(job.payload || {}).filter((key) => Object.hasOwn(current, key)).map((key) => [key, current[key]]));
-    } else if (job.kind === "episode") {
-      const episode = show.episodes.find((episode) => episode.id === job.episodeId);
-      if (episode) payload = { type: episode.watched ? 2 : 0 };
-    }
-    if (payload && Object.keys(payload).some((key) => job.payload?.[key] !== payload[key]))
-      C.queueJob(this.state, { ...job, payload });
-  }
+  C.reconcileQueue(this.state);
   await this.persist();
   this.redraw();
 };

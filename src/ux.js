@@ -1369,7 +1369,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
     const old = new DOMParser().parseFromString(existing, "text/xml");
     if (old.querySelector("parsererror")) throw Error("已有弹幕 XML 无法解析，已保留原文件");
     const alignments = new Map(sources.map(({ cid, calibration }) => [String(cid), (time) => time + calibration.offsetSeconds]));
-    for (const node of mergeDanmakuNodes(freshNodes.values(), old.querySelectorAll("d"), alignments)) {
+    for (const node of (this.retainedDanmaku ? await this.retainedDanmaku(existing, freshNodes.values(), old.querySelectorAll("d"), alignments, mergeDanmakuNodes) : mergeDanmakuNodes(freshNodes.values(), old.querySelectorAll("d"), alignments))) {
       const identity = node.getAttribute("anilink-key") || node.getAttribute("p") + "|" + node.textContent;
       comments.set(identity, new XMLSerializer().serializeToString(node));
     }

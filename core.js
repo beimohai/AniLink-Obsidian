@@ -138,6 +138,72 @@ function rememberRelease(show, hashes, id, single) {
 function localMediaIdentity(stat) {
   return stat?.ino && stat.birthtimeMs ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}` : "";
 }
+function reconcileQueue(state) {
+  const shows = new Map(state.shows.map((s) => [s.id, s]));
+  for (const job of state.queue) {
+    const s = shows.get(job.showId);
+    if (!s) continue;
+    let current;
+    if (job.kind === "collection")
+      current = {
+        type: s.status,
+        rate: s.rate,
+        comment: s.comment,
+        private: s.private
+      };
+    else if (job.kind === "episode") {
+      const ep = s.episodes.find((e) => e.id === job.episodeId);
+      if (!ep) continue;
+      current = { type: ep.watched ? 2 : 0 };
+    } else continue;
+    const changed = Object.entries(current).filter(
+      ([key, value]) => job.payload && Object.hasOwn(job.payload, key) && value !== job.payload[key]
+    );
+    if (changed.length)
+      queueJob(state, { ...job, payload: Object.fromEntries(changed) });
+  }
+}
+function applyMobileProgress(state, show, entries) {
+  const pending = new Set(
+    state.queue.filter((j) => j.kind === "episode").map((j) => j.episodeId)
+  );
+  const episodes = new Map(show.episodes.map((e) => [e.id, e]));
+  for (const row of entries) {
+    const ep = row?.episode && episodes.get(row.episode.id);
+    if (ep && !pending.has(ep.id) && Number.isInteger(row.type))
+      ep.watched = row.type === 2;
+  }
+  show.progressAt = Date.now();
+}
+function playerLaunch(exe, platform, video, extras) {
+  const files = [video, ...new Set(extras.filter((v) => v && v !== video))];
+  if (files.some((v) => v.includes("\0") || files.length > 1 && v.includes("|")))
+    throw Error("\u65E0\u6548\u64AD\u653E\u8DEF\u5F84");
+  const arg = files.length > 1 ? "ddplay:" + encodeURIComponent(files.join("|")) : video;
+  const mac = platform === "darwin" && /\.app$/i.test(exe);
+  return { command: mac ? "open" : exe, args: mac ? ["-a", exe, arg] : [arg] };
+}
+function groupUpdate(rows, single, resolve) {
+  const kinds = /* @__PURE__ */ new Set();
+  let number = 0, date = Infinity;
+  for (const row of rows || []) {
+    const e = resolve(row);
+    if (!e || !single && e.type !== 0) continue;
+    if (single) kinds.add(e.type === 0 ? "\u6B63\u7247" : "SP");
+    const n = single ? 1 : e.ep || e.sort;
+    const published = Date.parse(row.date || "");
+    if (n > number) {
+      number = n;
+      date = Infinity;
+    }
+    if (n === number && Number.isFinite(published))
+      date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
+  }
+  return { number, date, label: [...kinds].sort().reverse().join("+") };
+}
+function compareGroups(a, b) {
+  return b.number - a.number || (a.date === b.date ? 0 : a.date - b.date);
+}
 class Http {
   timeoutMs;
   transport;
@@ -1408,6 +1474,7 @@ function subscriptionHealth(show, rows, connected) {
   return { stats, messages };
 }
 module.exports = {
+  reconcileQueue, applyMobileProgress, playerLaunch, groupUpdate, compareGroups,
   subscriptionHealth, rememberMedia, rememberRelease, releaseEpisode, missingReleases,
   DEFAULT_BILI_UPLOADERS,
   biliUploaderIds,

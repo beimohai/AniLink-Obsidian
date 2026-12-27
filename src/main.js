@@ -868,19 +868,18 @@ class AniLink extends Plugin {
     if (!exe || !path.isAbsolute(exe))
       throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
     await fs.access(exe);
-    let argument = f.path;
+    const files = [];
     if (process.platform === "win32" && this.localPlayerName() === "弹弹play") {
-      const files = [f.path];
+
       if (danmakuPath) files.push(danmakuPath);
       try {
         const subtitle = await this.preferredDandanSubtitle(f.path, exe);
         if (subtitle) files.push(subtitle);
       } catch (error) { C.record(this.state, "自动选择字幕失败：" + error.message); }
-      if (files.length > 1) argument = "ddplay:" + encodeURIComponent(files.join("|"));
     }
+    const launch = C.playerLaunch(exe, process.platform, f.path, files);
     await new Promise((resolve, reject) => {
-      const macApplication = process.platform === "darwin" && exe.endsWith(".app");
-      const child = spawn(macApplication ? "open" : exe, macApplication ? ["-a", exe, argument] : [argument], {
+      const child = spawn(launch.command, launch.args, {
         detached: true,
         stdio: "ignore",
         windowsHide: true,

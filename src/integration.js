@@ -509,32 +509,18 @@ AniLink.prototype.subscriptionModal = function (s) {
         for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
           ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
             const articles = await this.readFeed(group.feed).catch(() => null);
-            const kinds = new Set();
-            let number = 0;
-            let date = Infinity;
-            for (const article of articles || []) {
+            const stats = C.groupUpdate(articles, single, article => {
               const explicit = C.rssEpisodeId(s, article);
-              const episode = single ? C.singleTarget(s, article) : explicit === undefined
-                ? C.resolveEpisode(s, article.title, null)
-                : episodesById.get(explicit);
-              if (!episode || (!single && episode.type !== 0)) continue;
-              if (single) kinds.add(episode.type === 0 ? "正片" : "SP");
-              const episodeNumber = single ? 1 : episode.ep || episode.sort;
-              const published = Date.parse(article.date);
-              if (episodeNumber > number) {
-                number = episodeNumber;
-                date = Infinity;
-              }
-              if (episodeNumber === number && Number.isFinite(published))
-                date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
-            }
-            return { group, articles, number, date, label: [...kinds].sort().reverse().join("+") };
+              return single ? C.singleTarget(s, article) : explicit === undefined
+                ? C.resolveEpisode(s, article.title, null) : episodesById.get(explicit);
+            });
+            return { group, articles, ...stats };
           })));
         }
         if (current !== gen) return;
         output.empty();
         if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
-        ranked.sort((a, b) => b.number - a.number || a.date - b.date);
+        ranked.sort(C.compareGroups);
         for (const { group, articles: cachedArticles, number, date, label } of ranked) {
             const row = output.createDiv("al-result al-group-row");
             row.createEl("strong", { text: group.name });

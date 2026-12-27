@@ -193,3 +193,96 @@ export function localMediaIdentity(stat: {
     ? `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}`
     : "";
 }
+
+export function reconcileQueue(state: AniLinkData.State) {
+  const shows = new Map(state.shows.map((s) => [s.id, s]));
+  for (const job of state.queue) {
+    const s = shows.get(job.showId);
+    if (!s) continue;
+    let current: AniLinkData.Job["payload"];
+    if (job.kind === "collection")
+      current = {
+        type: s.status,
+        rate: s.rate,
+        comment: s.comment,
+        private: s.private,
+      };
+    else if (job.kind === "episode") {
+      const ep = s.episodes.find((e) => e.id === job.episodeId);
+      if (!ep) continue;
+      current = { type: ep.watched ? 2 : 0 };
+    } else continue;
+    const changed = Object.entries(current).filter(
+      ([key, value]) =>
+        job.payload &&
+        Object.hasOwn(job.payload, key) &&
+        value !== job.payload[key],
+    );
+    if (changed.length)
+      queueJob(state, { ...job, payload: Object.fromEntries(changed) });
+  }
+}
+export function applyMobileProgress(
+  state: AniLinkData.State,
+  show: AniLinkData.Show,
+  entries: { episode?: { id: number }; type: number }[],
+) {
+  const pending = new Set(
+    state.queue.filter((j) => j.kind === "episode").map((j) => j.episodeId),
+  );
+  const episodes = new Map(show.episodes.map((e) => [e.id, e]));
+  for (const row of entries) {
+    const ep = row?.episode && episodes.get(row.episode.id);
+    if (ep && !pending.has(ep.id) && Number.isInteger(row.type))
+      ep.watched = row.type === 2;
+  }
+  show.progressAt = Date.now();
+}
+export function playerLaunch(
+  exe: string,
+  platform: string,
+  video: string,
+  extras: string[],
+) {
+  const files = [video, ...new Set(extras.filter((v) => v && v !== video))];
+  if (
+    files.some((v) => v.includes("\0") || (files.length > 1 && v.includes("|")))
+  )
+    throw Error("无效播放路径");
+  const arg =
+    files.length > 1 ? "ddplay:" + encodeURIComponent(files.join("|")) : video;
+  const mac = platform === "darwin" && /\.app$/i.test(exe);
+  return { command: mac ? "open" : exe, args: mac ? ["-a", exe, arg] : [arg] };
+}
+export function groupUpdate(
+  rows: { date?: string; title: string }[] | null,
+  single: boolean,
+  resolve: (row: { title: string }) => AniLinkData.Episode | undefined | null,
+) {
+  const kinds = new Set<string>();
+  let number = 0,
+    date = Infinity;
+  for (const row of rows || []) {
+    const e = resolve(row);
+    if (!e || (!single && e.type !== 0)) continue;
+    if (single) kinds.add(e.type === 0 ? "正片" : "SP");
+    const n = single ? 1 : e.ep || e.sort;
+    const published = Date.parse(row.date || "");
+    if (n > number) {
+      number = n;
+      date = Infinity;
+    }
+    if (n === number && Number.isFinite(published))
+      date =
+        single && Number.isFinite(date)
+          ? Math.max(date, published)
+          : Math.min(date, published);
+  }
+  return { number, date, label: [...kinds].sort().reverse().join("+") };
+}
+export function compareGroups(
+  a: { number: number; date: number },
+  b: { number: number; date: number },
+) {
+  return b.number - a.number || (a.date === b.date ? 0 : a.date - b.date);
+}

@@ -243,3 +243,34 @@ test("query cache shares work, retries failures, expires and clears", async () =
   cache.clear();
   assert.equal(await cache.get("a", read), 5);
 });
+
+test("player arguments preserve paths, subtitle and XML without shell splitting", () => {
+  const video = "D:/作品 A/1.mkv";
+  const plan = C.playerLaunch("dandanplay.exe", "win32", video, [
+    "a.xml",
+    "字幕.ass",
+    "a.xml",
+  ]);
+  assert.equal(
+    decodeURIComponent(plan.args[0]),
+    "ddplay:" + video + "|a.xml|字幕.ass",
+  );
+  assert.deepEqual(
+    C.playerLaunch("/Applications/VLC.app", "darwin", video, []).args,
+    ["-a", "/Applications/VLC.app", video],
+  );
+  assert.throws(() => C.playerLaunch("mpv", "win32", video, ["x|y"]));
+});
+test("subtitle group ordering uses the latest episode then its earliest release", () => {
+  const stat = (rows) =>
+    C.groupUpdate(rows, false, (row) => ({ ep: row.n, type: 0 }));
+  const a = stat([
+    { n: 8, date: "2026-09-01" },
+    { n: 9, date: "2026-10-11" },
+    { n: 9, date: "2026-10-10" },
+  ]);
+  const b = stat([{ n: 9, date: "2026-10-12" }]);
+  const c = stat([{ n: 10, date: "invalid" }]);
+  assert.equal(a.date, Date.parse("2026-10-10"));
+  assert.deepEqual([b, a, c].sort(C.compareGroups), [c, a, b]);
+});
