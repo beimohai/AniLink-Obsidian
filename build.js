@@ -18,6 +18,11 @@
 
 "use strict";
 const fs = require("fs");
+const deviceSource = fs.readFileSync("v2/device.ts", "utf8");
+const deviceModule = require("esbuild").transformSync(deviceSource,{
+  loader:"ts",format:"cjs",target:"es2022",platform:"browser",
+}).code;
+fs.writeFileSync("src/sync-model.js",deviceSource.slice(0,deviceSource.indexOf("*/")+2)+"\n// Generated from v2/device.ts. Do not edit.\n"+deviceModule);
 const releaseDate = JSON.parse(fs.readFileSync("package.json", "utf8")).releaseDate;
 // Use the same strict domain rules in the legacy bundle and the isolated desktop lab.
 const shared = require("esbuild").transformSync(["v2/shared.ts","v2/clients.ts"].map(name=>fs.readFileSync(name,"utf8")).join("\n"), {
