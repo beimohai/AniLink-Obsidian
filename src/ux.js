@@ -185,22 +185,6 @@ Dashboard.prototype.renderSubscriptionStrip = function (el, s) {
     button(row, s.subscription?.feed ? "更换字幕组" : "选择字幕组", () => this.p.subscriptionModal(s));
   }
 };
-const quarterCards = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (el) {
-  const original = this.p.state.shows;
-  if (this.seasonFilter)
-    this.p.state.shows = original.filter(
-      (s) =>
-        s.date &&
-        `${s.date.slice(0, 4)}-${Math.ceil(Number(s.date.slice(5, 7)) / 3)}` ===
-          this.seasonFilter,
-    );
-  try {
-    quarterCards.call(this, el);
-  } finally {
-    this.p.state.shows = original;
-  }
-};
 Dashboard.prototype.renderQuarterControls = function () {
   const nav = this.contentEl.querySelector(".al-nav");
   if (!nav) return;

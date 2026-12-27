@@ -48,6 +48,59 @@ async function check() {
     cards = root.querySelectorAll(".al2-card").length;
     if (active() !== "全部番剧" || cards !== state.shows.length)
       throw Error("all shows mismatch");
+    const box = root.createDiv("al2-cards");
+    box.style.cssText =
+      "position:absolute;visibility:hidden;width:600px;height:420px;overflow:auto;display:grid;grid-template-columns:1fr 1fr";
+    try {
+      const shows = Array.from({ length: 240 }, (_, i) => ({
+        id: i + 1,
+        title: String(i + 1),
+        episodes: [],
+        subscription: {},
+        status: 3,
+      }));
+      const fake = {
+        contentEl: box,
+        p: { state: { shows, settings: s } },
+        filter: "all",
+        query: "",
+        sortMode: "added",
+        renderCards: v.renderCards,
+      };
+      fake.renderCards(box);
+      const count = () => box.querySelectorAll(".al2-card").length;
+      if (!count() || count() >= 240 || !box.classList.contains("al2-virtual"))
+        throw Error("windowing failed");
+      box.scrollTop = box.scrollHeight;
+      box.dispatchEvent(new Event("scroll"));
+      for (let i = 0; i < 20 && !box.querySelector('[data-show-id="1"]'); i++)
+        await tick();
+      if (
+        !box.querySelector('[data-show-id="1"]') ||
+        box.querySelector('[data-show-id="240"]')
+      )
+        throw Error(
+          "last row missing " +
+            [
+              box.scrollTop,
+              box.scrollHeight,
+              box.clientHeight,
+              count(),
+              box.querySelector(".al2-card")?.dataset.showId,
+              getComputedStyle(box).gridTemplateColumns,
+            ],
+        );
+      fake.query = "240";
+      fake.renderCards(box);
+      if (
+        count() !== 1 ||
+        box.onscroll ||
+        !box.querySelector('[data-show-id="240"]')
+      )
+        throw Error("search after scroll failed");
+    } finally {
+      box.remove();
+    }
     button("在看").click();
     await tick();
     if (
@@ -101,6 +154,7 @@ async function check() {
       version: p.manifest.version,
       cards,
       verified: bound.length,
+      virtualCards: 240,
       elapsed,
     });
   } finally {
@@ -116,10 +170,17 @@ const result = execFileSync(
   [
     "vault=Obsidian_test",
     "eval",
-    "code=(" + check.toString().replace(/\r?\n/g, " ") + ")()",
+    "code=" +
+      require("esbuild")
+        .transformSync("(" + check.toString() + ")()", {
+          minify: true,
+          charset: "utf8",
+        })
+        .code.trim(),
   ],
   { encoding: "utf8", timeout: 30000 },
 ).trim();
+if (!result.startsWith("=>")) throw Error(result || "CLI no response");
 const record = JSON.parse(result.replace(/^=>\s*/, ""));
 assert.equal(record.version, version);
 assert.ok(record.elapsed < 10000);

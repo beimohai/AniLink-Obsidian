@@ -279,144 +279,7 @@ class Dashboard extends ItemView {
         : "还没有任务。先添加一部想看的番剧。",
     });
   }
-  renderCards(cards) {
-    const top = cards.scrollTop;
-    cards.onscroll = null;
-    cards.empty();
-    const list = this.p.state.shows.filter((s) => {
-      const ready = s.episodes.some(
-        (e) =>
-          !e.watched &&
-          e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-      );
-      return (
-        (this.filter === "all" ||
-          (this.filter === "watch" && s.status === 3) ||
-          (this.filter === "ready" && ready) ||
-          (this.filter === "wish" && s.status === 1) ||
-          (this.filter === "done" && s.status === 2) ||
-          (this.filter === "paused" && [4, 5].includes(s.status))) &&
-        `${s.title} ${s.name}`.toLowerCase().includes(this.query.toLowerCase())
-      );
-    });
-    if (!list.length)
-      cards.createEl("p", {
-        text: "这里还没有番剧。",
-        cls: "al-empty",
-      });
-    const virtual = !Platform.isMobile && list.length > 60 && cards.clientHeight > 0;
-    cards.classList.toggle("al-virtual", virtual);
-    let start = 0, end = list.length, remaining = 0;
-    const spacer = height => {
-      if (height > 0) cards.createDiv("al-card-space").style.setProperty("height", height + "px");
-    };
-    if (virtual) {
-      const win = cards.ownerDocument.defaultView;
-      const css = win.getComputedStyle(cards);
-      const columns = css.gridTemplateColumns.split(" ").length;
-      const gap = parseFloat(css.rowGap) || 0;
-      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 141) + gap;
-      const rows = Math.ceil(list.length / columns);
-      const visible = Math.ceil(cards.clientHeight / stride) + 1;
-      const first = scroll => Math.max(0, Math.min(rows-visible, Math.floor(scroll/stride)));
-      const page = scroll => Math.floor(first(scroll)/6);
-      const current = page(top);
-      const from = Math.max(0,current*6-6);
-      const until = Math.min(rows,current*6+visible+12);
-      start = from*columns;
-      end = until*columns;
-      spacer(from*stride-gap);
-      remaining = (rows-until)*stride-gap;
-      let scheduled = false;
-      cards.onscroll = () => {
-        if (scheduled || current === page(cards.scrollTop)) return;
-        scheduled = true;
-        const handler = cards.onscroll;
-        win.requestAnimationFrame(() => {
-          scheduled = false;
-          if (cards.isConnected && cards.onscroll === handler && current !== page(cards.scrollTop))
-            this.renderCards(cards);
-        });
-      };
-    }
-    const today = C.japanBroadcastDate();
-    this.contentEl.classList.toggle("al-hide-original", this.p.state.settings.showOriginalName === false);
-    for (const s of list.slice(start,end)) {
-      const card = cards.createEl("button", {
-        cls: "al-card" + (this.selected === s.id ? " al-selected" : ""),
-      });
-      card.dataset.showId = String(s.id);
-      card.onclick = () => {
-        this.selected = s.id;
-        // On narrow screens the shelf and detail act as a master/detail pair.
-        // CSS decides when this state becomes visible, so desktop behavior is
-        // unchanged while a selected show opens its own mobile page.
-        this.mobilePane = "detail";
-        this.render();
-      };
-      if (s.cover) {
-        const img = card.createEl("img", {
-          attr: {
-            src: s.cover,
-            loading: "lazy",
-            referrerpolicy: "no-referrer",
-          },
-        });
-        img.onerror = async () => {
-          img.onerror = null;
-          try {
-            const cached = await this.p.loadCoverImage(s.cover);
-            if (img.isConnected) img.src = cached;
-          } catch (error) {
-            if (!img.isConnected) return;
-            const placeholder = card.createDiv({ text: "番", cls: "al-cover-placeholder" });
-            img.replaceWith(placeholder);
-            C.record(this.p.state, `${s.title} · 封面加载失败：${error.message}`);
-          }
-        };
-      } else card.createDiv({ text: "番", cls: "al-cover-placeholder" });
-      const show = s;
-      const meta = card.createDiv();
-      const episodes = show.episodes.filter((e) => e.type === 0);
-      const watched = episodes.filter((e) => e.watched).length;
-      const update = shelfUpdate(show, today);
-      const date = C.formatDate(update.date, this.p.state.settings.dateFormat);
-      const dateLabel = date ? date + " " + update.label : "";
-      meta.createEl("strong", { text: show.title });
-      if (this.p.state.settings.showOriginalName !== false && show.name && show.name !== show.title)
-        meta.createEl("p", { text: show.name, cls: "al-original-name" });
-      const summary = meta.createEl("p", {
-        text: `${C.STATUS[show.status]} · ${watched}/${show.total || episodes.length || "待定"}集`,
-        cls: "al-card-summary",
-      });
-      if (dateLabel)
-        summary.createSpan({
-          text: " · " + dateLabel,
-          cls: "al-update-date",
-        });
-      meta.createEl("p", {
-        text: show.subscription.feed
-          ? show.subscription.enabled
-            ? "订阅中"
-            : "已暂停"
-          : "未订阅",
-        cls: "al-subscription-caption",
-      });
-      meta.createEl("progress", {
-        attr: {
-          value: String(watched),
-          max: String(show.total || episodes.length || 1),
-          "aria-label": "观看进度",
-        },
-      });
-      const ready = readyEpisodes(show);
-      const hasMain = ready.some((episode) => episode.type === 0);
-      if (hasMain) card.createSpan({ text: String(ready.length) + " 集待看", cls: "al-unwatched-badge" });
-      card.toggleClass("al-has-unwatched", hasMain);
-    }
-    spacer(remaining);
-    if (virtual) cards.scrollTop = top;
-  }
+  renderCards(cards) { renderShelf.call(this,cards); }
   /** @param {HTMLElement} el @param {AniLinkData.Show} s */
   renderBaseDetail(el, s) {
     const p = this.p;
@@ -581,6 +444,7 @@ class Dashboard extends ItemView {
   }
 }
 class AniLink extends Plugin {
+  loadCoverImage(address) { return loadShelfCover.call(this, address); }
   async onload() {
     const saved = /** @type {Partial<AniLinkData.State> | null} */ (await this.loadData());
     /** @type {AniLinkData.State} */

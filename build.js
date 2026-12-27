@@ -47,7 +47,8 @@ const header = [
   "const communityImages = " + JSON.stringify(communityImages) + ";",
   "",
 ].join("\n");
-const source = header + fs
+const shelf=require("./scripts/shelf-source.cjs");
+const source = header + shelf + "\n" + fs
   .readFileSync("src/main.js", "utf8")
   .replace(/^"use strict";\s*/m, "")
   .replace(

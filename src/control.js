@@ -16,29 +16,6 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-const readyEpisodes = (s) =>
-  s.episodes.filter(
-    (e) =>
-      !e.watched &&
-      e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-  );
-const newestReady = (s) =>
-  Math.max(
-    0,
-    ...readyEpisodes(s).flatMap((e) =>
-      e.files
-        .filter((f) => f.progress === 1 && f.localExists !== false)
-        .map((f) => f.completedAt || 0),
-    ),
-  );
-function shelfUpdate(show, today) {
-  const { latest, next } = C.shelfBroadcastDates(show.episodes, today);
-  if (readyEpisodes(show).length) return { group: 0, date: newestReady(show), label: "待看" };
-  if (latest && show.episodes.some((e) => e.type === 0 && !e.watched && e.airdate === latest))
-    return { group: 1, date: latest, label: "暂无" };
-  if (next) return { group: 2, date: next, label: "下集" };
-  return { group: 3, date: latest, label: "上次播出" };
-}
 const fieldsOf = (s) => ({
   status: s.status,
   rate: s.rate || 0,
@@ -329,39 +306,6 @@ AniLink.prototype.removeShow = function (s) {
     return removeLocal.call(this, s);
   } finally {
     this.confirm = confirm;
-  }
-};
-const cardControl = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  const original = this.p.state.shows,
-    mode = this.sortMode || this.p.state.settings.shelfSort || "ready";
-  const dates = new Map();
-  const today = C.japanBroadcastDate();
-  if (mode === "ready") {
-    for (const show of original) dates.set(show, shelfUpdate(show, today));
-  }
-  const compareUpdates = (a, b) => {
-    const left = dates.get(a), right = dates.get(b);
-    return left.group - right.group ||
-      (left.group === 0 ? Number(right.date) - Number(left.date)
-        : left.group === 1 || left.group === 2 ? String(left.date).localeCompare(String(right.date))
-        : String(right.date).localeCompare(String(left.date))) ||
-      a.title.localeCompare(b.title, "zh-CN");
-  };
-  const compare = (a, b) =>
-    mode === "title"
-      ? a.title.localeCompare(b.title, "zh-CN")
-      : mode === "progress"
-        ? b.episodes.filter((e) => e.watched).length -
-          a.episodes.filter((e) => e.watched).length
-        : mode === "added"
-          ? (b.addedAt || b.id) - (a.addedAt || a.id)
-          : compareUpdates(a, b);
-  this.p.state.shows = [...original].sort(compare);
-  try {
-    cardControl.call(this, cards);
-  } finally {
-    this.p.state.shows = original;
   }
 };
 Dashboard.prototype.applyShelfControls = function () {

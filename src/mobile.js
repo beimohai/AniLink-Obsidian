@@ -330,7 +330,7 @@ class MobileDashboard extends Dashboard {
     try { return render(); } finally { for (const [episode, files] of saved) episode.files = files; }
   }
   renderCards(cards) {
-    this.withMobileFiles(this.p.state.shows, () => super.renderCards(cards));
+    super.renderCards(cards);
     for (const caption of cards.querySelectorAll(".al-subscription-caption"))
       if (caption.textContent === "未订阅") caption.remove();
   }
