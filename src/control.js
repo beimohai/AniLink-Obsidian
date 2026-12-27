@@ -114,7 +114,6 @@ AniLink.prototype.pauseCompletedSubscription = async function (s) {
   if (s.status === 2) {
     if (this.retireCompletedFeed(s)) {
       await this.persist();
-      this.flushFeedRemoval(s);
     }
     this.redraw();
     return;
@@ -170,7 +169,21 @@ AniLink.prototype.flushFeedRemoval = function (show) {
   });
 };
 AniLink.prototype.retryFeedRemovals = function () {
-  for (const show of this.state.shows) if (show.pendingFeedRemoval) this.flushFeedRemoval(show);
+  return Promise.all(this.state.shows.filter(s => s.pendingFeedRemoval || s.deferredWatched).map(async show => {
+    if (show.pendingFeedRemoval) await this.flushFeedRemoval(show);
+    const pending = show.deferredWatched;
+    if (!pending || this.disposed || show.pendingFeedRemoval) return;
+    if (show.status !== 2 || show.subscription.feed || this.state.settings.cleanupMode === "none") {
+      delete show.deferredWatched;
+      return;
+    }
+    const episodes = show.episodes.filter(e => e.watched && pending.ids.includes(e.id));
+    await this.qb().call("app/version").then(() => {
+      if (this.disposed || show.deferredWatched !== pending || show.subscription.feed || show.status !== 2) return;
+      delete show.deferredWatched;
+      this.queueWatchedCleanup(show, episodes, true, pending.hashes);
+    }, () => {});
+  }));
 };
 const pullLocalFirst = AniLink.prototype.pullAccount;
 AniLink.prototype.pullAccount = async function () {

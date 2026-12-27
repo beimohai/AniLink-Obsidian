@@ -82,13 +82,14 @@ test("enabled Obsidian startup refreshes RSS after downloader readiness with pol
   p.notify = () => {};
   p.background = (label, task) => work.push(task());
   p.ensureDownloader = async () => events.push("ready");
+  p.retryFeedRemovals = async () => events.push("retire");
   p.refreshRssSubscriptions = async () => events.push("refresh");
   p.syncDownloadFiles = async () => events.push("associate");
   p.persist = async () => events.push("save");
   p.armIdleShutdown = async () => events.push("idle");
   await p.onload();
   await Promise.all(work);
-  assert.deepEqual(events, ["ready", "refresh", "associate", "save", "idle"]);
+  assert.deepEqual(events, ["ready", "retire", "refresh", "associate", "save", "idle"]);
 });
 
 test("multi-select source filters use OR inside facets and AND across facets", () => {

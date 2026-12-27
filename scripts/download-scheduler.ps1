@@ -53,6 +53,7 @@ try {
     break
    }
     if (($ManageRunning -or $Once) -and $running.Count -and -not $owned) { $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false }
+    if ($ManageRunning -and -not $running.Count) { break }
     if (-not $running.Count -and (Get-Date) -ge $nextStart) {
     $args = @('--no-splash')
     if ($config.profile) { $args = @("--profile=$($config.profile)") + $args }
@@ -66,7 +67,25 @@ try {
     Invoke-WebRequest -Uri "$root/api/v2/auth/login" -Method Post -Body @{username=$settings.qbUser; password=$settings.qbPassword} -SessionVariable qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null
      if (-not $refreshed) {
       $feeds = Invoke-RestMethod -Uri "$root/api/v2/rss/items" -WebSession $qbSession -TimeoutSec 20
-      foreach ($feed in $feeds.PSObject.Properties) { if ($feed.Name -like 'AniLink*') { Invoke-WebRequest -Uri "$root/api/v2/rss/refreshItem" -Method Post -Body @{itemPath=$feed.Name} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null } }
+      $retired = @{}
+      if ($config.dataFile -and (Test-Path -LiteralPath $config.dataFile)) {
+       $snapshot = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json
+       $library = if ($snapshot.state) { $snapshot.state } else { $snapshot }
+       foreach ($show in $library.shows) {
+        if (-not $show.pendingFeedRemoval -or $show.subscription.feed -or $show.id -notmatch '^[1-9][0-9]*$') { continue }
+        $id = $show.id
+        $key = "AniLink-${id}"
+        $retired[$key] = $true
+       }
+       if ($retired.Count) {
+        $rules = Invoke-RestMethod -Uri "$root/api/v2/rss/rules" -WebSession $qbSession -TimeoutSec 20
+        foreach ($key in $retired.Keys) {
+         if ($rules.PSObject.Properties[$key]) { Invoke-WebRequest -Uri "$root/api/v2/rss/removeRule" -Method Post -Body @{ruleName=$key} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null }
+         if ($feeds.PSObject.Properties[$key]) { Invoke-WebRequest -Uri "$root/api/v2/rss/removeItem" -Method Post -Body @{path=$key} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null }
+        }
+       }
+      }
+      foreach ($feed in $feeds.PSObject.Properties) { if (-not $retired[$feed.Name] -and $feed.Name -like 'AniLink*') { Invoke-WebRequest -Uri "$root/api/v2/rss/refreshItem" -Method Post -Body @{itemPath=$feed.Name} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null } }
       $refreshed = $true
      }
     $tasks = Invoke-RestMethod -Uri "$root/api/v2/torrents/info" -WebSession $qbSession -TimeoutSec 20

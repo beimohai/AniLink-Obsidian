@@ -446,7 +446,7 @@ AniLink.prototype.refresh = function (manual) {
   return this.activeRefresh;
 };
 AniLink.prototype.runRefresh = async function (manual) {
-  this.retryFeedRemovals();
+  await this.retryFeedRemovals();
   const message = await revisionRefresh.call(this, manual);
   await this.refreshMedia();
   await this.refreshMappedDanmaku();
@@ -587,10 +587,14 @@ AniLink.prototype.onload = async function () {
   if (this.state.settings.downloaderOnStartup)
     this.background("启动下载器", async () => {
       await this.ensureDownloader({ allowStart: true });
-      await this.refreshRssSubscriptions();
-      await this.syncDownloadFiles();
-      await this.persist();
-      await this.armIdleShutdown();
+      try {
+        await this.retryFeedRemovals();
+        await this.refreshRssSubscriptions();
+        await this.syncDownloadFiles();
+        await this.persist();
+      } finally {
+        await this.armIdleShutdown();
+      }
     });
   if (process.platform !== "win32") return;
   const shortcut = path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "AniLink-downloads.lnk");

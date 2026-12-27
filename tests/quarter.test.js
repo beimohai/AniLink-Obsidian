@@ -402,6 +402,9 @@ test("complete 12-week quarter: subscribe, download, watch, outage retry, delete
   await p.changeStatus(s, 2);
   await Promise.all([...p.backgroundTasks.values()]);
   assert.ok(!s.subscription.enabled);
+  assert.ok(s.pendingFeedRemoval);
+  assert.ok(h.state.rules["AniLink-42"]);
+  await p.retryFeedRemovals();
   assert.equal(h.state.rules["AniLink-42"], undefined);
   assert.equal(s.subscription.feed, "");
   assert.equal(h.state.collections["42"].type, 2);
@@ -1826,6 +1829,34 @@ test("danmaku work coalesces, reserves foreground capacity and serializes alignm
   await Promise.all([p.queueAlignment(),p.queueAlignment()]);
 });
 
+test("final mark defers RSS and task cleanup until downloader reconnects", async () => {
+  const p = plugin(harness().http), s = fixture();
+  s.total = 1;
+  s.status = 3;
+  s.episodes = s.episodes.slice(0,1);
+  const e = s.episodes[0];
+  e.files = [{hash:"last",index:0,episodeId:e.id,progress:1}];
+  s.subscription.feed = "https://example.test/rss";
+  s.subscription.enabled = true;
+  p.state.shows = [s];
+  Object.assign(p.state.settings,{bgmToken:"",cleanupMode:"watched",deleteTorrentWithFiles:true});
+  const events = [];
+  p.ensureDownloader = async () => events.push("launch");
+  p.qb = () => ({
+    call:async () => { events.push("check"); },
+    removeSubscription:async () => events.push("rss"),
+    files:async () => [{index:0,name:"last.mkv",progress:1}],
+    delete:async () => events.push("delete")
+  });
+  await p.markThrough(s,e);
+  await p.cleanupChain;
+  assert.deepEqual(events,[]);
+  assert.ok(s.pendingFeedRemoval && s.deferredWatched);
+  await p.retryFeedRemovals();
+  await p.cleanupChain;
+  assert.deepEqual(events.filter(x=>x!=="check"),["rss","delete"]);
+  assert.equal(e.watched,true);
+});
 test("completed shows detach offline, keep ratings editable and retry cleanup on reconnect", async () => {
   const h=harness(), p=plugin(h.http), s=fixture();
   p.state.shows=[s];
@@ -1835,7 +1866,7 @@ test("completed shows detach offline, keep ratings editable and retry cleanup on
   let online=false, removed=0;
   p.qb=()=>({removeSubscription:async()=>{if(!online) throw Error("ECONNREFUSED"); removed++;}});
   await p.persist();
-  await Promise.all([...p.backgroundTasks.values()]);
+  assert.equal(p.backgroundTasks?.size || 0,0);
   assert.equal(s.subscription.feed,"");
   assert.equal(s.ruleError,undefined);
   assert.ok(s.pendingFeedRemoval);

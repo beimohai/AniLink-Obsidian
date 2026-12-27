@@ -142,10 +142,6 @@ AniLink.prototype.onunload = function () {
 const beforePersist = AniLink.prototype.persist;
 AniLink.prototype.persist = function () {
   if (this.disposed && !this.exitSyncRunning) return Promise.resolve();
-  const retired = this.state.shows.filter(s => this.retireCompletedFeed(s));
-  const saved = beforePersist.call(this);
-  if (!retired.length) return saved;
-  return saved.then(() => {
-    for (const show of retired) this.flushFeedRemoval(show);
-  });
+  for (const show of this.state.shows) this.retireCompletedFeed(show);
+  return beforePersist.call(this);
 };
