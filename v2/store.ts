@@ -15,6 +15,38 @@ function ids(items: { id: number }[]) {
     throw Error("书架 ID 缺失或重复，已停止写入");
   return order;
 }
+// Revisions are mutable. Check all three fields and serialize nested values afresh.
+const revisions = new WeakMap<
+  object,
+  { n: number; device: string; value: unknown; encoded: string }
+>();
+function encodeRevision(input: unknown) {
+  if (!input || typeof input !== "object") return JSON.stringify(input);
+  const { n, device, value } = input as {
+    n: number;
+    device: string;
+    value: unknown;
+  };
+  if (
+    typeof n !== "number" ||
+    typeof device !== "string" ||
+    typeof value === "object" ||
+    Object.keys(input).length !== 3 ||
+    !Object.hasOwn(input, "value")
+  )
+    return JSON.stringify(input);
+  const known = revisions.get(input);
+  if (
+    known &&
+    known.n === n &&
+    known.device === device &&
+    known.value === value
+  )
+    return known.encoded;
+  const encoded = JSON.stringify(input);
+  revisions.set(input, { n, device, value, encoded });
+  return encoded;
+}
 function encode(doc: VaultDocument) {
   const rows: RowMap = new Map();
   const { shows, queue, ...rest } = doc.state;
@@ -36,7 +68,7 @@ function encode(doc: VaultDocument) {
       rows.set("ep:" + show.id + ":" + ep.id, JSON.stringify(ep));
   }
   for (const [key, value] of Object.entries(doc.records))
-    rows.set("sync:" + key, JSON.stringify(value));
+    rows.set("sync:" + key, encodeRevision(value));
   return rows;
 }
 function decode(rows: RowMap): VaultDocument {

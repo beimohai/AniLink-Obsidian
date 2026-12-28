@@ -93,7 +93,8 @@ AniLink.prototype.remoteDirectories = async function (settings, directory) {
   return JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--dirs-only"]));
 };
 AniLink.prototype.scanRemoteVideos = async function () {
-  const settings = this.state.settings;
+  const settings = { ...this.state.settings };
+  const scan = this.remoteScan = {};
   if (!settings.remoteEnabled) return;
   const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(settings.remoteDirectory), "--recursive", "--max-depth", "3", "--files-only"]));
   const store = C.remoteMediaStore(settings);
@@ -102,6 +103,9 @@ AniLink.prototype.scanRemoteVideos = async function () {
     const remotePath = C.remoteMediaPath((settings.remoteDirectory || "/") + "/" + row.Path);
     if (remotePath) files.set(remotePath, row.Name);
   }
+  const current = this.state.settings;
+  if (this.remoteScan !== scan || this.disposed || !current.remoteEnabled ||
+      current.remoteDirectory !== settings.remoteDirectory || C.remoteMediaStore(current) !== store) return;
   this.remoteMedia = { store, files };
   C.reconcileRemoteMedia(this.state.shows, store, files);
 };

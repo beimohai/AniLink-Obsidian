@@ -285,7 +285,8 @@ class MobileAniLink extends AniLink {
     }).open();
   }
   async scanRemoteVideos() {
-    const settings = this.state.settings;
+    const settings = { ...this.state.settings };
+    const scan = this.remoteScan = {};
     if (!settings.remoteEnabled) return;
     const store = C.remoteMediaStore(settings);
     const files = new Map();
@@ -298,6 +299,9 @@ class MobileAniLink extends AniLink {
       }
     };
     await walk(settings.remoteDirectory || "/", 0);
+    const current = this.state.settings;
+    if (this.remoteScan !== scan || this.disposed || !current.remoteEnabled ||
+        current.remoteDirectory !== settings.remoteDirectory || C.remoteMediaStore(current) !== store) return;
     this.remoteMedia = { store, files };
     C.reconcileRemoteMedia(this.state.shows, store, files);
     await this.persist();

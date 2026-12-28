@@ -1,3 +1,4 @@
+import { merge as mergeDevices } from "./device";
 import { ShelfStore, type VaultDocument } from "./store";
 import { Lane } from "./scheduler";
 import { mediaOperation } from "./media";
@@ -34,7 +35,7 @@ const hash = createHash("sha256")
 const write = (name: string, b: string | Buffer) =>
   writeFileSync(join(media, name), b);
 const pause = (n: number) => new Promise((resolve) => setTimeout(resolve, n));
-let engine = new Engine(root, hash);
+let engine = new Engine(root, hash, true);
 async function test() {
   assert.throws(() => new Engine(root, "f".repeat(64)), /不匹配/);
   const lane = new Lane(1);
@@ -146,6 +147,21 @@ async function test() {
   );
   const circular: Record<string, unknown> = {};
   circular.self = circular;
+  const revisionFor = (value: boolean) => ({
+    "e:2:1:watched": { n: 1, device: "b".repeat(32), value },
+  });
+  assert.deepEqual(
+    mergeDevices(revisionFor(true), revisionFor(false)),
+    mergeDevices(revisionFor(false), revisionFor(true)),
+  );
+  assert.equal((await engine.call("health", {})).integrity, "ok");
+  const initialClock = await engine.call("bindingsSince", { revision: -1 });
+  assert.deepEqual(initialClock.rows, []);
+  assert.equal(
+    (await engine.call("bindingsSince", { revision: initialClock.revision }))
+      .rows,
+    null,
+  );
   await assert.rejects(engine.call("list", circular), /circular/i);
   assert.deepEqual(await engine.call("bindings", {}), []);
   const show: Show = {
@@ -301,6 +317,12 @@ async function test() {
   );
   {
     const rows = await engine.call("bindings", {});
+    assert.deepEqual(
+      (await engine.call("bindingsSince", { revision: initialClock.revision }))
+        .rows,
+      rows,
+    );
+    assert.ok((await engine.call("diagnostics", {})).tasks.length);
     assert.equal(rows.length, 2);
     const identify = (info: import("node:fs").Stats) => String(info.mtimeMs);
     const result = await readBindings(media, rows, identify);
@@ -487,6 +509,17 @@ async function test() {
       ],
     }),
   );
+  const idleRoot = join(root, "idle");
+  mkdirSync(join(idleRoot, "media"), { recursive: true });
+  const idleDaemon = spawn(join(root, exe), ["--daemon"], {
+    cwd: idleRoot,
+    windowsHide: true,
+    env: { ...process.env, ANILINK_LAB_IDLE_SECONDS: "1" },
+  });
+  const idleTimer = setTimeout(() => idleDaemon.kill(), 6000);
+  const [idleCode] = await once(idleDaemon, "exit");
+  clearTimeout(idleTimer);
+  assert.equal(idleCode, 0);
   const daemon = spawn(join(root, exe), ["--daemon"], {
     cwd: other,
     windowsHide: true,

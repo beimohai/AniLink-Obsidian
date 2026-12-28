@@ -147,6 +147,15 @@ function valid(key: string, value: unknown) {
         ))
   );
 }
+function revision(n: number, device: string, value: unknown) {
+  return { n, device, value: clone(value) };
+}
+function ordered(value: unknown) {
+  return JSON.stringify(
+    value,
+    value && typeof value === "object" ? Object.keys(value).sort() : undefined,
+  );
+}
 export function merge(...maps: (Records | undefined)[]): Records {
   const out: Records = {};
   for (const map of maps)
@@ -162,8 +171,16 @@ export function merge(...maps: (Records | undefined)[]): Records {
       )
         continue;
       const old = out[key];
-      if (!old || r.n > old.n || (r.n === old.n && r.device > old.device))
-        out[key] = { n: r.n, device: r.device, value: clone(r.value) };
+      if (
+        !old ||
+        r.n > old.n ||
+        (r.n === old.n &&
+          (r.device > old.device ||
+            (r.device === old.device &&
+              !equalField(r.value, old.value) &&
+              ordered(r.value) > ordered(old.value))))
+      )
+        out[key] = revision(r.n, r.device, r.value);
     }
   return out;
 }
@@ -200,7 +217,7 @@ export function captureLocal(
       out = { ...records };
       for (const id in records) n = Math.max(n, records[id].n);
     }
-    out[key] = { n: ++n, device, value: clone(v) };
+    out[key] = revision(++n, device, v);
   }
   return out;
 }

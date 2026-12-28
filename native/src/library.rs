@@ -4,6 +4,7 @@ use rusqlite::TransactionBehavior;
 pub fn init(db: &Connection) -> R<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS shelf_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL,revision INTEGER NOT NULL,rows_count INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS shelf_rows(k TEXT PRIMARY KEY,v TEXT NOT NULL CHECK(json_valid(v))) WITHOUT ROWID;
+ CREATE INDEX IF NOT EXISTS shelf_episode_id ON shelf_rows(json_extract(v,'$.id')) WHERE k GLOB 'ep:*';
  INSERT OR IGNORE INTO shelf_meta VALUES(1,1,0,0);")?;
     Ok(())
 }
@@ -89,31 +90,66 @@ fn rollback_and_concurrent_writer() -> R<()> {
 
 // Read one consistent generation for daemon eligibility, without decoding sync
 // revisions, settings, events or the account queue.
-pub fn eligibility(db: &mut Connection) -> R<Option<Value>> {
+pub fn eligibility(db: &mut Connection, jobs: &[Value]) -> R<Option<Value>> {
     let tx = db.transaction()?;
     if version(&tx)?.0 == 0 {
         return Ok(None);
     }
     let mut shows = Vec::new();
     {
-        let mut query = tx.prepare("SELECT v FROM shelf_rows WHERE k>='show:' AND k<'show;'")?;
-        let mut episodes = tx.prepare("SELECT v FROM shelf_rows WHERE k>=? AND k<?")?;
-        for item in query.query_map([], |r| r.get::<_, String>(0))? {
-            let mut show: Value = serde_json::from_str(&item?)?;
-            if show["subscription"]["enabled"] != true {
-                continue;
+        let ids = jobs
+            .iter()
+            .map(|j| {
+                j["episode"]
+                    .as_i64()
+                    .filter(|id| *id > 0)
+                    .ok_or("invalid episode")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut groups = std::collections::BTreeMap::<i64, Vec<Value>>::new();
+        let mut stmt=tx.prepare_cached("SELECT k,v FROM shelf_rows WHERE k GLOB 'ep:*' AND json_extract(v,'$.id') IN (SELECT value FROM json_each(?1))")?;
+        let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let subject = key.split(':').nth(1).ok_or("episode key")?.parse::<i64>()?;
+            let ep: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            if key != format!("ep:{subject}:{}", ep["id"]) {
+                return Err("episode key mismatch".into());
             }
-            let id = show["id"].as_i64().ok_or("missing subject id")?;
-            let mut rows = vec![];
-            for ep in episodes.query_map([format!("ep:{id}:"), format!("ep:{id};")], |r| {
-                r.get::<_, String>(0)
-            })? {
-                rows.push(serde_json::from_str::<Value>(&ep?)?);
+            groups.entry(subject).or_default().push(ep);
+        }
+        for (subject, episodes) in groups {
+            let raw: String = tx.query_row(
+                "SELECT v FROM shelf_rows WHERE k=?",
+                [format!("show:{subject}")],
+                |r| r.get(0),
+            )?;
+            let mut show: Value = serde_json::from_str(&raw)?;
+            if show["id"] != subject {
+                return Err("subject key mismatch".into());
             }
-            show["episodes"] = Value::Array(rows);
-            shows.push(show);
+            if show["subscription"]["enabled"] == true {
+                show["episodes"] = Value::Array(episodes);
+                shows.push(show);
+            }
         }
     }
     tx.commit()?;
     Ok(Some(json!({"shows":shows})))
+}
+
+#[test]
+fn scoped_eligibility() -> R<()> {
+    let mut db = Connection::open_in_memory()?;
+    init(&db)?;
+    let jobs = json!([{"episode":88}]);
+    let jobs = jobs.as_array().unwrap();
+    assert!(eligibility(&mut db, jobs)?.is_none());
+    db.execute_batch(r#"UPDATE shelf_meta SET revision=1,rows_count=4;
+ INSERT INTO shelf_rows VALUES('order','[8]'),('show:8','{"id":8,"subscription":{"enabled":true}}'),('ep:8:88','{"id":88}'),('ep:8:89','{"id":89}');"#)?;
+    assert_eq!(
+        eligibility(&mut db, jobs)?.unwrap()["shows"][0]["episodes"],
+        json!([{"id":88}])
+    );
+    Ok(())
 }

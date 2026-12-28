@@ -2,6 +2,8 @@ mod audio;
 mod desktop;
 mod downloader;
 mod library;
+mod spool;
+mod storage;
 mod torrent;
 use notify::Watcher;
 use rusqlite::{Connection, params};
@@ -368,6 +370,18 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
         "planFeed" | "receipt" | "coordinates" | "media" => desktop::handle(db, root, &q),
         "shelfRead" | "shelfCommit" => library::handle(db, &q),
         "scan" => refresh(db, root),
+        "diagnostics" => storage::diagnostics(db),
+        "health" => storage::health(db),
+        "bindingsSince" => {
+            let rev: i64 =
+                db.query_row("SELECT rev FROM file_clock WHERE id=1", [], |r| r.get(0))?;
+            let rows = if q["revision"].as_i64() == Some(rev) {
+                Value::Null
+            } else {
+                handle(db, root, json!({"op":"bindings"}))?
+            };
+            Ok(json!({"revision":rev,"rows":rows}))
+        }
         "list" | "bindings" => {
             let sql = if q["op"] == "bindings" {
                 "SELECT path,size,episode,hash,idx,stamp FROM files
@@ -430,13 +444,17 @@ fn main() -> R<()> {
     if !root.starts_with(base.canonicalize()?) {
         return Err("unsafe media root".into());
     }
-    let mut db = Connection::open("library.sqlite")?;
+    let mut db = storage::open()?;
     db.busy_timeout(Duration::from_secs(4))?;
-    db.execute_batch("PRAGMA journal_mode=WAL;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? > 2 {
+        return Err("newer SQLite schema".into());
+    }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=512; PRAGMA journal_size_limit=16777216;
  CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT,episode INTEGER,hash TEXT,idx INTEGER);
  CREATE TEMP TABLE seen(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT);
  CREATE TABLE IF NOT EXISTS releases(hash TEXT, episode INTEGER, PRIMARY KEY(hash,episode));
  CREATE TABLE IF NOT EXISTS jobs(hash TEXT,episode INTEGER,idx INTEGER,state TEXT,PRIMARY KEY(hash,idx));")?;
+    storage::init(&mut db)?;
     desktop::initialize(&mut db)?;
     library::init(&db)?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -477,12 +495,21 @@ fn main() -> R<()> {
         });
     }
     use std::time::Instant;
-    let mut deadline = Instant::now();
+    // Desktop can open the shelf before walking a large media directory.
+    let mut first_scan = !standalone && std::env::args().any(|v| v == "--shelf-first");
+    let mut deadline = Instant::now() + Duration::from_secs(if first_scan { 3 } else { 0 });
+    let mut last_activity = deadline;
+    let idle = std::env::var("ANILINK_LAB_IDLE_SECONDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(Duration::from_secs);
     let mut next_full = deadline;
     let mut changes = std::collections::HashSet::new();
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline && !first_scan {
+            let active = now >= next_full || !changes.is_empty();
             let index = if now >= next_full {
                 next_full = now + Duration::from_secs(300);
                 refresh(&mut db, &root).map(|_| ())
@@ -495,14 +522,40 @@ fn main() -> R<()> {
             if let Err(e) = index {
                 eprintln!("{e}");
                 next_full = now
-            } else if let Err(e) = process_tasks(&mut db, &root) {
+            } else if (active || standalone)
+                && let Err(e) = spool::process_tasks(&mut db, &root)
+            {
                 eprintln!("{e}")
             }
             deadline = Instant::now() + Duration::from_secs(30);
         }
-        let line = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if standalone
+            && let Some(timeout) = idle
+            && last_activity.elapsed() >= timeout
+        {
+            if !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE state!='verified') OR EXISTS(SELECT 1 FROM task_errors)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )? && changes.is_empty()
+                {
+                    break;
+                }
+            last_activity = Instant::now();
+        }
+        if first_scan && now >= deadline {
+            first_scan = false;
+            continue;
+        }
+        let wake = if standalone {
+            idle.map_or(deadline, |t| deadline.min(last_activity + t))
+        } else {
+            deadline
+        };
+        let line = match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
             Ok(Input::End) => break,
             Ok(Input::Change(paths)) => {
+                last_activity = Instant::now();
                 if paths.is_empty() || paths.len() + changes.len() > 1024 {
                     next_full = Instant::now();
                     changes.clear()
@@ -526,6 +579,16 @@ fn main() -> R<()> {
                 continue;
             }
         };
+        if first_scan
+            && matches!(
+                req["op"].as_str(),
+                Some("shelfRead" | "scan" | "bindingsSince")
+            )
+        {
+            first_scan = false;
+            deadline = Instant::now();
+            next_full = deadline;
+        }
         let id = req["id"].clone();
         let response = match handle(&mut db, &root, req) {
             Ok(value) => json!({"id":id,"value":value}),
@@ -540,59 +603,6 @@ fn main() -> R<()> {
             }
         };
         writeln!(io::stdout(), "{}", response)?;
-    }
-    Ok(())
-}
-
-// Offline spool for the isolated downloader. An intent is accepted before any
-// content is verified. Failed verifications remain retryable after restart.
-fn process_tasks(db: &mut Connection, root: &Path) -> R<()> {
-    for file in fs::read_dir(root)? {
-        let name = file?.file_name().to_string_lossy().to_string();
-        if name.ends_with(".torrent")
-            && std::env::var_os("ANILINK_LAB_QB_PORT").is_some()
-            && std::env::args().any(|s| s == "--daemon")
-        {
-            let result = (|| -> R<()> {
-                let mut task = json!({"torrent":name});
-                let Some(hash) = torrent::single(root, &task)? else {
-                    return Ok(());
-                };
-                let episode: Option<i64> = db.query_row(
-                    "SELECT CASE WHEN COUNT(*)=1 THEN MIN(episode) END FROM releases WHERE hash=?",
-                    [&hash],
-                    |r| r.get(0),
-                )?;
-                if let Some(ep) = episode {
-                    task["jobs"] = json!([{"hash":hash,"index":0,"episode":ep}]);
-                    if !plan(db, root, &task)? && downloader::tick(db, root, &mut task)? {
-                        torrent::bind(db, root, &task)?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                eprintln!("release {name}: {e}")
-            }
-        }
-        if !name.ends_with(".task.json") {
-            continue;
-        }
-        let result = (|| -> R<()> {
-            let path = local(root, &name)?;
-            if path.metadata()?.len() > 1048576 {
-                return Err("oversized task".into());
-            }
-            let mut task: Value = serde_json::from_slice(&fs::read(path)?)?;
-            let complete = plan(db, root, &task)?;
-            if !complete && downloader::tick(db, root, &mut task)? {
-                torrent::bind(db, root, &task)?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            eprintln!("task {name}: {e}")
-        }
     }
     Ok(())
 }

@@ -57,6 +57,15 @@ type Operations = {
   ];
   scan: [{}, { added: number; removed: number; count: number }];
   list: [{}, Files];
+  diagnostics: [{}, { tasks: unknown[]; errors: unknown[] }];
+  health: [
+    {},
+    { integrity: string; path: string; schema: number; checkpoint: number[] },
+  ];
+  bindingsSince: [
+    { revision: number },
+    { revision: number; rows: Binding[] | null },
+  ];
   bindings: [{}, Binding[]];
   enqueue: [Job, number];
   release: [Omit<Job, "index">, number];
@@ -107,13 +116,18 @@ class Worker {
     dir: string,
     hash: string,
     private crashed: (e: Error) => void,
+    shelfFirst: boolean,
   ) {
     const exe = join(
       dir,
       process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine",
     );
     if (binaryDigest(exe) !== hash) throw Error("引擎与插件版本不匹配");
-    this.child = spawn(exe, [], { cwd: dir, windowsHide: true, stdio: "pipe" });
+    this.child = spawn(exe, shelfFirst ? ["--shelf-first"] : [], {
+      cwd: dir,
+      windowsHide: true,
+      stdio: "pipe",
+    });
     const fail = (e: Error) => {
       if (!this.stopped) {
         this.close(e);
@@ -195,15 +209,21 @@ export class Engine {
   constructor(
     private dir: string,
     private hash: string,
+    private shelfFirst = false,
   ) {
     this.start();
   }
   private start() {
-    const worker = new Worker(this.dir, this.hash, () => {
-      if (worker !== this.worker || this.stopped) return;
-      this.worker = undefined;
-      this.recover().catch((e) => console.warn("AniLink Lab", e));
-    });
+    const worker = new Worker(
+      this.dir,
+      this.hash,
+      () => {
+        if (worker !== this.worker || this.stopped) return;
+        this.worker = undefined;
+        this.recover().catch((e) => console.warn("AniLink Lab", e));
+      },
+      this.shelfFirst,
+    );
     this.worker = worker;
   }
   private recover() {
@@ -241,9 +261,17 @@ export class Engine {
           this.stopped ||
           client === this.worker ||
           attempt ||
-          !["shelfRead", "list", "bindings", "xml", "feed", "merge"].includes(
-            op,
-          )
+          ![
+            "shelfRead",
+            "list",
+            "bindings",
+            "bindingsSince",
+            "diagnostics",
+            "health",
+            "xml",
+            "feed",
+            "merge",
+          ].includes(op)
         )
           throw e;
       }

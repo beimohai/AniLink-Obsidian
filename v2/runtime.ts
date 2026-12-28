@@ -144,6 +144,7 @@ class Desktop extends (Base as new (
 ) => Runtime) {
   engine?: Engine;
   dir = "";
+  private fileRevision = -1;
   private lastIndex = "";
   private checkAfter = 0;
   private rescanRequested = false;
@@ -540,7 +541,7 @@ class Desktop extends (Base as new (
       throw Error("需要独立桌面插件目录");
     this.dir = join(this.app.vault.adapter.getBasePath(), this.manifest.dir);
     try {
-      this.engine = new Engine(this.dir, ENGINE_HASH);
+      this.engine = new Engine(this.dir, ENGINE_HASH, true);
       this.register(() => this.engine?.close());
     } catch (e) {
       throw Error("原生引擎不可用，保留原始数据并停止加载。" + String(e));
@@ -590,12 +591,19 @@ class Desktop extends (Base as new (
         if (!this.disposed)
           void this.reconcile().catch((e) => console.warn("AniLink Lab", e));
       });
-      this.registerInterval(
-        window.setInterval(() => {
-          if (this.app.workspace.getLeavesOfType(view).length)
-            this.reconcile().catch((e) => console.warn("AniLink Lab", e));
-        }, 5000),
+      const visiblePoll = () => {
+        if (
+          !this.disposed &&
+          !document.hidden &&
+          this.app.workspace.getLeavesOfType(view).length
+        )
+          this.reconcile().catch((e) => console.warn("AniLink Lab", e));
+      };
+      document.addEventListener("visibilitychange", visiblePoll);
+      this.register(() =>
+        document.removeEventListener("visibilitychange", visiblePoll),
       );
+      this.registerInterval(window.setInterval(visiblePoll, 5000));
     }
   }
   async refreshMedia() {
@@ -625,18 +633,20 @@ class Desktop extends (Base as new (
   }
   private async applyIndex() {
     if (!this.engine) return;
-    const files = await this.engine.call("bindings", {});
-    if (this.disposed) return;
-    const snapshot = JSON.stringify(files);
-    const signature = () => snapshot + bindingState(this.state.shows);
-    const before = signature();
-    // Recheck disk periodically in case a filesystem notification was lost.
-    if (
+    const cached =
       !this.pendingIndexSave &&
       Date.now() < this.checkAfter &&
-      this.lastIndex === before
-    )
-      return;
+      this.lastIndex ===
+        this.fileRevision + ":" + bindingState(this.state.shows);
+    const { rows: files, revision } = await this.engine.call("bindingsSince", {
+      revision: cached ? this.fileRevision : -1,
+    });
+    if (!files) return;
+    this.fileRevision = revision;
+    if (this.disposed) return;
+    const snapshot = revision + ":";
+    const signature = () => snapshot + bindingState(this.state.shows);
+    const before = signature();
     const { valid, retry } = await readBindings(
       join(this.dir, "media"),
       files,
@@ -697,6 +707,8 @@ class Desktop extends (Base as new (
         }
       };
     };
+    run("数据库健康检查", (e) => e.call("health", {}));
+    run("任务绑定诊断", (e) => e.call("diagnostics", {}));
     run("刷新索引", async (e) => {
       await e.call("scan", {});
       await this.reconcile();

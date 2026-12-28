@@ -141,6 +141,15 @@ function valid(key, value) {
     ([k, v]) => fields.includes(k) && ["string", "number"].includes(typeof v) && String(v).length <= 1e4
   ));
 }
+function revision(n, device, value) {
+  return { n, device, value: clone(value) };
+}
+function ordered(value) {
+  return JSON.stringify(
+    value,
+    value && typeof value === "object" ? Object.keys(value).sort() : void 0
+  );
+}
 function merge(...maps) {
   const out = {};
   for (const map of maps)
@@ -148,8 +157,8 @@ function merge(...maps) {
       if (!r || !Number.isSafeInteger(r.n) || r.n < 1 || r.n >= Number.MAX_SAFE_INTEGER || typeof r.device !== "string" || !/^[a-f0-9]{32}$/.test(r.device) || !valid(key, r.value))
         continue;
       const old = out[key];
-      if (!old || r.n > old.n || r.n === old.n && r.device > old.device)
-        out[key] = { n: r.n, device: r.device, value: clone(r.value) };
+      if (!old || r.n > old.n || r.n === old.n && (r.device > old.device || r.device === old.device && !equalField(r.value, old.value) && ordered(r.value) > ordered(old.value)))
+        out[key] = revision(r.n, r.device, r.value);
     }
   return out;
 }
@@ -173,7 +182,7 @@ function captureLocal(records, before, after, device) {
       out = { ...records };
       for (const id in records) n = Math.max(n, records[id].n);
     }
-    out[key] = { n: ++n, device, value: clone(v) };
+    out[key] = revision(++n, device, v);
   }
   return out;
 }

@@ -38,7 +38,7 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
     let torrents = get(format!("{api}/info?hashes={hash}"))?;
     let rows = torrents.as_array().ok_or("bad response")?;
     if rows.is_empty() {
-        let snapshot = match library::eligibility(db)? {
+        let snapshot = match library::eligibility(db, jobs)? {
             Some(snapshot) => snapshot,
             None => serde_json::from_slice(&fs::read("data.json")?)?,
         };
@@ -101,19 +101,26 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
         }
         return Ok(false);
     }
-    if rows.len() == 1
-        && rows[0]["hash"]
-            .as_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
-    {
-        confirmed(db, hash)?;
-    }
     if rows.len() != 1
         || !rows[0]["hash"]
             .as_str()
             .is_some_and(|h| h.eq_ignore_ascii_case(hash))
-        || rows[0]["progress"].as_f64() != Some(1.)
     {
+        return Err("unexpected qBittorrent task identity".into());
+    }
+    confirmed(db, hash)?;
+    let phase = match rows[0]["state"].as_str() {
+        Some("error" | "missingFiles") => "error",
+        Some("pausedDL" | "stoppedDL") => "paused",
+        Some("checkingDL" | "checkingResumeData" | "checkingUP") => "checking",
+        _ if rows[0]["progress"].as_f64() == Some(1.) => "verifying",
+        _ => "downloading",
+    };
+    db.execute(
+        "UPDATE jobs SET state=?1 WHERE hash=?2 AND state<>?1 AND state<>'verified'",
+        params![phase, hash],
+    )?;
+    if phase != "verifying" {
         return Ok(false);
     }
     let list = get(format!("{api}/files?hash={hash}"))?;
