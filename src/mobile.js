@@ -39,6 +39,7 @@ class MobileAniLink extends AniLink {
       for (const record of Object.values(this.document?.records || {}))
         if (record.device === legacyDeviceId) record.device = this.mobileDeviceId;
     }
+    if (this.document?.records) this.document.records = DeviceModel.merge(this.document.records);
     this.app.saveLocalStorage(deviceKey, this.mobileDeviceId);
     this.http = new C.Http(requestUrl);
     this.health = {};
@@ -69,7 +70,7 @@ class MobileAniLink extends AniLink {
       this.mobileLocalSettingsJSON = settingsJSON;
     }
     const after = DeviceModel.project(state);
-    const records = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
+    const records = DeviceModel.captureLocal(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
     state.settings = DeviceModel.vaultSettings(state.settings);
     const document = { version: 3, storage: "vault", records, state };
     await this.saveData(document);
@@ -84,9 +85,14 @@ class MobileAniLink extends AniLink {
     await this.saveChain;
     const incoming = await this.loadData();
     if (incoming?.storage !== "vault" || !incoming.state) return;
-    const local = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, DeviceModel.project(this.state), this.mobileDeviceId);
+    const local = DeviceModel.captureLocal(this.document?.records || {}, this.mobileBaseline, DeviceModel.project(this.state), this.mobileDeviceId);
     const combined = DeviceModel.merge(local, incoming.records);
-    if (JSON.stringify(combined) === JSON.stringify(this.document?.records || {})) return;
+    if (DeviceModel.sameRecords(combined, this.document?.records || {})) {
+      if (!incoming.records || DeviceModel.sameRecords(combined, incoming.records)) return;
+      this.document = { ...this.document, records: combined };
+      await this.persist();
+      return;
+    }
     DeviceModel.apply(this.state, combined, C.newShow);
     this.document = { ...incoming, records: combined, state: this.state };
     this.mobileBaseline = DeviceModel.project(this.state);

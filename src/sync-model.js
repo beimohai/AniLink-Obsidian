@@ -38,9 +38,11 @@ var stdin_exports = {};
 __export(stdin_exports, {
   apply: () => apply,
   capture: () => capture,
+  captureLocal: () => captureLocal,
   localSettings: () => localSettings,
   merge: () => merge,
   project: () => project,
+  sameRecords: () => sameRecords,
   vaultSettings: () => vaultSettings
 });
 module.exports = __toCommonJS(stdin_exports);
@@ -95,29 +97,36 @@ function localSettings(settings = {}) {
     )
   );
 }
+const showFields = ["id", "title", "name", "cover", "date", "total"];
+const episodeFields = ["id", "sort", "ep", "title", "type", "airdate"];
+const commentFields = ["cid", "offset"];
+function pickFields(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    const v = source[key];
+    if (v !== void 0)
+      out[key] = v !== null && typeof v === "object" ? clone(v) : v;
+  }
+  return out;
+}
 function project(state) {
   const out = {};
   const hidden = new Set(state.hiddenShows);
   for (const s of state.shows) {
     const root = `s:${s.id}:`;
-    out[root + "meta"] = Object.fromEntries(
-      ["id", "title", "name", "cover", "date", "total"].filter((k) => s[k] !== void 0).map((k) => [k, s[k]])
-    );
+    out[root + "meta"] = pickFields(s, showFields);
     for (const k of ["status", "rate", "comment", "private"])
       out[root + k] = s[k] ?? (k === "comment" ? "" : k === "private" ? false : 0);
     out[`h:${s.id}`] = hidden.has(s.id);
     for (const e of s.episodes || []) {
-      out[`e:${s.id}:${e.id}:meta`] = Object.fromEntries(
-        ["id", "sort", "ep", "title", "type", "airdate"].filter((k) => e[k] !== void 0).map((k) => [k, e[k]])
-      );
-      out[`e:${s.id}:${e.id}:watched`] = !!e.watched;
-      out[`e:${s.id}:${e.id}:danmaku`] = e.danmaku ? Object.fromEntries(
-        ["cid", "offset"].filter((k) => e.danmaku[k] !== void 0).map((k) => [k, e.danmaku[k]])
-      ) : null;
+      const prefix = "e:" + s.id + ":" + e.id + ":";
+      out[prefix + "meta"] = pickFields(e, episodeFields);
+      out[prefix + "watched"] = !!e.watched;
+      out[prefix + "danmaku"] = e.danmaku ? pickFields(e.danmaku, commentFields) : null;
     }
   }
   for (const id of state.hiddenShows || []) out[`h:${id}`] = true;
-  return clone(out);
+  return out;
 }
 function valid(key, value) {
   if (/^h:\d+$/.test(key) || /^e:\d+:\d+:watched$/.test(key))
@@ -145,13 +154,40 @@ function merge(...maps) {
   return out;
 }
 function capture(records, before, after, device) {
-  const out = merge(records);
-  let n = 0;
-  for (const r of Object.values(out)) n = Math.max(n, r.n);
-  for (const [key, value] of Object.entries(after))
-    if (JSON.stringify(value) !== JSON.stringify(before[key]) && valid(key, value))
-      out[key] = { n: ++n, device, value: clone(value) };
+  return captureLocal(merge(records), before, after, device);
+}
+function equalField(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const left = a, right = b;
+  for (const key in left) if (left[key] !== right[key]) return false;
+  for (const key in right) if (!Object.hasOwn(left, key)) return false;
+  return true;
+}
+function captureLocal(records, before, after, device) {
+  let out = records, n = 0;
+  for (const key in after) {
+    const v = after[key];
+    if (equalField(v, before[key]) || !valid(key, v)) continue;
+    if (out === records) {
+      out = { ...records };
+      for (const id in records) n = Math.max(n, records[id].n);
+    }
+    out[key] = { n: ++n, device, value: clone(v) };
+  }
   return out;
+}
+function sameRecords(a, b) {
+  if (a === b) return true;
+  if (!b) return false;
+  for (const key in a) {
+    const x = a[key], y = b[key];
+    if (y && Object.keys(y).length !== 3) return false;
+    if (!y || x.n !== y.n || x.device !== y.device || !equalField(x.value, y.value))
+      return false;
+  }
+  for (const key in b) if (!Object.hasOwn(a, key)) return false;
+  return true;
 }
 function apply(state, records, makeShow) {
   const shows = new Map(state.shows.map((s) => [s.id, s]));

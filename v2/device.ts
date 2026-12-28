@@ -75,39 +75,41 @@ export function localSettings(settings: Settings = {}) {
     ),
   );
 }
-/** @param {AniLinkData.State} state @returns {Record<string, unknown>} */
+// Projection fields are flat JSON scalars. Copy only those fields instead of
+// serializing the entire library twice on every save.
+const showFields = ["id", "title", "name", "cover", "date", "total"];
+const episodeFields = ["id", "sort", "ep", "title", "type", "airdate"];
+const commentFields = ["cid", "offset"];
+function pickFields(source: Projection, keys: string[]) {
+  const out: Projection = {};
+  for (const key of keys) {
+    const v = source[key];
+    if (v !== undefined)
+      out[key] = v !== null && typeof v === "object" ? clone(v) : v;
+  }
+  return out;
+}
 export function project(state: AniLinkData.State): Projection {
   const out: Projection = {};
   const hidden = new Set(state.hiddenShows);
   for (const s of state.shows) {
     const root = `s:${s.id}:`;
-    out[root + "meta"] = Object.fromEntries(
-      ["id", "title", "name", "cover", "date", "total"]
-        .filter((k) => s[k] !== undefined)
-        .map((k) => [k, s[k]]),
-    );
+    out[root + "meta"] = pickFields(s, showFields);
     for (const k of ["status", "rate", "comment", "private"])
       out[root + k] =
         s[k] ?? (k === "comment" ? "" : k === "private" ? false : 0);
     out[`h:${s.id}`] = hidden.has(s.id);
     for (const e of s.episodes || []) {
-      out[`e:${s.id}:${e.id}:meta`] = Object.fromEntries(
-        ["id", "sort", "ep", "title", "type", "airdate"]
-          .filter((k) => e[k] !== undefined)
-          .map((k) => [k, e[k]]),
-      );
-      out[`e:${s.id}:${e.id}:watched`] = !!e.watched;
-      out[`e:${s.id}:${e.id}:danmaku`] = e.danmaku
-        ? Object.fromEntries(
-            ["cid", "offset"]
-              .filter((k) => e.danmaku![k] !== undefined)
-              .map((k) => [k, e.danmaku![k]]),
-          )
+      const prefix = "e:" + s.id + ":" + e.id + ":";
+      out[prefix + "meta"] = pickFields(e, episodeFields);
+      out[prefix + "watched"] = !!e.watched;
+      out[prefix + "danmaku"] = e.danmaku
+        ? pickFields(e.danmaku, commentFields)
         : null;
     }
   }
   for (const id of state.hiddenShows || []) out[`h:${id}`] = true;
-  return clone(out);
+  return out;
 }
 /** @param {string} key @param {unknown} value */
 function valid(key: string, value: unknown) {
@@ -171,16 +173,56 @@ export function capture(
   after: Projection,
   device: string,
 ) {
-  const out = merge(records);
-  let n = 0;
-  for (const r of Object.values(out)) n = Math.max(n, r.n);
-  for (const [key, value] of Object.entries(after))
-    if (
-      JSON.stringify(value) !== JSON.stringify(before[key]) &&
-      valid(key, value)
-    )
-      out[key] = { n: ++n, device, value: clone(value) };
+  return captureLocal(merge(records), before, after, device);
+}
+function equalField(a: unknown, b: unknown) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const left = a as Projection,
+    right = b as Projection;
+  for (const key in left) if (left[key] !== right[key]) return false;
+  for (const key in right) if (!Object.hasOwn(left, key)) return false;
+  return true;
+}
+// Only called with device-owned records already validated at the load/merge boundary.
+export function captureLocal(
+  records: Records,
+  before: Projection,
+  after: Projection,
+  device: string,
+) {
+  let out = records,
+    n = 0;
+  for (const key in after) {
+    const v = after[key];
+    if (equalField(v, before[key]) || !valid(key, v)) continue;
+    if (out === records) {
+      out = { ...records };
+      for (const id in records) n = Math.max(n, records[id].n);
+    }
+    out[key] = { n: ++n, device, value: clone(v) };
+  }
   return out;
+}
+// Compare revisions independently of JSON property order. If a stale snapshot
+// replaced newer local revisions, publish the union once even if the UI is current.
+export function sameRecords(a: Records, b: Records | undefined) {
+  if (a === b) return true;
+  if (!b) return false;
+  for (const key in a) {
+    const x = a[key],
+      y = b[key];
+    if (y && Object.keys(y).length !== 3) return false;
+    if (
+      !y ||
+      x.n !== y.n ||
+      x.device !== y.device ||
+      !equalField(x.value, y.value)
+    )
+      return false;
+  }
+  for (const key in b) if (!Object.hasOwn(a, key)) return false;
+  return true;
 }
 export function apply(
   state: AniLinkData.State,

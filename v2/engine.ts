@@ -1,7 +1,7 @@
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
 export type Job = { episode: number; hash: string; index: number };
 export type Binding = Job & { path: string; size: number; stamp: string };
@@ -76,6 +76,20 @@ type Operations = {
     { offsetSeconds: number; verified: boolean },
   ];
 };
+function binaryDigest(exe: string) {
+  const digest = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(128 * 1024);
+  const fd = openSync(exe, "r");
+  try {
+    for (;;) {
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (!n) return digest.digest("hex");
+      digest.update(chunk.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
 class Worker {
   private sequence = 0;
   private pending = new Map<
@@ -93,8 +107,7 @@ class Worker {
       dir,
       process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine",
     );
-    if (createHash("sha256").update(readFileSync(exe)).digest("hex") !== hash)
-      throw Error("引擎与插件版本不匹配");
+    if (binaryDigest(exe) !== hash) throw Error("引擎与插件版本不匹配");
     this.child = spawn(exe, [], { cwd: dir, windowsHide: true, stdio: "pipe" });
     const fail = (e: Error) => {
       if (!this.stopped) {

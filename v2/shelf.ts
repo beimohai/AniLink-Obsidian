@@ -54,6 +54,12 @@ export function displayShow(show: Show, settings: State["settings"]): Show {
     /^https:\/\/lain\.(?:bgm\.tv|bgm\.lat|bangumi\.lat)\//,
     mirror ? "https://lain.bgm.lat/" : "https://lain.bgm.tv/",
   );
+  if (
+    image === show.cover &&
+    (!metadata.title || metadata.title === show.title) &&
+    (!metadata.name || metadata.name === show.name)
+  )
+    return show;
   return {
     ...show,
     title: metadata.title || show.title,
@@ -89,6 +95,10 @@ function shelfUpdate(show: Show, today: string, ready: Episode[]) {
   return { group: 3, date: latest, label: "上次播出" };
 }
 
+let titles: Intl.Collator | undefined;
+function compareTitle(a: string, b: string) {
+  return (titles ??= new Intl.Collator("zh-CN")).compare(a, b);
+}
 export function shelfRows(view: Shelf, mobile = false) {
   const { shows, settings, hiddenShows } = view.p.state;
   const hidden = new Set(hiddenShows);
@@ -143,8 +153,7 @@ export function shelfRows(view: Shelf, mobile = false) {
     });
   }
   return rows.sort((a, b) => {
-    if (mode === "title")
-      return a.show.title.localeCompare(b.show.title, "zh-CN");
+    if (mode === "title") return compareTitle(a.show.title, b.show.title);
     if (mode === "progress") return b.progress - a.progress;
     if (mode === "added")
       return (b.show.addedAt || b.show.id) - (a.show.addedAt || a.show.id);
@@ -157,16 +166,22 @@ export function shelfRows(view: Shelf, mobile = false) {
         : left.group === 1 || left.group === 2
           ? String(left.date).localeCompare(String(right.date))
           : String(right.date).localeCompare(String(left.date))) ||
-      a.show.title.localeCompare(b.show.title, "zh-CN")
+      compareTitle(a.show.title, b.show.title)
     );
   });
 }
 
 export function renderShelf(this: Shelf, cards: HTMLElement) {
+  renderWindow.call(this, cards, shelfRows(this, Platform.isMobile));
+}
+function renderWindow(
+  this: Shelf,
+  cards: HTMLElement,
+  list: ReturnType<typeof shelfRows>,
+) {
   const top = cards.scrollTop;
   cards.onscroll = null;
   cards.empty();
-  const list = shelfRows(this, Platform.isMobile);
   if (!list.length)
     cards.createEl("p", {
       text: "这里还没有番剧。",
@@ -215,7 +230,7 @@ export function renderShelf(this: Shelf, cards: HTMLElement) {
           cards.onscroll === handler &&
           current !== page(cards.scrollTop)
         )
-          this.renderCards(cards);
+          renderWindow.call(this, cards, list);
       };
       // Electron suspends animation frames in hidden windows.
       if (cards.ownerDocument.hidden) win.setTimeout(refresh, 0);

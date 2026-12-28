@@ -13,6 +13,8 @@ function displayShow(show, settings) {
     /^https:\/\/lain\.(?:bgm\.tv|bgm\.lat|bangumi\.lat)\//,
     mirror ? "https://lain.bgm.lat/" : "https://lain.bgm.tv/"
   );
+  if (image === show.cover && (!metadata.title || metadata.title === show.title) && (!metadata.name || metadata.name === show.name))
+    return show;
   return {
     ...show,
     title: metadata.title || show.title,
@@ -39,6 +41,10 @@ function shelfUpdate(show, today, ready) {
     return { group: 1, date: latest, label: "\u6682\u65E0" };
   if (next) return { group: 2, date: next, label: "\u4E0B\u96C6" };
   return { group: 3, date: latest, label: "\u4E0A\u6B21\u64AD\u51FA" };
+}
+let titles;
+function compareTitle(a, b) {
+  return (titles ??= new Intl.Collator("zh-CN")).compare(a, b);
 }
 function shelfRows(view, mobile = false) {
   const { shows, settings, hiddenShows } = view.p.state;
@@ -73,20 +79,21 @@ function shelfRows(view, mobile = false) {
     });
   }
   return rows.sort((a, b) => {
-    if (mode === "title")
-      return a.show.title.localeCompare(b.show.title, "zh-CN");
+    if (mode === "title") return compareTitle(a.show.title, b.show.title);
     if (mode === "progress") return b.progress - a.progress;
     if (mode === "added")
       return (b.show.addedAt || b.show.id) - (a.show.addedAt || a.show.id);
     const left = a.update, right = b.update;
-    return left.group - right.group || (left.group === 0 ? Number(right.date) - Number(left.date) : left.group === 1 || left.group === 2 ? String(left.date).localeCompare(String(right.date)) : String(right.date).localeCompare(String(left.date))) || a.show.title.localeCompare(b.show.title, "zh-CN");
+    return left.group - right.group || (left.group === 0 ? Number(right.date) - Number(left.date) : left.group === 1 || left.group === 2 ? String(left.date).localeCompare(String(right.date)) : String(right.date).localeCompare(String(left.date))) || compareTitle(a.show.title, b.show.title);
   });
 }
 function renderShelf(cards) {
+  renderWindow.call(this, cards, shelfRows(this, Platform.isMobile));
+}
+function renderWindow(cards, list) {
   const top = cards.scrollTop;
   cards.onscroll = null;
   cards.empty();
-  const list = shelfRows(this, Platform.isMobile);
   if (!list.length)
     cards.createEl("p", {
       text: "\u8FD9\u91CC\u8FD8\u6CA1\u6709\u756A\u5267\u3002",
@@ -124,7 +131,7 @@ function renderShelf(cards) {
       const refresh = () => {
         scheduled = false;
         if (cards.isConnected && cards.onscroll === handler && current !== page(cards.scrollTop))
-          this.renderCards(cards);
+          renderWindow.call(this, cards, list);
       };
       if (cards.ownerDocument.hidden) win.setTimeout(refresh, 0);
       else win.requestAnimationFrame(refresh);
@@ -9134,9 +9141,11 @@ var stdin_exports = {};
 __export(stdin_exports, {
   apply: () => apply,
   capture: () => capture,
+  captureLocal: () => captureLocal,
   localSettings: () => localSettings,
   merge: () => merge,
   project: () => project,
+  sameRecords: () => sameRecords,
   vaultSettings: () => vaultSettings
 });
 module.exports = __toCommonJS(stdin_exports);
@@ -9191,29 +9200,36 @@ function localSettings(settings = {}) {
     )
   );
 }
+const showFields = ["id", "title", "name", "cover", "date", "total"];
+const episodeFields = ["id", "sort", "ep", "title", "type", "airdate"];
+const commentFields = ["cid", "offset"];
+function pickFields(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    const v = source[key];
+    if (v !== void 0)
+      out[key] = v !== null && typeof v === "object" ? clone(v) : v;
+  }
+  return out;
+}
 function project(state) {
   const out = {};
   const hidden = new Set(state.hiddenShows);
   for (const s of state.shows) {
     const root = `s:${s.id}:`;
-    out[root + "meta"] = Object.fromEntries(
-      ["id", "title", "name", "cover", "date", "total"].filter((k) => s[k] !== void 0).map((k) => [k, s[k]])
-    );
+    out[root + "meta"] = pickFields(s, showFields);
     for (const k of ["status", "rate", "comment", "private"])
       out[root + k] = s[k] ?? (k === "comment" ? "" : k === "private" ? false : 0);
     out[`h:${s.id}`] = hidden.has(s.id);
     for (const e of s.episodes || []) {
-      out[`e:${s.id}:${e.id}:meta`] = Object.fromEntries(
-        ["id", "sort", "ep", "title", "type", "airdate"].filter((k) => e[k] !== void 0).map((k) => [k, e[k]])
-      );
-      out[`e:${s.id}:${e.id}:watched`] = !!e.watched;
-      out[`e:${s.id}:${e.id}:danmaku`] = e.danmaku ? Object.fromEntries(
-        ["cid", "offset"].filter((k) => e.danmaku[k] !== void 0).map((k) => [k, e.danmaku[k]])
-      ) : null;
+      const prefix = "e:" + s.id + ":" + e.id + ":";
+      out[prefix + "meta"] = pickFields(e, episodeFields);
+      out[prefix + "watched"] = !!e.watched;
+      out[prefix + "danmaku"] = e.danmaku ? pickFields(e.danmaku, commentFields) : null;
     }
   }
   for (const id of state.hiddenShows || []) out[`h:${id}`] = true;
-  return clone(out);
+  return out;
 }
 function valid(key, value) {
   if (/^h:\d+$/.test(key) || /^e:\d+:\d+:watched$/.test(key))
@@ -9241,13 +9257,40 @@ function merge(...maps) {
   return out;
 }
 function capture(records, before, after, device) {
-  const out = merge(records);
-  let n = 0;
-  for (const r of Object.values(out)) n = Math.max(n, r.n);
-  for (const [key, value] of Object.entries(after))
-    if (JSON.stringify(value) !== JSON.stringify(before[key]) && valid(key, value))
-      out[key] = { n: ++n, device, value: clone(value) };
+  return captureLocal(merge(records), before, after, device);
+}
+function equalField(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const left = a, right = b;
+  for (const key in left) if (left[key] !== right[key]) return false;
+  for (const key in right) if (!Object.hasOwn(left, key)) return false;
+  return true;
+}
+function captureLocal(records, before, after, device) {
+  let out = records, n = 0;
+  for (const key in after) {
+    const v = after[key];
+    if (equalField(v, before[key]) || !valid(key, v)) continue;
+    if (out === records) {
+      out = { ...records };
+      for (const id in records) n = Math.max(n, records[id].n);
+    }
+    out[key] = { n: ++n, device, value: clone(v) };
+  }
   return out;
+}
+function sameRecords(a, b) {
+  if (a === b) return true;
+  if (!b) return false;
+  for (const key in a) {
+    const x = a[key], y = b[key];
+    if (y && Object.keys(y).length !== 3) return false;
+    if (!y || x.n !== y.n || x.device !== y.device || !equalField(x.value, y.value))
+      return false;
+  }
+  for (const key in b) if (!Object.hasOwn(a, key)) return false;
+  return true;
 }
 function apply(state, records, makeShow) {
   const shows = new Map(state.shows.map((s) => [s.id, s]));
@@ -9355,6 +9398,10 @@ AniLink.prototype.onload = async function () {
       await fs.rename(temp, this.deviceIdentityFile);
     } finally { await fs.unlink(temp).catch(() => {}); }
   };
+  // Keep only a digest of the last committed vault state. Device secrets never
+  // participate, and an externally merged revision must still be written.
+  const digest = state => crypto.createHash("sha256").update(JSON.stringify(state)).digest("hex");
+  let committed;
   this.records = {};
   this.deviceBaseline = {};
   this.rawLoadData = this.loadData.bind(this);
@@ -9378,6 +9425,10 @@ AniLink.prototype.onload = async function () {
       throw Error("AniLink 库内数据格式无效，已停止加载以免覆盖数据");
     const document = saved?.storage === "vault" ? saved : local;
     this.records = DeviceModel.merge(document?.records);
+    if (saved?.version === 3 && saved.storage === "vault" &&
+        Object.keys(this.records).length && DeviceModel.sameRecords(this.records, saved.records)) {
+      committed = { records: this.records, digest: digest(saved.state) };
+    }
     const state = document?.state || (saved?.deviceStorage === 1 ? C.defaults() : saved) || C.defaults();
     state.settings ||= {};
     Object.assign(state.settings, DeviceModel.localSettings(this.deviceLocalSettings));
@@ -9393,10 +9444,23 @@ AniLink.prototype.onload = async function () {
       this.deviceLocalSettings = settings;
       this.deviceLocalSettingsJSON = settingsJSON;
     }
+    const state = { ...data, settings: DeviceModel.vaultSettings(data.settings) };
+    const signature = digest(state);
+    if (committed?.records === this.records && committed.digest === signature) {
+      // An explicit save must still restore a missing vault file.
+      try {
+        const file = await fs.stat(this.deviceFile);
+        if (file.isFile() && file.size > 0) return;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
     const after = DeviceModel.project(data);
-    this.records = DeviceModel.capture(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
-    const vaultSettings = DeviceModel.vaultSettings(data.settings);
-    await this.rawSaveData({ version: 3, storage: "vault", records: this.records, state: { ...data, settings: vaultSettings } });
+    const records = DeviceModel.captureLocal(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
+    committed = undefined;
+    await this.rawSaveData({ version: 3, storage: "vault", records, state });
+    committed = { records, digest: signature };
+    this.records = records;
     this.deviceBaseline = after;
   };
   await deviceOnload.call(this);
@@ -9407,9 +9471,14 @@ AniLink.prototype.onExternalSettingsChange = async function () {
   await this.saveChain;
   const incoming = await this.rawLoadData();
   if (incoming?.storage !== "vault" || !Array.isArray(incoming.state?.shows)) return;
-  const local = DeviceModel.capture(this.records, this.deviceBaseline, DeviceModel.project(this.state), this.deviceId);
+  const local = DeviceModel.captureLocal(this.records, this.deviceBaseline, DeviceModel.project(this.state), this.deviceId);
   const combined = DeviceModel.merge(local, incoming.records);
-  if (JSON.stringify(combined) === JSON.stringify(this.records)) return;
+  if (DeviceModel.sameRecords(combined, this.records)) {
+    if (!incoming.records || DeviceModel.sameRecords(combined, incoming.records)) return;
+    this.records = combined;
+    await this.persist();
+    return;
+  }
   DeviceModel.apply(this.state, combined, C.newShow);
   this.records = combined;
   this.deviceBaseline = DeviceModel.project(this.state);
@@ -10124,6 +10193,7 @@ class MobileAniLink extends AniLink {
       for (const record of Object.values(this.document?.records || {}))
         if (record.device === legacyDeviceId) record.device = this.mobileDeviceId;
     }
+    if (this.document?.records) this.document.records = DeviceModel.merge(this.document.records);
     this.app.saveLocalStorage(deviceKey, this.mobileDeviceId);
     this.http = new C.Http(requestUrl);
     this.health = {};
@@ -10154,7 +10224,7 @@ class MobileAniLink extends AniLink {
       this.mobileLocalSettingsJSON = settingsJSON;
     }
     const after = DeviceModel.project(state);
-    const records = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
+    const records = DeviceModel.captureLocal(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
     state.settings = DeviceModel.vaultSettings(state.settings);
     const document = { version: 3, storage: "vault", records, state };
     await this.saveData(document);
@@ -10169,9 +10239,14 @@ class MobileAniLink extends AniLink {
     await this.saveChain;
     const incoming = await this.loadData();
     if (incoming?.storage !== "vault" || !incoming.state) return;
-    const local = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, DeviceModel.project(this.state), this.mobileDeviceId);
+    const local = DeviceModel.captureLocal(this.document?.records || {}, this.mobileBaseline, DeviceModel.project(this.state), this.mobileDeviceId);
     const combined = DeviceModel.merge(local, incoming.records);
-    if (JSON.stringify(combined) === JSON.stringify(this.document?.records || {})) return;
+    if (DeviceModel.sameRecords(combined, this.document?.records || {})) {
+      if (!incoming.records || DeviceModel.sameRecords(combined, incoming.records)) return;
+      this.document = { ...this.document, records: combined };
+      await this.persist();
+      return;
+    }
     DeviceModel.apply(this.state, combined, C.newShow);
     this.document = { ...incoming, records: combined, state: this.state };
     this.mobileBaseline = DeviceModel.project(this.state);

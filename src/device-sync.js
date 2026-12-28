@@ -32,6 +32,10 @@ AniLink.prototype.onload = async function () {
       await fs.rename(temp, this.deviceIdentityFile);
     } finally { await fs.unlink(temp).catch(() => {}); }
   };
+  // Keep only a digest of the last committed vault state. Device secrets never
+  // participate, and an externally merged revision must still be written.
+  const digest = state => crypto.createHash("sha256").update(JSON.stringify(state)).digest("hex");
+  let committed;
   this.records = {};
   this.deviceBaseline = {};
   this.rawLoadData = this.loadData.bind(this);
@@ -55,6 +59,10 @@ AniLink.prototype.onload = async function () {
       throw Error("AniLink 库内数据格式无效，已停止加载以免覆盖数据");
     const document = saved?.storage === "vault" ? saved : local;
     this.records = DeviceModel.merge(document?.records);
+    if (saved?.version === 3 && saved.storage === "vault" &&
+        Object.keys(this.records).length && DeviceModel.sameRecords(this.records, saved.records)) {
+      committed = { records: this.records, digest: digest(saved.state) };
+    }
     const state = document?.state || (saved?.deviceStorage === 1 ? C.defaults() : saved) || C.defaults();
     state.settings ||= {};
     Object.assign(state.settings, DeviceModel.localSettings(this.deviceLocalSettings));
@@ -70,10 +78,23 @@ AniLink.prototype.onload = async function () {
       this.deviceLocalSettings = settings;
       this.deviceLocalSettingsJSON = settingsJSON;
     }
+    const state = { ...data, settings: DeviceModel.vaultSettings(data.settings) };
+    const signature = digest(state);
+    if (committed?.records === this.records && committed.digest === signature) {
+      // An explicit save must still restore a missing vault file.
+      try {
+        const file = await fs.stat(this.deviceFile);
+        if (file.isFile() && file.size > 0) return;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
     const after = DeviceModel.project(data);
-    this.records = DeviceModel.capture(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
-    const vaultSettings = DeviceModel.vaultSettings(data.settings);
-    await this.rawSaveData({ version: 3, storage: "vault", records: this.records, state: { ...data, settings: vaultSettings } });
+    const records = DeviceModel.captureLocal(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
+    committed = undefined;
+    await this.rawSaveData({ version: 3, storage: "vault", records, state });
+    committed = { records, digest: signature };
+    this.records = records;
     this.deviceBaseline = after;
   };
   await deviceOnload.call(this);
@@ -84,9 +105,14 @@ AniLink.prototype.onExternalSettingsChange = async function () {
   await this.saveChain;
   const incoming = await this.rawLoadData();
   if (incoming?.storage !== "vault" || !Array.isArray(incoming.state?.shows)) return;
-  const local = DeviceModel.capture(this.records, this.deviceBaseline, DeviceModel.project(this.state), this.deviceId);
+  const local = DeviceModel.captureLocal(this.records, this.deviceBaseline, DeviceModel.project(this.state), this.deviceId);
   const combined = DeviceModel.merge(local, incoming.records);
-  if (JSON.stringify(combined) === JSON.stringify(this.records)) return;
+  if (DeviceModel.sameRecords(combined, this.records)) {
+    if (!incoming.records || DeviceModel.sameRecords(combined, incoming.records)) return;
+    this.records = combined;
+    await this.persist();
+    return;
+  }
   DeviceModel.apply(this.state, combined, C.newShow);
   this.records = combined;
   this.deviceBaseline = DeviceModel.project(this.state);

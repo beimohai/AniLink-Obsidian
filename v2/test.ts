@@ -35,6 +35,7 @@ const write = (name: string, b: string | Buffer) =>
 const pause = (n: number) => new Promise((resolve) => setTimeout(resolve, n));
 let engine = new Engine(root, hash);
 async function test() {
+  assert.throws(() => new Engine(root, "f".repeat(64)), /不匹配/);
   const lane = new Lane(1);
   const callsInOrder: number[] = [];
   const work = (n: number) =>
