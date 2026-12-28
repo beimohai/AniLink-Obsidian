@@ -339,3 +339,81 @@ export function vaultSettings(settings: Settings) {
   for (const key of deviceSettingKeys) delete copy[key];
   return copy;
 }
+
+// Portable, append-only exchange. A record's writer is the only device publishing it.
+// No device settings, credentials, file paths or jobs participate.
+type DeltaAdapter = {
+  exists(path: string): Promise<boolean>;
+  mkdir(path: string): Promise<void>;
+  list(path: string): Promise<{ files: string[] }>;
+  read(path: string): Promise<string>;
+  write(path: string, data: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+};
+export async function exchange(
+  adapter: DeltaAdapter,
+  folder: string,
+  device: string,
+  current: Records,
+) {
+  if (!/^[a-f0-9]{32}$/.test(device)) throw Error("无效设备标识");
+  if (!(await adapter.exists(folder))) await adapter.mkdir(folder);
+  const files = (await adapter.list(folder)).files.filter(
+    (path) =>
+      path.startsWith(folder + "/") &&
+      /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1)),
+  );
+  const remote: Records = {};
+  for (const path of files) {
+    const doc = JSON.parse(await adapter.read(path));
+    if (
+      doc.version !== 1 ||
+      !doc.records ||
+      typeof doc.records !== "object" ||
+      Array.isArray(doc.records)
+    )
+      throw Error("增量包格式无效");
+    const validRecords = merge(doc.records);
+    if (
+      !sameRecords(validRecords, doc.records) ||
+      Object.values(validRecords).some(
+        (r) => !path.startsWith(folder + "/" + r.device + "-"),
+      )
+    )
+      throw Error("增量包校验失败");
+    for (const [k, v] of Object.entries(validRecords)) {
+      const old = remote[k];
+      remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
+    }
+  }
+  const union = merge(current, remote);
+  const patch: Records = {};
+  let latest = 0;
+  for (const [k, r] of Object.entries(union)) {
+    if (r.device !== device || sameRecords({ [k]: r }, { [k]: remote[k] }))
+      continue;
+    patch[k] = r;
+    latest = Math.max(latest, r.n);
+  }
+  if (latest) {
+    const file =
+      folder +
+      "/" +
+      device +
+      "-" +
+      latest +
+      "-" +
+      Math.random().toString(16).slice(2) +
+      ".json";
+    const data = JSON.stringify({ version: 1, records: patch });
+    await adapter.write(file + ".tmp", data);
+    if ((await adapter.read(file + ".tmp")) !== data)
+      throw Error("增量包写入不完整");
+    await adapter.rename(file + ".tmp", file);
+  }
+  return {
+    records: union,
+    sent: Object.keys(patch).length,
+    changed: !sameRecords(current, union),
+  };
+}

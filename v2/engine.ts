@@ -90,7 +90,7 @@ type Operations = {
     { offsetSeconds: number; verified: boolean },
   ];
 };
-function binaryDigest(exe: string) {
+export function binaryDigest(exe: string) {
   const digest = createHash("sha256");
   const chunk = Buffer.allocUnsafe(128 * 1024);
   const fd = openSync(exe, "r");
@@ -206,10 +206,26 @@ export class Engine {
   private wake?: () => void;
   private stopped = false;
   private failures = 0;
+  private sleeping = false;
+  private inFlight = 0;
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private sleepLater() {
+    if (this.stopped || !this.shelfFirst || this.inFlight || !this.worker)
+      return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (this.inFlight || this.stopped) return;
+      const worker = this.worker;
+      this.worker = undefined;
+      this.sleeping = true;
+      worker?.close();
+    }, this.idleMs);
+  }
   constructor(
     private dir: string,
     private hash: string,
     private shelfFirst = false,
+    private idleMs = 120000,
   ) {
     this.start();
   }
@@ -225,6 +241,8 @@ export class Engine {
       this.shelfFirst,
     );
     this.worker = worker;
+    this.sleeping = false;
+    this.sleepLater();
   }
   private recover() {
     if (this.restarting) return this.restarting;
@@ -248,36 +266,45 @@ export class Engine {
     op: K,
     args: Operations[K][0],
   ): Promise<Operations[K][1]> {
-    for (let attempt = 0; ; attempt++) {
-      if (!this.worker && !this.stopped) await this.recover();
-      const client = this.worker;
-      if (!client || this.stopped) throw Error("引擎已停止");
-      try {
-        const result = await client.call(op, args);
-        this.failures = 0;
-        return result;
-      } catch (e) {
-        if (
-          this.stopped ||
-          client === this.worker ||
-          attempt ||
-          ![
-            "shelfRead",
-            "list",
-            "bindings",
-            "bindingsSince",
-            "diagnostics",
-            "health",
-            "xml",
-            "feed",
-            "merge",
-          ].includes(op)
-        )
-          throw e;
+    clearTimeout(this.idleTimer);
+    this.inFlight++;
+    try {
+      if (this.sleeping && !this.stopped) this.start();
+      for (let attempt = 0; ; attempt++) {
+        if (!this.worker && !this.stopped) await this.recover();
+        const client = this.worker;
+        if (!client || this.stopped) throw Error("引擎已停止");
+        try {
+          const result = await client.call(op, args);
+          this.failures = 0;
+          return result;
+        } catch (e) {
+          if (
+            this.stopped ||
+            client === this.worker ||
+            attempt ||
+            ![
+              "shelfRead",
+              "list",
+              "bindings",
+              "bindingsSince",
+              "diagnostics",
+              "health",
+              "xml",
+              "feed",
+              "merge",
+            ].includes(op)
+          )
+            throw e;
+        }
       }
+    } finally {
+      this.inFlight--;
+      this.sleepLater();
     }
   }
   close() {
+    clearTimeout(this.idleTimer);
     this.stopped = true;
     this.wake?.();
     this.worker?.close();

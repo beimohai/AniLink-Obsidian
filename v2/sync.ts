@@ -1,23 +1,6 @@
 import type { Show, Library } from "./domain";
-export type Review = { rate: number; comment: string; private: boolean };
-type Collection = Review & { type: number };
-type Change =
-  | { kind: "collection"; id: number; value: Collection }
-  | { kind: "episode"; id: number; value: { type: 0 | 2 } };
-export type Pending = {
-  showId: number;
-  change: Change;
-  revision: number;
-  error?: string;
-};
-export type Snapshot = {
-  collection: Collection;
-  episodes: Record<number, boolean>;
-};
-export type SyncState = {
-  pending?: Record<string, Pending>;
-  mirror?: Record<number, Snapshot>;
-};
+import type { Review, Pending, Change } from "./sync-types";
+export type { Review, Pending, Snapshot, SyncState } from "./sync-types";
 export const review = (show: Show): Review =>
   show.review ?? { rate: 0, comment: "", private: false };
 export function queue(library: Library, show: Show, previous: EpisodeMap) {

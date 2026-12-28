@@ -9146,6 +9146,7 @@ __export(stdin_exports, {
   apply: () => apply,
   capture: () => capture,
   captureLocal: () => captureLocal,
+  exchange: () => exchange,
   localSettings: () => localSettings,
   merge: () => merge,
   project: () => project,
@@ -9394,8 +9395,89 @@ function vaultSettings(settings) {
   for (const key of deviceSettingKeys) delete copy[key];
   return copy;
 }
+async function exchange(adapter, folder, device, current) {
+  if (!/^[a-f0-9]{32}$/.test(device)) throw Error("\u65E0\u6548\u8BBE\u5907\u6807\u8BC6");
+  if (!await adapter.exists(folder)) await adapter.mkdir(folder);
+  const files = (await adapter.list(folder)).files.filter(
+    (path) => path.startsWith(folder + "/") && /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1))
+  );
+  const remote = {};
+  for (const path of files) {
+    const doc = JSON.parse(await adapter.read(path));
+    if (doc.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records))
+      throw Error("\u589E\u91CF\u5305\u683C\u5F0F\u65E0\u6548");
+    const validRecords = merge(doc.records);
+    if (!sameRecords(validRecords, doc.records) || Object.values(validRecords).some(
+      (r) => !path.startsWith(folder + "/" + r.device + "-")
+    ))
+      throw Error("\u589E\u91CF\u5305\u6821\u9A8C\u5931\u8D25");
+    for (const [k, v] of Object.entries(validRecords)) {
+      const old = remote[k];
+      remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
+    }
+  }
+  const union = merge(current, remote);
+  const patch = {};
+  let latest = 0;
+  for (const [k, r] of Object.entries(union)) {
+    if (r.device !== device || sameRecords({ [k]: r }, { [k]: remote[k] }))
+      continue;
+    patch[k] = r;
+    latest = Math.max(latest, r.n);
+  }
+  if (latest) {
+    const file = folder + "/" + device + "-" + latest + "-" + Math.random().toString(16).slice(2) + ".json";
+    const data = JSON.stringify({ version: 1, records: patch });
+    await adapter.write(file + ".tmp", data);
+    if (await adapter.read(file + ".tmp") !== data)
+      throw Error("\u589E\u91CF\u5305\u5199\u5165\u4E0D\u5B8C\u6574");
+    await adapter.rename(file + ".tmp", file);
+  }
+  return {
+    records: union,
+    sent: Object.keys(patch).length,
+    changed: !sameRecords(current, union)
+  };
+}
 
 return module.exports;})();
+function registerDeltaExchange(plugin, mobile) {
+  if (plugin.manifest?.id !== "anilink-lab" || !plugin.manifest.dir || !plugin.addCommand) return;
+  let active = false;
+  plugin.addCommand({ id: "exchange-records", name: "跨设备增量交换", callback: async () => {
+    if (active) return;
+    active = true;
+    try {
+      await plugin.persist();
+      const device = mobile ? plugin.mobileDeviceId : plugin.deviceId;
+      const before = mobile ? plugin.document.records : plugin.records;
+      const result = await DeviceModel.exchange(plugin.app.vault.adapter, plugin.manifest.dir + "/changes", device, before);
+      if (plugin.disposed) return;
+      await plugin.saveChain;
+      if (plugin.disposed) return;
+      const current = mobile ? plugin.document.records : plugin.records;
+      const baseline = mobile ? plugin.mobileBaseline : plugin.deviceBaseline;
+      const local = DeviceModel.captureLocal(current, baseline, DeviceModel.project(plugin.state), device);
+      const union = DeviceModel.merge(local, result.records);
+      if (!DeviceModel.sameRecords(union, current)) {
+        DeviceModel.apply(plugin.state, union, C.newShow);
+        if (mobile) {
+          plugin.document = { ...plugin.document, records: union };
+          plugin.mobileBaseline = DeviceModel.project(plugin.state);
+        } else {
+          plugin.records = union;
+          plugin.deviceBaseline = DeviceModel.project(plugin.state);
+        }
+        C.reconcileQueue(plugin.state);
+        await plugin.persist();
+        plugin.redraw();
+      }
+      new Notice("增量交换完成，发出 " + result.sent + " 条字段记录");
+    } catch (error) {
+      new Notice("增量交换失败 " + String(error));
+    } finally { active = false; }
+  }});
+}
 const deviceOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   const base = this.app.vault.adapter.getBasePath();
@@ -9477,8 +9559,9 @@ AniLink.prototype.onload = async function () {
       this.deviceLocalSettingsJSON = settingsJSON;
     }
     const state = { ...data, settings: DeviceModel.vaultSettings(data.settings) };
-    const signature = digest(state);
-    if (committed?.records === this.records && committed.digest === signature) {
+    // The primary store compares serialized rows, so skip a second full state digest.
+    const signature = this.writePrimary ? undefined : digest(state);
+    if (!this.writePrimary && committed?.records === this.records && committed.digest === signature) {
       // An explicit save must still restore a missing vault file.
       try {
         const file = await fs.stat(this.deviceFile);
@@ -9505,6 +9588,7 @@ AniLink.prototype.onload = async function () {
     this.deviceBaseline = after;
   };
   await deviceOnload.call(this);
+  registerDeltaExchange(this, false);
   await this.persist();
 };
 
@@ -10247,6 +10331,7 @@ class MobileAniLink extends AniLink {
     this.addCommand({ id: "open", name: "打开", callback: () => this.open() });
     this.addCommand({ id: "open-settings", name: "打开插件设置", callback: () => this.settingsModal() });
     this.addSettingTab(new Connections(this.app, this));
+    if (typeof registerDeltaExchange === "function") registerDeltaExchange(this, true);
     this.notify("startup", "AniLink 已加载");
     const synchronize = () => this.background("Bangumi 自动同步", () => this.syncMobile());
     this.lastMobileSync = Date.now();

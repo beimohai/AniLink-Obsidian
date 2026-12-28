@@ -1,4 +1,5 @@
-import { merge as mergeDevices } from "./device";
+import { planLogin } from "./login";
+import { exchange, merge as mergeDevices } from "./device";
 import { ShelfStore, type VaultDocument } from "./store";
 import { Lane } from "./scheduler";
 import { mediaOperation } from "./media";
@@ -35,6 +36,21 @@ const hash = createHash("sha256")
 const write = (name: string, b: string | Buffer) =>
   writeFileSync(join(media, name), b);
 const pause = (n: number) => new Promise((resolve) => setTimeout(resolve, n));
+const loginFixture = {
+  qbUrl: "http://127.0.0.1:49187",
+  qbProfile: join(root, "qb-profile"),
+  downloadRoot: join(root, "media"),
+  qbExe: join(root, "qBittorrent.exe"),
+};
+assert.ok(
+  !planLogin(root, loginFixture, [
+    "https://example.org/rss?secret=private",
+  ]).args.includes("private"),
+);
+assert.throws(() =>
+  planLogin(root, { ...loginFixture, qbUrl: "http://127.0.0.1:8080" }, []),
+);
+assert.throws(() => planLogin(root, { ...loginFixture, qbProfile: root }, []));
 let engine = new Engine(root, hash, true);
 async function test() {
   assert.throws(() => new Engine(root, "f".repeat(64)), /不匹配/);
@@ -155,6 +171,45 @@ async function test() {
     mergeDevices(revisionFor(false), revisionFor(true)),
   );
   assert.equal((await engine.call("health", {})).integrity, "ok");
+  const packets = new Map<string, string>();
+  const adapter = {
+    async exists() {
+      return true;
+    },
+    async mkdir() {},
+    async list() {
+      return { files: [...packets.keys()] };
+    },
+    async read(k: string) {
+      return packets.get(k)!;
+    },
+    async write(k: string, v: string) {
+      packets.set(k, v);
+    },
+    async rename(k: string, to: string) {
+      packets.set(to, packets.get(k)!);
+      packets.delete(k);
+    },
+  };
+  const peerA = "a".repeat(32),
+    peerB = "b".repeat(32);
+  const base = {
+    "s:1:rate": { n: 1, device: peerA, value: 7 },
+    "e:1:1:watched": { n: 2, device: peerA, value: false },
+  };
+  assert.equal((await exchange(adapter, "delta", peerA, base)).sent, 2);
+  assert.equal((await exchange(adapter, "delta", peerA, base)).sent, 0);
+  const updated = {
+    ...base,
+    "e:1:1:watched": { n: 3, device: peerB, value: true },
+  };
+  assert.equal((await exchange(adapter, "delta", peerB, updated)).sent, 1);
+  assert.deepEqual(
+    (await exchange(adapter, "delta", peerA, base)).records,
+    updated,
+  );
+  packets.set("delta/" + peerA + "-4-abc.json", "{");
+  await assert.rejects(exchange(adapter, "delta", peerA, base));
   const initialClock = await engine.call("bindingsSince", { revision: -1 });
   assert.deepEqual(initialClock.rows, []);
   assert.equal(
@@ -441,11 +496,42 @@ async function test() {
     /weak match/,
   );
   engine.close();
+  const singleInfo = Buffer.concat([
+    Buffer.from("d6:lengthi3e4:name5:x.mkv12:piece lengthi3e6:pieces20:"),
+    sha("xyz"),
+    Buffer.from("e"),
+  ]);
+  const singleHash = sha(singleInfo).toString("hex");
+  const singleTorrent = Buffer.concat([
+    Buffer.from("d4:info"),
+    singleInfo,
+    Buffer.from("e"),
+  ]);
+  let singlePosts = 0,
+    feedReads = 0;
+  let origin = "";
+  const rssDir = join(root, "rss-native");
+  mkdirSync(join(rssDir, "media"), { recursive: true });
+  copyFileSync(join(root, exe), join(rssDir, exe));
   let posts = 0,
     filesRead = 0;
   const server = createServer((req, res) => {
     const url = req.url || "";
-    if (url.startsWith("/api/v2/torrents/info?hashes=" + h))
+    if (url === "/rss") {
+      feedReads++;
+      res.end(
+        '<rss><channel><item><bangumiEpisodeId>77</bangumiEpisodeId><enclosure url="' +
+          origin +
+          '/torrent"/></item></channel></rss>',
+      );
+    } else if (url === "/torrent") res.end(singleTorrent);
+    else if (url === "/api/v2/torrents/info?hashes=" + singleHash)
+      res.end(
+        JSON.stringify(singlePosts ? [{ hash: singleHash, progress: 1 }] : []),
+      );
+    else if (url === "/api/v2/torrents/files?hash=" + singleHash)
+      res.end(JSON.stringify([{ index: 0, name: "opaque.mkv", progress: 1 }]));
+    else if (url.startsWith("/api/v2/torrents/info?hashes=" + h))
       res.end(
         JSON.stringify(posts ? [{ hash: h.toUpperCase(), progress: 1 }] : []),
       );
@@ -454,6 +540,12 @@ async function test() {
       req.on("data", (x) => chunks.push(x));
       req.on("end", () => {
         const body = Buffer.concat(chunks);
+        if (body.includes(singleTorrent)) {
+          singlePosts++;
+          writeFileSync(join(rssDir, "media", "opaque.mkv"), "xyz");
+          res.end("Ok.");
+          return;
+        }
         if (!body.includes(torrent) || !body.includes("AniLinkLab-" + h)) {
           res.end("Fail.");
           return;
@@ -511,6 +603,20 @@ async function test() {
   );
   const idleRoot = join(root, "idle");
   mkdirSync(join(idleRoot, "media"), { recursive: true });
+  copyFileSync(join(root, exe), join(idleRoot, exe));
+  const sleepy = new Engine(idleRoot, hash, true, 40);
+  try {
+    await sleepy.call("shelfCommit", {
+      revision: 0,
+      count: 1,
+      patch: [["order", "[]"]],
+    });
+    await pause(180);
+    assert.equal(Reflect.get(sleepy, "sleeping"), true);
+    assert.equal((await sleepy.call("shelfRead", {})).revision, 1);
+  } finally {
+    sleepy.close();
+  }
   const idleDaemon = spawn(join(root, exe), ["--daemon"], {
     cwd: idleRoot,
     windowsHide: true,
@@ -529,6 +635,59 @@ async function test() {
     for (let i = 0; i < 64 && !filesRead; i++) await pause(100);
     assert.equal(posts, 1);
     assert.ok(filesRead);
+    origin = "http://127.0.0.1:" + addr.port;
+    const rssWorker = new Engine(rssDir, hash);
+    try {
+      await rssWorker.call("shelfCommit", {
+        revision: 0,
+        count: 4,
+        patch: [
+          ["order", "[9]"],
+          ["order:9", "[77]"],
+          [
+            "show:9",
+            JSON.stringify({
+              id: 9,
+              status: 3,
+              subscription: { enabled: true, feed: origin + "/rss" },
+            }),
+          ],
+          ["ep:9:77", JSON.stringify({ id: 77, watched: false, files: [] })],
+        ],
+      });
+      for (let pass = 0; pass < 2; pass++) {
+        const service = spawn(join(rssDir, exe), ["--daemon"], {
+          cwd: rssDir,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            ANILINK_LAB_QB_PORT: String(addr.port),
+            ANILINK_LAB_RSS_ORIGIN: origin,
+          },
+        });
+        service.stderr.on("data", (d) => console.warn(String(d)));
+        try {
+          for (let i = 0; i < 70; i++) {
+            await pause(100);
+            if (
+              feedReads > pass &&
+              (await rssWorker.call("bindings", {})).length
+            )
+              break;
+          }
+          assert.equal(feedReads, pass + 1);
+          assert.equal(singlePosts, 1);
+          assert.equal((await rssWorker.call("bindings", {}))[0]?.episode, 77);
+        } finally {
+          const done = once(service, "exit");
+          service.kill();
+          await done;
+        }
+      }
+      console.log("Native RSS -> qBittorrent -> renamed video -> restart OK");
+    } finally {
+      rssWorker.close();
+    }
     const duplicate = spawn(join(root, exe), ["--daemon"], {
       cwd: other,
       windowsHide: true,

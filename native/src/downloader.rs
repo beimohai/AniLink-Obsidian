@@ -145,7 +145,7 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
 fn eligible(data: &Value, jobs: &[Value]) -> bool {
     eligible_show(data, jobs).is_some()
 }
-fn eligible_show<'a>(data: &'a Value, jobs: &[Value]) -> Option<&'a Value> {
+pub fn eligible_show<'a>(data: &'a Value, jobs: &[Value]) -> Option<&'a Value> {
     if jobs.is_empty() {
         return None;
     }

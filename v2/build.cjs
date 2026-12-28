@@ -15,7 +15,7 @@ const manifest = {
   ...require("../manifest.json"),
   id: "anilink-lab",
   name: "AniLink 2.0 · 测试版",
-  version: "2.0.0-alpha.18",
+  version: "2.0.0-alpha.19",
   description: "完整追番中心、独立设置与 Rust 媒体引擎。",
   isDesktopOnly: false,
 };
@@ -59,6 +59,7 @@ async function build() {
   });
   esbuild.buildSync({
     entryPoints: ["v2/test.ts"],
+    external: ["electron"],
     platform: "node",
     bundle: true,
     outfile: "test-results/lab.cjs",

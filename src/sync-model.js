@@ -39,6 +39,7 @@ __export(stdin_exports, {
   apply: () => apply,
   capture: () => capture,
   captureLocal: () => captureLocal,
+  exchange: () => exchange,
   localSettings: () => localSettings,
   merge: () => merge,
   project: () => project,
@@ -286,4 +287,48 @@ function vaultSettings(settings) {
   const copy = { ...settings };
   for (const key of deviceSettingKeys) delete copy[key];
   return copy;
+}
+async function exchange(adapter, folder, device, current) {
+  if (!/^[a-f0-9]{32}$/.test(device)) throw Error("\u65E0\u6548\u8BBE\u5907\u6807\u8BC6");
+  if (!await adapter.exists(folder)) await adapter.mkdir(folder);
+  const files = (await adapter.list(folder)).files.filter(
+    (path) => path.startsWith(folder + "/") && /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1))
+  );
+  const remote = {};
+  for (const path of files) {
+    const doc = JSON.parse(await adapter.read(path));
+    if (doc.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records))
+      throw Error("\u589E\u91CF\u5305\u683C\u5F0F\u65E0\u6548");
+    const validRecords = merge(doc.records);
+    if (!sameRecords(validRecords, doc.records) || Object.values(validRecords).some(
+      (r) => !path.startsWith(folder + "/" + r.device + "-")
+    ))
+      throw Error("\u589E\u91CF\u5305\u6821\u9A8C\u5931\u8D25");
+    for (const [k, v] of Object.entries(validRecords)) {
+      const old = remote[k];
+      remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
+    }
+  }
+  const union = merge(current, remote);
+  const patch = {};
+  let latest = 0;
+  for (const [k, r] of Object.entries(union)) {
+    if (r.device !== device || sameRecords({ [k]: r }, { [k]: remote[k] }))
+      continue;
+    patch[k] = r;
+    latest = Math.max(latest, r.n);
+  }
+  if (latest) {
+    const file = folder + "/" + device + "-" + latest + "-" + Math.random().toString(16).slice(2) + ".json";
+    const data = JSON.stringify({ version: 1, records: patch });
+    await adapter.write(file + ".tmp", data);
+    if (await adapter.read(file + ".tmp") !== data)
+      throw Error("\u589E\u91CF\u5305\u5199\u5165\u4E0D\u5B8C\u6574");
+    await adapter.rename(file + ".tmp", file);
+  }
+  return {
+    records: union,
+    sent: Object.keys(patch).length,
+    changed: !sameRecords(current, union)
+  };
 }

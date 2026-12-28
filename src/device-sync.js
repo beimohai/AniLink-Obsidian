@@ -17,6 +17,43 @@
  */
 
 const DeviceModel = require("./sync-model");
+function registerDeltaExchange(plugin, mobile) {
+  if (plugin.manifest?.id !== "anilink-lab" || !plugin.manifest.dir || !plugin.addCommand) return;
+  let active = false;
+  plugin.addCommand({ id: "exchange-records", name: "跨设备增量交换", callback: async () => {
+    if (active) return;
+    active = true;
+    try {
+      await plugin.persist();
+      const device = mobile ? plugin.mobileDeviceId : plugin.deviceId;
+      const before = mobile ? plugin.document.records : plugin.records;
+      const result = await DeviceModel.exchange(plugin.app.vault.adapter, plugin.manifest.dir + "/changes", device, before);
+      if (plugin.disposed) return;
+      await plugin.saveChain;
+      if (plugin.disposed) return;
+      const current = mobile ? plugin.document.records : plugin.records;
+      const baseline = mobile ? plugin.mobileBaseline : plugin.deviceBaseline;
+      const local = DeviceModel.captureLocal(current, baseline, DeviceModel.project(plugin.state), device);
+      const union = DeviceModel.merge(local, result.records);
+      if (!DeviceModel.sameRecords(union, current)) {
+        DeviceModel.apply(plugin.state, union, C.newShow);
+        if (mobile) {
+          plugin.document = { ...plugin.document, records: union };
+          plugin.mobileBaseline = DeviceModel.project(plugin.state);
+        } else {
+          plugin.records = union;
+          plugin.deviceBaseline = DeviceModel.project(plugin.state);
+        }
+        C.reconcileQueue(plugin.state);
+        await plugin.persist();
+        plugin.redraw();
+      }
+      new Notice("增量交换完成，发出 " + result.sent + " 条字段记录");
+    } catch (error) {
+      new Notice("增量交换失败 " + String(error));
+    } finally { active = false; }
+  }});
+}
 const deviceOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   const base = this.app.vault.adapter.getBasePath();
@@ -98,8 +135,9 @@ AniLink.prototype.onload = async function () {
       this.deviceLocalSettingsJSON = settingsJSON;
     }
     const state = { ...data, settings: DeviceModel.vaultSettings(data.settings) };
-    const signature = digest(state);
-    if (committed?.records === this.records && committed.digest === signature) {
+    // The primary store compares serialized rows, so skip a second full state digest.
+    const signature = this.writePrimary ? undefined : digest(state);
+    if (!this.writePrimary && committed?.records === this.records && committed.digest === signature) {
       // An explicit save must still restore a missing vault file.
       try {
         const file = await fs.stat(this.deviceFile);
@@ -126,6 +164,7 @@ AniLink.prototype.onload = async function () {
     this.deviceBaseline = after;
   };
   await deviceOnload.call(this);
+  registerDeltaExchange(this, false);
   await this.persist();
 };
 

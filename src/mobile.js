@@ -52,6 +52,7 @@ class MobileAniLink extends AniLink {
     this.addCommand({ id: "open", name: "打开", callback: () => this.open() });
     this.addCommand({ id: "open-settings", name: "打开插件设置", callback: () => this.settingsModal() });
     this.addSettingTab(new Connections(this.app, this));
+    if (typeof registerDeltaExchange === "function") registerDeltaExchange(this, true);
     this.notify("startup", "AniLink 已加载");
     const synchronize = () => this.background("Bangumi 自动同步", () => this.syncMobile());
     this.lastMobileSync = Date.now();

@@ -1,7 +1,10 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod audio;
 mod desktop;
 mod downloader;
 mod library;
+mod login;
+mod rss;
 mod spool;
 mod storage;
 mod torrent;
@@ -438,6 +441,9 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     }
 }
 fn main() -> R<()> {
+    if std::env::args().nth(1).as_deref() == Some("--lab-login") {
+        return login::launch();
+    }
     let base = std::env::current_dir()?;
     fs::create_dir_all("media")?;
     let root = base.join("media").canonicalize()?;
@@ -504,11 +510,22 @@ fn main() -> R<()> {
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|v| *v > 0)
         .map(Duration::from_secs);
+    let mut next_feed = deadline;
     let mut next_full = deadline;
     let mut changes = std::collections::HashSet::new();
     loop {
         let now = Instant::now();
         if now >= deadline && !first_scan {
+            if standalone
+                && now >= next_feed
+                && std::env::var_os("ANILINK_LAB_QB_PORT").is_some()
+                && let Ok(origin) = std::env::var("ANILINK_LAB_RSS_ORIGIN")
+            {
+                next_feed = now + Duration::from_secs(600);
+                if let Err(e) = rss::refresh(&mut db, &root, &origin) {
+                    eprintln!("RSS: {e}")
+                }
+            }
             let active = now >= next_full || !changes.is_empty();
             let index = if now >= next_full {
                 next_full = now + Duration::from_secs(300);

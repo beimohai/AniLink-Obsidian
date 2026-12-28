@@ -1,3 +1,4 @@
+import { configureLogin } from "./login";
 import { ShelfStore, type VaultDocument } from "./store";
 import { QueryCache, ShelfUpdates } from "./interface";
 import { Lane } from "./scheduler";
@@ -151,6 +152,18 @@ class Desktop extends (Base as new (
   private pendingIndexSave = false;
   private joining?: Promise<void>;
   private primary?: ShelfStore;
+  async configureLoginScheduler(enabled: boolean, automatic = false) {
+    if (automatic) return;
+    configureLogin(
+      this.dir,
+      this.state.settings,
+      this.state.shows
+        .filter((s) => s.subscription.enabled && s.subscription.feed)
+        .map((s) => s.subscription.feed),
+      ENGINE_HASH,
+      enabled,
+    );
+  }
   async readPrimary() {
     if (!this.engine) throw Error("原生引擎不可用，已停止加载书架");
     this.primary = new ShelfStore(this.engine);

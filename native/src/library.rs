@@ -5,7 +5,9 @@ pub fn init(db: &Connection) -> R<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS shelf_meta(id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL,revision INTEGER NOT NULL,rows_count INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS shelf_rows(k TEXT PRIMARY KEY,v TEXT NOT NULL CHECK(json_valid(v))) WITHOUT ROWID;
  CREATE INDEX IF NOT EXISTS shelf_episode_id ON shelf_rows(json_extract(v,'$.id')) WHERE k GLOB 'ep:*';
- INSERT OR IGNORE INTO shelf_meta VALUES(1,1,0,0);")?;
+ INSERT OR IGNORE INTO shelf_meta VALUES(1,1,0,0);
+ CREATE TRIGGER IF NOT EXISTS shelf_insert_count AFTER INSERT ON shelf_rows BEGIN UPDATE shelf_meta SET rows_count=rows_count+1 WHERE id=1; END;
+ CREATE TRIGGER IF NOT EXISTS shelf_delete_count AFTER DELETE ON shelf_rows BEGIN UPDATE shelf_meta SET rows_count=rows_count-1 WHERE id=1; END;")?;
     Ok(())
 }
 fn version(db: &Connection) -> R<(i64, i64)> {
@@ -57,7 +59,7 @@ pub fn handle(db: &mut Connection, q: &Value) -> R<Value> {
             };
         }
     }
-    let total: i64 = tx.query_row("SELECT count(*) FROM shelf_rows", [], |r| r.get(0))?;
+    let (_, total) = version(&tx)?;
     if Some(total) != q["count"].as_i64()
         || !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM shelf_rows WHERE k='order')",
@@ -145,11 +147,34 @@ fn scoped_eligibility() -> R<()> {
     let jobs = json!([{"episode":88}]);
     let jobs = jobs.as_array().unwrap();
     assert!(eligibility(&mut db, jobs)?.is_none());
-    db.execute_batch(r#"UPDATE shelf_meta SET revision=1,rows_count=4;
+    db.execute_batch(r#"UPDATE shelf_meta SET revision=1,rows_count=0;
  INSERT INTO shelf_rows VALUES('order','[8]'),('show:8','{"id":8,"subscription":{"enabled":true}}'),('ep:8:88','{"id":88}'),('ep:8:89','{"id":89}');"#)?;
     assert_eq!(
         eligibility(&mut db, jobs)?.unwrap()["shows"][0]["episodes"],
         json!([{"id":88}])
+    );
+    Ok(())
+}
+
+#[test]
+fn full_disk_rolls_back() -> R<()> {
+    let mut db = Connection::open_in_memory()?;
+    init(&db)?;
+    handle(
+        &mut db,
+        &json!({"op":"shelfCommit","revision":0,"count":1,"patch":[["order","[]"]]}),
+    )?;
+    db.execute_batch("PRAGMA max_page_count=16;")?;
+    let error=handle(&mut db,&json!({"op":"shelfCommit","revision":1,"count":2,"patch":[["order","[1]"],["large",json!("x".repeat(1024*1024)).to_string()]]})).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    assert_eq!(
+        handle(&mut db, &json!({"op":"shelfRead"}))?,
+        json!({"revision":1,"rows":[["order","[]"]]})
     );
     Ok(())
 }

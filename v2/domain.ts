@@ -1,5 +1,5 @@
 import { rssEpisodeId, rssTorrentHash } from "./shared";
-import type { SyncState, Review } from "./sync";
+import type { SyncState, Review } from "./sync-types";
 import type { Article, Engine, Job } from "./engine";
 export type Episode = {
   id: number;
