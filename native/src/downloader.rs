@@ -38,7 +38,10 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
     let torrents = get(format!("{api}/info?hashes={hash}"))?;
     let rows = torrents.as_array().ok_or("bad response")?;
     if rows.is_empty() {
-        let snapshot: Value = serde_json::from_slice(&fs::read("data.json")?)?;
+        let snapshot = match library::eligibility(db)? {
+            Some(snapshot) => snapshot,
+            None => serde_json::from_slice(&fs::read("data.json")?)?,
+        };
         let Some(show) = eligible_show(&snapshot, jobs) else {
             return Ok(false);
         };

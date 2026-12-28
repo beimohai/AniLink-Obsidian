@@ -1,3 +1,4 @@
+import { ShelfStore, type VaultDocument } from "./store";
 import { Lane } from "./scheduler";
 import { mediaOperation } from "./media";
 import { bindingState, mergeBindings, readBindings } from "./bindings";
@@ -249,9 +250,47 @@ async function test() {
   write("bar.mkv", "xyz");
   await engine.call("scan", {});
   assert.equal((await engine.call("bind", task)).verified, 2);
+  const store = new ShelfStore(engine);
+  assert.equal(await store.open(), undefined);
+  const doc = JSON.parse(
+    JSON.stringify({
+      version: 3,
+      storage: "vault",
+      state: {
+        settings: {},
+        queue: [{ key: "episode:8", kind: "episode" }],
+        shows: [
+          {
+            id: 5,
+            episodes: [
+              { id: 8, watched: false, files: [{ name: "a.mkv" }] },
+              { id: 9, type: 1 },
+            ],
+          },
+        ],
+        unknown: { test: 1 },
+      },
+      records: { "s:5:rate": { value: 6, n: 1 } },
+    }),
+  ) as VaultDocument;
+  await store.commit(doc);
+  assert.equal(await store.commit(doc), 0);
+  const stale = new ShelfStore(engine);
+  assert.deepEqual(await stale.open(), doc);
+  doc.state.shows[0].episodes[0].watched = true;
+  assert.equal(await store.commit(doc), 1);
+  await assert.rejects(stale.commit(doc), /stale shelf/);
   engine.close();
   await pause(300);
   engine = new Engine(root, hash);
+  const restored = new ShelfStore(engine);
+  assert.deepEqual(await restored.open(), doc);
+  doc.state.shows[0].episodes.pop();
+  assert.equal(await restored.commit(doc), 2);
+  assert.deepEqual(await new ShelfStore(engine).open(), doc);
+  console.log(
+    "SQLite shelf restart, stale writer, incremental edits and removal OK",
+  );
   assert.deepEqual(
     (await engine.call("list", {})).map((x) => x.episode),
     [1, 2],

@@ -1,6 +1,7 @@
 mod audio;
 mod desktop;
 mod downloader;
+mod library;
 mod torrent;
 use notify::Watcher;
 use rusqlite::{Connection, params};
@@ -365,6 +366,7 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
 fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     match q["op"].as_str().unwrap_or("") {
         "planFeed" | "receipt" | "coordinates" | "media" => desktop::handle(db, root, &q),
+        "shelfRead" | "shelfCommit" => library::handle(db, &q),
         "scan" => refresh(db, root),
         "list" | "bindings" => {
             let sql = if q["op"] == "bindings" {
@@ -436,6 +438,7 @@ fn main() -> R<()> {
  CREATE TABLE IF NOT EXISTS releases(hash TEXT, episode INTEGER, PRIMARY KEY(hash,episode));
  CREATE TABLE IF NOT EXISTS jobs(hash TEXT,episode INTEGER,idx INTEGER,state TEXT,PRIMARY KEY(hash,idx));")?;
     desktop::initialize(&mut db)?;
+    library::init(&db)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher({
         let tx = tx.clone();

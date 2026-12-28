@@ -1,3 +1,4 @@
+import { ShelfStore, type VaultDocument } from "./store";
 import { QueryCache, ShelfUpdates } from "./interface";
 import { Lane } from "./scheduler";
 import {
@@ -11,7 +12,7 @@ import { createHash } from "node:crypto";
 import { SubjectView, webType } from "./browser";
 import { subjectUrl } from "./navigation";
 import Lab from "./main";
-import { Plugin, Modal, Notice, FileSystemAdapter } from "obsidian";
+import { Plugin, Modal, FileSystemAdapter } from "obsidian";
 import { join, relative, isAbsolute } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { bindingState, readBindings, mergeBindings } from "./bindings";
@@ -148,6 +149,16 @@ class Desktop extends (Base as new (
   private rescanRequested = false;
   private pendingIndexSave = false;
   private joining?: Promise<void>;
+  private primary?: ShelfStore;
+  async readPrimary() {
+    if (!this.engine) throw Error("原生引擎不可用，已停止加载书架");
+    this.primary = new ShelfStore(this.engine);
+    return this.primary.open();
+  }
+  async writePrimary(doc: VaultDocument) {
+    if (!this.primary) throw Error("书架数据库不可用");
+    return this.primary.commit(doc);
+  }
   async loadData() {
     const raw = await super.loadData();
     if (raw?.storage === "vault" || raw?.version) return raw;
@@ -532,7 +543,7 @@ class Desktop extends (Base as new (
       this.engine = new Engine(this.dir, ENGINE_HASH);
       this.register(() => this.engine?.close());
     } catch (e) {
-      new Notice("原生引擎未加载，保留常规功能。" + String(e));
+      throw Error("原生引擎不可用，保留原始数据并停止加载。" + String(e));
     }
     this.registerView(
       webType,

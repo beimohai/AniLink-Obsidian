@@ -35,13 +35,22 @@ AniLink.prototype.onload = async function () {
   // Keep only a digest of the last committed vault state. Device secrets never
   // participate, and an externally merged revision must still be written.
   const digest = state => crypto.createHash("sha256").update(JSON.stringify(state)).digest("hex");
-  let committed;
+  const sharedDigest = state => digest([state.settings, state.shows.map(s => [s.id, s.subscription, s.pendingFeedRemoval])]);
+  let committed, published;
   this.records = {};
   this.deviceBaseline = {};
   this.rawLoadData = this.loadData.bind(this);
   this.rawSaveData = this.saveData.bind(this);
   this.loadData = async () => {
-    const saved = await this.rawLoadData();
+    const primary = await this.readPrimary?.();
+    let external;
+    try { external = await this.rawLoadData(); }
+    catch (error) {
+      if (!primary || !(error instanceof SyntaxError || error.name === "SyntaxError")) throw error;
+      // Preserve a damaged exchange document before rebuilding it from SQLite.
+      await fs.copyFile(this.deviceFile, this.deviceFile + ".invalid-" + crypto.randomBytes(8).toString("hex"));
+    }
+    const saved = primary || external;
     let local;
     if (saved?.storage !== "vault" && (!saved || saved.deviceStorage === 1)) {
       try { local = JSON.parse(await fs.readFile(this.legacyDeviceFile, "utf8")); }
@@ -59,11 +68,21 @@ AniLink.prototype.onload = async function () {
       throw Error("AniLink 库内数据格式无效，已停止加载以免覆盖数据");
     const document = saved?.storage === "vault" ? saved : local;
     this.records = DeviceModel.merge(document?.records);
-    if (saved?.version === 3 && saved.storage === "vault" &&
+    if (!this.writePrimary && saved?.version === 3 && saved.storage === "vault" &&
         Object.keys(this.records).length && DeviceModel.sameRecords(this.records, saved.records)) {
       committed = { records: this.records, digest: digest(saved.state) };
     }
     const state = document?.state || (saved?.deviceStorage === 1 ? C.defaults() : saved) || C.defaults();
+    if (primary && external?.storage === "vault" && external.records) {
+      const union = DeviceModel.merge(this.records, external.records);
+      if (DeviceModel.sameRecords(this.records, external.records) && Array.isArray(external.state?.shows))
+        published = {records:this.records,share:sharedDigest(external.state)};
+      if (!DeviceModel.sameRecords(union, this.records)) {
+        DeviceModel.apply(state, union, C.newShow);
+        C.reconcileQueue(state);
+        this.records = union;
+      }
+    }
     state.settings ||= {};
     Object.assign(state.settings, DeviceModel.localSettings(this.deviceLocalSettings));
     this.deviceBaseline = DeviceModel.project(state);
@@ -92,7 +111,16 @@ AniLink.prototype.onload = async function () {
     const after = DeviceModel.project(data);
     const records = DeviceModel.captureLocal(this.records, Object.keys(this.records).length ? this.deviceBaseline : {}, after, this.deviceId);
     committed = undefined;
-    await this.rawSaveData({ version: 3, storage: "vault", records, state });
+    const snapshot = { version: 3, storage: "vault", records, state };
+    if (this.writePrimary) await this.writePrimary(snapshot);
+    // Publish sync fields and the Windows scheduler inputs immediately.
+    // Local logs, transient errors and media bookkeeping remain in SQLite.
+    const share = this.writePrimary && sharedDigest(state);
+    if (!this.writePrimary || published?.records !== records || published.share !== share ||
+        !await fs.stat(this.deviceFile).then(f => f.isFile() && f.size > 0, () => false)) {
+      await this.rawSaveData(snapshot);
+      published = { records, share };
+    }
     committed = { records, digest: signature };
     this.records = records;
     this.deviceBaseline = after;

@@ -22,6 +22,11 @@ export type Coordinate = {
   manual: boolean;
 };
 type Operations = {
+  shelfRead: [{}, { revision: number; rows: [string, string][] }];
+  shelfCommit: [
+    { revision: number; count: number; patch: [string, string | null][] },
+    { revision: number; changed: number },
+  ];
   retainComments: [{ xml: string; fresh: string[][] }, number[]];
   coordinates: [
     { subject: number; hash: string; rows?: Coordinate[] },
@@ -236,7 +241,9 @@ export class Engine {
           this.stopped ||
           client === this.worker ||
           attempt ||
-          !["list", "bindings", "xml", "feed", "merge"].includes(op)
+          !["shelfRead", "list", "bindings", "xml", "feed", "merge"].includes(
+            op,
+          )
         )
           throw e;
       }
