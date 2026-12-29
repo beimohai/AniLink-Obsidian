@@ -68,6 +68,7 @@ export class ShelfUpdates {
       state.shows.map((s) => [
         s.id,
         s.title,
+        s.demo,
         s.name,
         s.cover,
         s.displayMetadata,

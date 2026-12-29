@@ -200,6 +200,7 @@ function renderWindow(cards, list) {
       text: show.subscription.feed ? show.subscription.enabled ? "\u8BA2\u9605\u4E2D" : "\u5DF2\u6682\u505C" : "\u672A\u8BA2\u9605",
       cls: "al-subscription-caption"
     });
+    if (show.demo) meta.createSpan({ text: " \u6F14\u7EC3", cls: "al-muted" });
     meta.createEl("progress", {
       attr: {
         value: String(watched),
@@ -9116,7 +9117,7 @@ Connections.prototype.display = function () {
   } else heading("bilibili");
   renderBiliUploaders(p, el);
 
-  const openExternal = (url) => Platform.isMobile ? p.openWebsite(url) : shell.openExternal(url);
+  const openExternal = (url) => Platform.isMobile || url.startsWith("https://space.bilibili.com/") ? p.openWebsite(url) : shell.openExternal(url);
   const communityStart = el.children.length;
   for (const [kind, name, text, icon] of [["sponsor", "赞助与支持", "打开赞助面板", "heart"], ["feedback", "问题反馈", "打开反馈面板", "message-square-warning"]]) {
     new Setting(el).setName(name).addButton((b) => b.setButtonText(text).setIcon(icon).onClick(() =>

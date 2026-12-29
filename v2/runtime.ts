@@ -11,8 +11,8 @@ import {
 } from "./bangumi";
 import { mediaOperation } from "./media";
 import { createHash } from "node:crypto";
-import { SubjectView, webType } from "./browser";
-import { subjectUrl } from "./navigation";
+import { SettingsBrowser, SubjectView, webType } from "./browser";
+import { settingsPage, subjectUrl } from "./navigation";
 import Lab from "./main";
 import { Plugin, Modal, FileSystemAdapter } from "obsidian";
 import { join, relative, isAbsolute } from "node:path";
@@ -657,10 +657,20 @@ class Desktop extends (Base as new (
     return mediaOperation(this.engine, this.dir, action, path, target);
   }
   private opening = new Map<string, Promise<void>>();
+  private settingsBrowser?: SettingsBrowser;
   async openWebsite(value: string) {
     const url = subjectUrl(value);
     if (!url || this.state.settings.browserMode !== "obsidian")
       return super.openWebsite(value);
+    if (settingsPage(url)) {
+      this.settingsBrowser?.close();
+      const popup = new SettingsBrowser(this.app, url, () => {
+        if (this.settingsBrowser === popup) this.settingsBrowser = undefined;
+      });
+      this.settingsBrowser = popup;
+      popup.open();
+      return;
+    }
     if (
       this.state.settings.bgmMirror &&
       this.state.settings.bgmMirrorWeb !== false &&
@@ -722,6 +732,7 @@ class Desktop extends (Base as new (
         }),
     );
     this.register(() => {
+      this.settingsBrowser?.close();
       this.queries.clear();
       this.feedXml.clear();
       this.cancelFrame?.();

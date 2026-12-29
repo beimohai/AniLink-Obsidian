@@ -1,5 +1,5 @@
-import { ItemView, WorkspaceLeaf, Notice } from "obsidian";
-import { subjectUrl, retryUrl } from "./navigation";
+import { Modal, App, ItemView, WorkspaceLeaf, Notice } from "obsidian";
+import { settingsPage, subjectUrl, retryUrl } from "./navigation";
 
 export const webType = "anilink-lab-web";
 type Guest = HTMLElement & {
@@ -15,18 +15,10 @@ type Guest = HTMLElement & {
 export class SubjectView extends ItemView {
   private url = "";
   private title = "番剧信息";
-  private current = "";
-  private needsRetry = false;
+  private page?: WebPage;
   ensureSubject() {
-    if (
-      this.needsRetry ||
-      (this.current &&
-        this.current !== this.url &&
-        this.current !== retryUrl(this.url))
-    )
-      this.navigate(this.url, true);
+    this.page?.ensureSubject();
   }
-  private stop?: () => void;
   constructor(
     leaf: WorkspaceLeaf,
     private external: (url: string) => Promise<void>,
@@ -51,18 +43,66 @@ export class SubjectView extends ItemView {
     await super.setState(state, result);
     this.url = url.href;
     this.title =
-      url.hostname === "yuc.wiki"
+      settingsPage(url) ??
+      (url.hostname === "yuc.wiki"
         ? "新番表"
         : url.hostname === "fankuhub.com"
           ? "番库"
           : url.hostname === "netaba.re"
             ? "评分趋势"
-            : "Bangumi";
-    this.navigate(this.url, true);
+            : "Bangumi");
+    this.page?.close();
+    this.page = new WebPage(this.contentEl, this.url, this.external);
   }
   async onClose() {
+    this.page?.close();
+  }
+}
+export class SettingsBrowser extends Modal {
+  private page?: WebPage;
+  constructor(
+    app: App,
+    private url: URL,
+    private done: () => void,
+  ) {
+    super(app);
+  }
+  onOpen() {
+    this.modalEl.addClass("anilab-settings-web");
+    this.titleEl.setText(settingsPage(this.url) || "网页");
+    this.page = new WebPage(this.contentEl, this.url.href, async (url) =>
+      require("electron").shell.openExternal(url),
+    );
+  }
+  onClose() {
+    this.page?.close();
+    this.contentEl.empty();
+    this.done();
+  }
+}
+class WebPage {
+  constructor(
+    private contentEl: HTMLElement,
+    private url: string,
+    private external: (url: string) => Promise<void>,
+  ) {
+    this.navigate(url, true);
+  }
+  close() {
     this.stop?.();
   }
+  private current = "";
+  private needsRetry = false;
+  ensureSubject() {
+    if (
+      this.needsRetry ||
+      (this.current &&
+        this.current !== this.url &&
+        this.current !== retryUrl(this.url))
+    )
+      this.navigate(this.url, true);
+  }
+  private stop?: () => void;
   private navigate(target: string, auto: boolean) {
     this.stop?.();
     this.current = "";

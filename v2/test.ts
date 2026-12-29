@@ -837,12 +837,18 @@ assert.equal(
   "https://bgm.tv/subject/665390#x",
 );
 for (const value of [
+  "https://space.bilibili.com/1065768987",
+  "https://next.bgm.tv/demo/access-token",
+  "https://www.python.org/downloads/windows/",
+  "https://ffmpeg.org/download.html",
   "https://fankuhub.com/anime?q=test",
   "https://netaba.re/subject/665390",
 ])
   assert.equal(subjectUrl(value)?.href, value);
 for (const value of [
   "javascript:void(0)",
+  "https://space.bilibili.com.evil.test/123",
+  "https://space.bilibili.com/abc",
   "https://bgm.tv.evil.test/subject/1",
   "https://u@bgm.tv/subject/1",
   "https://bgm.tv/login",

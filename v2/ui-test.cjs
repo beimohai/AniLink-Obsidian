@@ -2,7 +2,7 @@ const { execFileSync } = require("node:child_process");
 const assert = require("node:assert/strict");
 const version = require("../lab-dist/manifest.json").version;
 // Only exercise the synthetic vault. No downloader, account or remote media traffic.
-async function check() {
+async function check(homepage = false) {
   const p = app.plugins.plugins["anilink-lab"];
   if (
     app.vault.getName() !== "Obsidian_test" ||
@@ -41,6 +41,38 @@ async function check() {
     ]),
   );
   const started = performance.now();
+  if (homepage) {
+    if (s.browserMode !== "obsidian" || p.panels?.size || p.settingsBrowser)
+      throw Error("Requires idle settings and internal browser");
+    p.settingsModal();
+    const panel = [...p.panels].at(-1);
+    try {
+      [...panel.modalEl.querySelectorAll("button")]
+        .find((b) => b.textContent === "打开主页")
+        .click();
+      const popup = p.settingsBrowser;
+      const guest = popup.contentEl.querySelector("webview");
+      if (!guest.src.startsWith("https://space.bilibili.com/"))
+        throw Error("Wrong homepage");
+      for (let i = 0; i < 150; i++) {
+        await tick();
+        if (
+          popup.contentEl.innerText.includes("space.bilibili.com · ") &&
+          guest.clientHeight > 100 &&
+          guest.getTitle().includes("哔哩哔哩")
+        )
+          break;
+        if (i === 149) throw Error("Homepage did not load");
+      }
+      popup.close();
+      if (guest.isConnected || !panel.modalEl.isConnected || p.settingsBrowser)
+        throw Error("Homepage cleanup failed");
+    } finally {
+      p.settingsBrowser?.close();
+      panel.close();
+    }
+  }
+  const dashboardStart = performance.now();
   let cards;
   try {
     button("全部番剧").click();
@@ -55,6 +87,7 @@ async function check() {
       const shows = Array.from({ length: 240 }, (_, i) => ({
         id: i + 1,
         title: String(i + 1),
+        demo: i === 239,
         episodes: [],
         subscription: {},
         status: 3,
@@ -95,7 +128,7 @@ async function check() {
       if (
         count() !== 1 ||
         box.onscroll ||
-        !box.querySelector('[data-show-id="240"]')
+        !box.querySelector('[data-show-id="240"]')?.textContent.includes("演练")
       )
         throw Error("search after scroll failed");
     } finally {
@@ -149,9 +182,10 @@ async function check() {
       )
     )
       throw Error("unexpected progress change");
-    const elapsed = Math.round(performance.now() - started);
+    const elapsed = Math.round(performance.now() - dashboardStart);
     return JSON.stringify({
       version: p.manifest.version,
+      homepageMs: homepage ? Math.round(dashboardStart - started) : undefined,
       cards,
       verified: bound.length,
       virtualCards: 240,
@@ -172,10 +206,17 @@ const result = execFileSync(
     "eval",
     "code=" +
       require("esbuild")
-        .transformSync("(" + check.toString() + ")()", {
-          minify: true,
-          charset: "utf8",
-        })
+        .transformSync(
+          "(" +
+            check.toString() +
+            ")(" +
+            process.argv.includes("--homepage") +
+            ")",
+          {
+            minify: true,
+            charset: "utf8",
+          },
+        )
         .code.trim(),
   ],
   { encoding: "utf8", timeout: 30000 },

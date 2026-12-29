@@ -313,6 +313,7 @@ function renderWindow(
         : "未订阅",
       cls: "al-subscription-caption",
     });
+    if (show.demo) meta.createSpan({ text: " 演练", cls: "al-muted" });
     meta.createEl("progress", {
       attr: {
         value: String(watched),
