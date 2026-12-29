@@ -9,7 +9,7 @@ permissions:
 jobs:
   build-and-verify:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -150,7 +150,7 @@ jobs:
   verify-final-release:
     needs: [release]
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
