@@ -30,7 +30,7 @@ test('bundled audio helper is byte-identical to the maintained Python source', (
 });
 test('repeated build produces identical bytes', () => {
  const before = fs.readFileSync('main.js');
- cp.execFileSync(process.execPath, ['build.js']);
+ cp.execFileSync(process.execPath, ['scripts/v2-build.cjs', '--base']);
  assert.deepEqual(fs.readFileSync('main.js'), before);
 });
 
@@ -101,18 +101,18 @@ test('build output is identical with LF and CRLF source inputs', (t) => {
   fs.rmSync(root, { recursive: true, force: true });
  });
  for (const name of ['src', 'scripts', 'assets']) fs.cpSync(name, path.join(root, name), { recursive: true });
- for (const name of ['build.js', 'core.js', 'package.json']) fs.copyFileSync(name, path.join(root, name));
+ for (const name of ['core.js', 'package.json']) fs.copyFileSync(name, path.join(root, name));
  for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','src/shared.ts']) {
   const file = path.join(root, name);
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n'));
  }
- cp.execFileSync(process.execPath, ['build.js'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
+ cp.execFileSync(process.execPath, ['scripts/v2-build.cjs', '--base'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
  const lf = fs.readFileSync(path.join(root, 'main.js'));
  for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','src/shared.ts']) {
   const file = path.join(root, name);
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\n/g, '\r\n'));
  }
- cp.execFileSync(process.execPath, ['build.js'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
+ cp.execFileSync(process.execPath, ['scripts/v2-build.cjs', '--base'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
  assert.deepEqual(fs.readFileSync(path.join(root, 'main.js')), lf);
  assert.deepEqual(fs.readFileSync('main.js'), lf);
 });

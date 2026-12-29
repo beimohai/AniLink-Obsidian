@@ -19,7 +19,18 @@ fn parse_loopback_port(qb_url: &str) -> R<u16> {
 pub fn launch() -> R<()> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let mut args = std::env::args().skip(2);
-    let exe = PathBuf::from(args.next().ok_or("missing downloader")?).canonicalize()?;
+    let mut exe = PathBuf::from(args.next().ok_or("missing downloader")?).canonicalize()?;
+    if exe.is_dir()
+        && exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("qbittorrent.app"))
+    {
+        let inner = exe.join("Contents").join("MacOS").join("qbittorrent");
+        if inner.is_file() {
+            exe = inner.canonicalize()?;
+        }
+    }
     if !exe.file_name().is_some_and(|s| {
         s.eq_ignore_ascii_case("qbittorrent.exe") || s.eq_ignore_ascii_case("qbittorrent")
     }) {
@@ -128,6 +139,7 @@ pub fn launch() -> R<()> {
                     .timeout_global(Some(Duration::from_secs(4)))
                     .build()
                     .into();
+                let mut auth_cookie: Option<String> = None;
                 let active = (|| -> Option<bool> {
                     let mut req = client.get(format!("{qb_url}/api/v2/torrents/info"));
                     if let (Some(u), Some(p)) =
@@ -143,6 +155,7 @@ pub fn launch() -> R<()> {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.split(';').next())
                     {
+                        auth_cookie = Some(c.to_owned());
                         req = req.header("Cookie", c);
                     }
                     let mut r = req.call().ok()?;
@@ -162,9 +175,11 @@ pub fn launch() -> R<()> {
                     Some(false) => {
                         let start = idle_since.get_or_insert_with(std::time::Instant::now);
                         if start.elapsed() >= Duration::from_secs(limit) {
-                            let _ = client
-                                .post(format!("{qb_url}/api/v2/app/shutdown"))
-                                .send_empty();
+                            let mut stop = client.post(format!("{qb_url}/api/v2/app/shutdown"));
+                            if let Some(ref c) = auth_cookie {
+                                stop = stop.header("Cookie", c);
+                            }
+                            let _ = stop.send_empty();
                             let _ = service.kill();
                             let _ = service.wait();
                             return Ok(());

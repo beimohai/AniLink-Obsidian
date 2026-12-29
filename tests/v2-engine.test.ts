@@ -1,5 +1,9 @@
 import { resources, upgrade, followPlan, diagnoseFollowPlan } from "../src/mikan";
-import { planLogin } from "../src/login";
+import {
+  planLogin,
+  renderDesktopEntry,
+  renderLaunchAgentPlist,
+} from "../src/login";
 import { exchange, merge as mergeDevices, redactSecrets } from "../src/device";
 import { validateSetting } from "../src/controls";
 import { ShelfStore, type VaultDocument } from "../src/store";
@@ -844,6 +848,39 @@ async function test() {
   );
   assert.ok(prodPlan.args.includes("--login"));
   assert.ok(prodPlan.args.includes("https://mikanani.me,https://acg.rip"));
+  const macPlan = planLogin(
+    root,
+    {
+      qbUrl: "http://127.0.0.1:8080",
+      qbProfile: "",
+      qbExe: "/Applications/qbittorrent.app",
+      downloadRoot: join(root, "downloads"),
+    },
+    ["https://mikanani.me/RSS/Bangumi?bangumiId=1"],
+    "prod",
+    "darwin",
+  );
+  assert.ok(macPlan.target.endsWith("anilink-engine"));
+  const plist = renderLaunchAgentPlist("com.beimohai.anilink.downloads", macPlan);
+  assert.ok(plist.includes("<string>com.beimohai.anilink.downloads</string>"));
+  assert.ok(plist.includes("<key>WorkingDirectory</key>"));
+  assert.ok(plist.includes("<string>--login</string>"));
+  const linuxPlan = planLogin(
+    root,
+    {
+      qbUrl: "http://127.0.0.1:8080",
+      qbProfile: "",
+      qbExe: "/usr/bin/qbittorrent",
+      downloadRoot: join(root, "downloads"),
+    },
+    ["https://mikanani.me/RSS/Bangumi?bangumiId=1"],
+    "prod",
+    "linux",
+  );
+  const desktopEntry = renderDesktopEntry(linuxPlan);
+  assert.ok(desktopEntry.includes("[Desktop Entry]"));
+  assert.ok(desktopEntry.includes("X-GNOME-Autostart-enabled=true"));
+  assert.ok(desktopEntry.includes(`X-AniLink-Vault=${linuxPlan.cwd}`));
   const diag = diagnoseFollowPlan(
     {
       id: 99,

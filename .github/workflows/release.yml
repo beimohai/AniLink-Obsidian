@@ -23,6 +23,9 @@ jobs:
         with:
           python-version: "3.13"
       - run: rustup update stable && rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - if: runner.os == 'Windows'
@@ -67,7 +70,7 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, shutil, subprocess
+          import hashlib, json, os, pathlib, re, shutil, subprocess, tarfile, tempfile
           version = os.environ["GITHUB_REF_NAME"]
           if version.startswith("v"):
               raise SystemExit("Use bare semver tags like 2.0.0 without leading 'v'")
@@ -82,26 +85,56 @@ jobs:
           pathlib.Path("release-notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
           out = pathlib.Path("release-assets")
           out.mkdir(exist_ok=True)
-          platform_manifests = []
+          platform_archives = []
           engine_hashes = {}
-          sums = []
           for p in sorted(pathlib.Path("release-artifacts").rglob("anilink-*.tar.gz")):
-              dest = out / p.name
-              shutil.copy2(p, dest)
-              digest = hashlib.sha256(dest.read_bytes()).hexdigest()
-              sums.append(f"{digest}  {dest.name}")
               mp = pathlib.Path(str(p) + ".manifest.json")
-              if mp.exists():
-                  meta = json.loads(mp.read_text(encoding="utf-8"))
-                  platform_manifests.append(meta)
-                  engine_hashes[f"{meta['platform']}-{meta['arch']}"] = meta["engineSha256"]
+              if not mp.exists():
+                  continue
+              meta = json.loads(mp.read_text(encoding="utf-8"))
+              platform_archives.append((p, meta))
+              engine_hashes[f"{meta['platform']}-{meta['arch']}"] = meta["engineSha256"]
           if not engine_hashes:
               raise SystemExit("No platform engine hashes collected")
           env = dict(os.environ, ANILINK_ENGINE_HASHES=json.dumps(engine_hashes))
-          subprocess.run(["node", "build.js"], check=True, env=env)
           subprocess.run(["node", "scripts/v2-build.cjs", "--prod"], check=True, env=env)
           for core in ("main.js", "manifest.json", "styles.css"):
               shutil.copy2(pathlib.Path("dist") / core, out / core)
+          platform_manifests = []
+          sums = []
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_dir = pathlib.Path(tmp)
+              for src_archive, meta in platform_archives:
+                  engine_name = meta["engine"]
+                  stage = tmp_dir / f"{meta['platform']}-{meta['arch']}"
+                  stage.mkdir(parents=True, exist_ok=True)
+                  for core in ("manifest.json", "main.js", "styles.css"):
+                      shutil.copy2(pathlib.Path("dist") / core, stage / core)
+                  with tarfile.open(src_archive, "r:gz") as tf:
+                      member = tf.getmember(engine_name)
+                      engine_bytes = tf.extractfile(member).read()
+                  actual_engine_sha = hashlib.sha256(engine_bytes).hexdigest()
+                  if actual_engine_sha != meta["engineSha256"]:
+                      raise SystemExit(f"Engine SHA mismatch in {src_archive.name}")
+                  engine_dst = stage / engine_name
+                  engine_dst.write_bytes(engine_bytes)
+                  if not engine_name.endswith(".exe"):
+                      os.chmod(engine_dst, 0o755)
+                  dest = out / src_archive.name
+                  subprocess.run(
+                      ["tar", "-czf", str(dest), "-C", str(stage), "manifest.json", "main.js", "styles.css", engine_name],
+                      check=True,
+                  )
+                  archive_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+                  sums.append(f"{archive_sha}  {dest.name}")
+                  meta["archiveSha256"] = archive_sha
+                  for fname in ("manifest.json", "main.js", "styles.css", engine_name):
+                      fbytes = (stage / fname).read_bytes()
+                      meta["files"][fname] = {
+                          "bytes": len(fbytes),
+                          "sha256": hashlib.sha256(fbytes).hexdigest(),
+                      }
+                  platform_manifests.append(meta)
           (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
           (out / "release-manifest.json").write_text(
               json.dumps({"version": version, "engineHashes": engine_hashes, "platforms": platform_manifests}, indent=2) + "\n",

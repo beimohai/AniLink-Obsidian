@@ -4,49 +4,60 @@ const path = require("node:path");
 const vm = require("node:vm");
 const ts = require("typescript");
 
-const raw = fs.readFileSync(
-  path.join(__dirname, "../src/app-core.js"),
-  "utf8",
-);
-const sourceFile = ts.createSourceFile(
-  "app-core.js",
-  raw,
-  ts.ScriptTarget.Latest,
-  true,
-  ts.ScriptKind.JS,
-);
+const coreFiles = [
+  "ui.ts",
+  "dashboard.ts",
+  "plugin.ts",
+  "connections.ts",
+  "external-clients.ts",
+  "helpers.ts",
+  "mobile.ts",
+];
 const printer = ts.createPrinter();
 const classMethods = new Map();
 const topFunctions = new Map();
 
-for (const st of sourceFile.statements) {
-  if (ts.isClassDeclaration(st) && st.name) {
-    const map = new Map();
-    for (const m of st.members) {
-      if (ts.isMethodDeclaration(m) && ts.isIdentifier(m.name)) {
-        const isAsync = m.modifiers?.some(
-          (mod) => mod.kind === ts.SyntaxKind.AsyncKeyword,
-        );
-        const params = m.parameters
-          .map((p) => printer.printNode(ts.EmitHint.Unspecified, p, sourceFile))
-          .join(", ");
-        const body = printer.printNode(
-          ts.EmitHint.Unspecified,
-          m.body,
-          sourceFile,
-        );
-        map.set(
-          m.name.text,
-          `${isAsync ? "async " : ""}function (${params}) ${body}`,
-        );
+for (const name of coreFiles) {
+  const raw = fs.readFileSync(
+    path.join(__dirname, "../src/core", name),
+    "utf8",
+  );
+  const sourceFile = ts.createSourceFile(
+    name,
+    raw,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  for (const st of sourceFile.statements) {
+    if (ts.isClassDeclaration(st) && st.name) {
+      const map = classMethods.get(st.name.text) || new Map();
+      for (const m of st.members) {
+        if (ts.isMethodDeclaration(m) && ts.isIdentifier(m.name)) {
+          const isAsync = m.modifiers?.some(
+            (mod) => mod.kind === ts.SyntaxKind.AsyncKeyword,
+          );
+          const params = m.parameters
+            .map((p) => printer.printNode(ts.EmitHint.Unspecified, p, sourceFile))
+            .join(", ");
+          const body = printer.printNode(
+            ts.EmitHint.Unspecified,
+            m.body,
+            sourceFile,
+          );
+          map.set(
+            m.name.text,
+            `${isAsync ? "async " : ""}function (${params}) ${body}`,
+          );
+        }
       }
+      classMethods.set(st.name.text, map);
+    } else if (ts.isFunctionDeclaration(st) && st.name) {
+      topFunctions.set(
+        st.name.text,
+        printer.printNode(ts.EmitHint.Unspecified, st, sourceFile),
+      );
     }
-    classMethods.set(st.name.text, map);
-  } else if (ts.isFunctionDeclaration(st) && st.name) {
-    topFunctions.set(
-      st.name.text,
-      printer.printNode(ts.EmitHint.Unspecified, st, sourceFile),
-    );
   }
 }
 

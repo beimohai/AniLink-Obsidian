@@ -1,17 +1,90 @@
 import { join, resolve } from "node:path";
-import { existsSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { spawnSync } from "node:child_process";
 import { binaryDigest } from "./engine";
 declare const ANILINK_CHANNEL: string | undefined;
 type LoginSettings = Pick<
   AniLinkData.State["settings"],
   "qbUrl" | "qbProfile" | "qbExe" | "downloadRoot"
 >;
+export type LoginPlan = {
+  target: string;
+  cwd: string;
+  args: string;
+  argv: string[];
+  description: string;
+};
+function xmlEscape(value: string) {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+function desktopExecArg(arg: string) {
+  if (!/[\s"\\$`]/.test(arg)) return arg;
+  return '"' + arg.replace(/([\\"$`])/g, "\\$1") + '"';
+}
+export function renderLaunchAgentPlist(label: string, plan: LoginPlan) {
+  const programArgs = [plan.target, ...plan.argv]
+    .map((item) => `    <string>${xmlEscape(item)}</string>`)
+    .join("\n");
+  return (
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0">',
+      "<dict>",
+      "  <key>Label</key>",
+      `  <string>${xmlEscape(label)}</string>`,
+      "  <key>ProgramArguments</key>",
+      "  <array>",
+      programArgs,
+      "  </array>",
+      "  <key>WorkingDirectory</key>",
+      `  <string>${xmlEscape(plan.cwd)}</string>`,
+      "  <key>RunAtLoad</key>",
+      "  <true/>",
+      "  <key>StandardOutPath</key>",
+      "  <string>/dev/null</string>",
+      "  <key>StandardErrorPath</key>",
+      "  <string>/dev/null</string>",
+      "</dict>",
+      "</plist>",
+    ].join("\n") + "\n"
+  );
+}
+export function renderDesktopEntry(plan: LoginPlan) {
+  const execLine = [plan.target, ...plan.argv].map(desktopExecArg).join(" ");
+  return (
+    [
+      "[Desktop Entry]",
+      "Type=Application",
+      "Version=1.0",
+      `Name=${plan.description}`,
+      `Comment=${plan.description}`,
+      `Exec=${execLine}`,
+      `Path=${plan.cwd}`,
+      "Terminal=false",
+      "X-GNOME-Autostart-enabled=true",
+      `X-AniLink-Vault=${plan.cwd}`,
+    ].join("\n") + "\n"
+  );
+}
 export function planLogin(
   dir: string,
   s: LoginSettings,
   feeds: string[],
   channel = typeof ANILINK_CHANNEL === "string" ? ANILINK_CHANNEL : "lab",
-) {
+  platform = process.platform,
+): LoginPlan {
   const isProd = channel === "prod";
   const eq = (a: string, b: string) =>
     resolve(a).toLowerCase() === resolve(b).toLowerCase();
@@ -37,11 +110,12 @@ export function planLogin(
       !eq(s.downloadRoot, join(dir, "media")))
   )
     throw Error("测试版仅支持端口 49187、独立 qb-profile 和 media 目录");
-  if (
-    !s.qbExe ||
-    (s.qbExe.split(/[\\/]/).pop() || "").toLowerCase() !== "qbittorrent.exe" ||
-    /["\r\n]/.test(s.qbExe)
-  )
+  const qbBase = (s.qbExe ? s.qbExe.split(/[\\/]/).pop() || "" : "").toLowerCase();
+  const validQb =
+    qbBase === "qbittorrent.exe" ||
+    qbBase === "qbittorrent" ||
+    qbBase === "qbittorrent.app";
+  if (!s.qbExe || !validQb || /["\r\n]/.test(s.qbExe))
     throw Error("请先选择 qBittorrent 程序");
   if (s.qbProfile && /["\r\n]/.test(s.qbProfile))
     throw Error("qBittorrent 配置目录包含非法字符");
@@ -57,28 +131,35 @@ export function planLogin(
     ),
   ];
   const originsArg = origins.length ? origins.join(",") : "-";
-  const target = join(dir, "anilink-engine.exe");
+  const target = join(
+    dir,
+    platform === "win32" ? "anilink-engine.exe" : "anilink-engine",
+  );
+  const resolvedExe = resolve(s.qbExe);
   if (!isProd && origins.length <= 1) {
     return {
       target,
       cwd: dir,
-      args: '--lab-login "' + resolve(s.qbExe) + '" ' + originsArg,
+      args: '--lab-login "' + resolvedExe + '" ' + originsArg,
+      argv: ["--lab-login", resolvedExe, originsArg],
       description: "AniLink Lab 独立下载服务",
     };
   }
-  const profileArg = s.qbProfile ? '"' + resolve(s.qbProfile) + '"' : "-";
+  const resolvedProfile = s.qbProfile ? resolve(s.qbProfile) : "-";
+  const profileArg = s.qbProfile ? '"' + resolvedProfile + '"' : "-";
   return {
     target,
     cwd: dir,
     args:
       '--login "' +
-      resolve(s.qbExe) +
+      resolvedExe +
       '" ' +
       qbUrl.origin +
       " " +
       profileArg +
       " " +
       originsArg,
+    argv: ["--login", resolvedExe, qbUrl.origin, resolvedProfile, originsArg],
     description: isProd ? "AniLink 独立下载服务" : "AniLink Lab 独立下载服务",
   };
 }
@@ -90,8 +171,68 @@ export function configureLogin(
   enabled: boolean,
   channel = typeof ANILINK_CHANNEL === "string" ? ANILINK_CHANNEL : "lab",
 ) {
+  const resolvedDir = resolve(dir);
+  if (process.platform === "darwin") {
+    const home = process.env.HOME;
+    if (!home) throw Error("缺少 HOME 环境变量，无法配置 macOS 登录调度");
+    const label = `com.beimohai.${channel === "prod" ? "anilink" : "anilink-lab"}.downloads`;
+    const agentsDir = join(home, "Library", "LaunchAgents");
+    const plistPath = join(agentsDir, `${label}.plist`);
+    if (existsSync(plistPath)) {
+      const existing = readFileSync(plistPath, "utf8");
+      const m = existing.match(
+        /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/,
+      );
+      if (m && resolve(m[1]) !== resolvedDir)
+        throw Error("检测到其他仓库或外部登录任务，未改动");
+      if (!enabled) {
+        spawnSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
+        unlinkSync(plistPath);
+        return;
+      }
+    }
+    if (!enabled) return;
+    const plan = planLogin(resolvedDir, s, feeds, channel, "darwin");
+    if (!existsSync(s.qbExe) || binaryDigest(plan.target) !== hash)
+      throw Error("下载器不存在或引擎版本不匹配");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(plistPath, renderLaunchAgentPlist(label, plan), "utf8");
+    spawnSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
+    spawnSync("launchctl", ["load", "-w", plistPath], { stdio: "ignore" });
+    return;
+  }
+  if (process.platform === "linux") {
+    const configHome =
+      process.env.XDG_CONFIG_HOME ||
+      (process.env.HOME ? join(process.env.HOME, ".config") : "");
+    if (!configHome) throw Error("缺少配置目录环境变量，无法配置 Linux 登录调度");
+    const autostartDir = join(configHome, "autostart");
+    const desktopPath = join(
+      autostartDir,
+      `${channel === "prod" ? "anilink" : "anilink-lab"}-downloads.desktop`,
+    );
+    if (existsSync(desktopPath)) {
+      const existing = readFileSync(desktopPath, "utf8");
+      const owner =
+        existing.match(/^X-AniLink-Vault=(.+)$/m)?.[1] ||
+        existing.match(/^Path=(.+)$/m)?.[1];
+      if (owner && resolve(owner.trim()) !== resolvedDir)
+        throw Error("检测到其他仓库或外部登录任务，未改动");
+      if (!enabled) {
+        unlinkSync(desktopPath);
+        return;
+      }
+    }
+    if (!enabled) return;
+    const plan = planLogin(resolvedDir, s, feeds, channel, "linux");
+    if (!existsSync(s.qbExe) || binaryDigest(plan.target) !== hash)
+      throw Error("下载器不存在或引擎版本不匹配");
+    mkdirSync(autostartDir, { recursive: true });
+    writeFileSync(desktopPath, renderDesktopEntry(plan), "utf8");
+    return;
+  }
   if (process.platform !== "win32" || !process.env.APPDATA)
-    throw Error("仅支持 Windows 登录调度");
+    throw Error("当前系统不支持登录调度");
   const prefix = channel === "prod" ? "AniLink" : "AniLinkLab";
   const shortcut = prefix + "-downloads.lnk";
   const file = join(
@@ -113,7 +254,7 @@ export function configureLogin(
       String(old.args || "").includes("download-scheduler.ps1") &&
       String(old.args || "")
         .toLowerCase()
-        .includes(resolve(dir).toLowerCase());
+        .includes(resolvedDir.toLowerCase());
     if (oldTarget !== expectedTarget && !isLegacyPs)
       throw Error("检测到其他仓库或外部登录任务，未改动");
     if (!enabled) {
@@ -122,7 +263,7 @@ export function configureLogin(
     }
   }
   if (!enabled) return;
-  const plan = planLogin(dir, s, feeds, channel);
+  const plan = planLogin(dir, s, feeds, channel, "win32");
   if (!existsSync(s.qbExe) || binaryDigest(plan.target) !== hash)
     throw Error("下载器不存在或引擎版本不匹配");
   if (
