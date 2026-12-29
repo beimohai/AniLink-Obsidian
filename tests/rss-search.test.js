@@ -69,3 +69,23 @@ test("missing candidate pages leave an empty search result rather than a connect
   const p = plugin({ 1: Error("请求失败 HTTP 404"), 2: page(123) });
   assert.equal((await p.findSources({ id: 552589 }, "迦楠")).length, 0);
 });
+
+ test("Mikan API verifies the subject and uses all official groups", async () => {
+   const p = plugin({});
+   p.http = { request: async url => ({text: JSON.stringify(url.includes("search?") ?
+     {items:[{bangumiId:10},{bangumiId:11}]} :
+     {id:Number(url.split("/").pop()),bangumiUrl:"https://bgm.tv/subject/"+(url.endsWith("10")?1:2),subtitleGroups:[{id:3,name:"A"},{id:4,name:"B"}]})}) };
+   const [source] = await p.findSources({id:2},"乱马");
+   assert.equal(source.id,"11");
+   assert.equal(source.groups.length,2);
+   assert.equal(source.groups[1].feed,"https://mikanani.me/RSS/Bangumi?bangumiId=11&subgroupid=4");
+ });
+ test("unclassified Spirit Circle offers separate exact title search feeds",async()=>{
+   const p=plugin({});
+   const titles=["【喵萌奶茶屋】★01月新番★[魂环 / Spirit Circle][07]","[SweetSub][魂环][01]","[SweetSub][魂环][02]","[天月搬运组] 魂环 / Spirit Circle - 01~07","[Other][魂环 第二季][01]"];
+   p.http={request:async()=>({text:JSON.stringify({items:titles.map(title=>({title,bangumiId:0}))})})};
+   const [source]=await p.findSources({id:718694,title:"魂环"},"魂环");
+   assert.equal(source.groups.length,3);
+   assert.ok(source.groups.every(g=>g.searchOnly && new URL(g.feed).searchParams.get("searchstr")==="魂环 "+g.name));
+   assert.equal((await p.findSources({id:42,title:"魂环 第二季"},"魂环")).length,0);
+ });

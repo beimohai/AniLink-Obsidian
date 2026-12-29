@@ -19,7 +19,7 @@
 type Show = AniLinkData.Show;
 type Episode = AniLinkData.Episode;
 type Article = AniLinkData.Article;
-type Group = { name: string; feed: string };
+type Group = { searchOnly?: boolean; name: string; feed: string };
 type Stats = { number: number; date: number; label: string };
 type Ranked = Stats & { group: Group; articles: Article[] | null };
 type Releases = Map<string, Map<number, boolean>>;
@@ -271,7 +271,7 @@ export function groupRow(
   format: string,
 ) {
   const row = output.createDiv("al-result al-group-row");
-  row.createEl("strong", { text: group.name });
+  row.createEl("strong", { text: group.name + (group.searchOnly ? " · 搜索源" : "") });
   row.createSpan({
     cls: "al-group-episode",
     text: number && single ? label : number ? `第 ${number} 集` : "—",
