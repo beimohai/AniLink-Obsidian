@@ -99,7 +99,7 @@ test("isolated cover requests are shared and reject non-image responses", async 
     };
   };
   AniLink.prototype.loadCoverImage = vm.runInNewContext(
-    shelfSource + fs.readFileSync("src/display-metadata.js", "utf8")+";loadShelfCover",
+    shelfSource + ";loadShelfCover",
     {
       AniLink,
       Dashboard,

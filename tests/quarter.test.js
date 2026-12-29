@@ -31,21 +31,28 @@ test("verified Bilibili translation matches the correct cour and rejects other s
   assert.equal(C.biliTitleMatches({ ...show, id: 501796, title: "魔法姐妹露露特莉莉", name: "魔法の姉妹ルルットリリィ" }, "『魔法的姐妹露露和莉莉 第二季』第5话"), false);
 });
 test("optional danmaku failure still launches local media", async () => {
-  const source = fs.readFileSync("src/ux.js", "utf8");
-  const start = source.indexOf("function danmakuOptions(");
-  const end = source.indexOf("AniLink.prototype.suspendSearch", start);
+  const appSource = require("./app-source.cjs");
   let launched = 0;
   let playbackXml;
   const Plugin = function () {};
-  const danmakuOptions = vm.runInNewContext(source.slice(start, end) + "\ndanmakuOptions", {
-    AniLink: Plugin,
-    C,
-    fs: { access: async () => {} },
-    pairedDanmakuPaths: async (file) => [file.path + ".anilink.xml"],
-    launchLocalMedia: async (show, episode, file, showNotice, xml) => { launched++; playbackXml = xml; },
-  });
+  const { danmakuOptions } = appSource.loadFns(["danmakuOptions"], { C });
+  appSource.attach(
+    "AniLink",
+    ["__settingsPlay"],
+    {
+      AniLink: Plugin,
+      C,
+      document: { querySelector: () => null, querySelectorAll: () => [] },
+      fs: { access: async () => {} },
+      pairedDanmakuPaths: async (file) => [file.path + ".anilink.xml"],
+      launchLocalMedia: async (show, episode, file, showNotice, xml) => { launched++; playbackXml = xml; },
+      danmakuOptions,
+    },
+  );
+  Plugin.prototype.play = Plugin.prototype.__settingsPlay;
   const p = new Plugin();
   p.state = C.defaults();
+  p.notify = () => ({ setMessage() {}, hide() {} });
   p.localDanmakuTarget = (file) => file.path + ".anilink.xml";
   let refreshes = 0;
   p.prepareUploaderDanmaku = async () => { refreshes++; throw Error("没有匹配来源"); };
@@ -1500,11 +1507,8 @@ test("exit synchronization can drain the queue after normal background work is d
 });
 
 test("danmaku merge replaces shifted duplicates and recalibrates saved-only entries", () => {
-  const source = fs.readFileSync("src/ux.js", "utf8");
-  const api = vm.runInNewContext(
-    source.slice(source.indexOf("function alignDanmakuNode"), source.indexOf("AniLink.prototype.prepareUploaderDanmaku =")) +
-    "\n({alignDanmakuNode, mergeDanmakuNodes})",
-  );
+  const appSource = require("./app-source.cjs");
+  const api = appSource.loadFns(["alignDanmakuNode", "mergeDanmakuNodes"]);
   const node = (time, id) => {
     const attrs = new Map([["p", [time, 1, 25, 0, 1, 0, "user", id].join(",")]]);
     return { textContent: "same text", getAttribute: (key) => attrs.get(key) ?? null, setAttribute: (key, value) => attrs.set(key, value) };

@@ -23,10 +23,9 @@ const test = require('node:test');
 const cp = require('node:child_process');
 test('bundled audio helper is byte-identical to the maintained Python source', () => {
  const source = fs.readFileSync('main.js', 'utf8');
- const line = source.split('\n').find(line => line.startsWith('AniLink.prototype.bundledAudioScript = '));
- const sandbox = { AniLink: function(){} };
- vm.runInNewContext(line, sandbox);
- assert.equal(sandbox.AniLink.prototype.bundledAudioScript, fs.readFileSync('scripts/align-audio.py','utf8').replace(/\r\n?/g,'\n'));
+ const match = source.match(/get bundledAudioScript\(\) \{ return (".*?"); \}/);
+ assert.ok(match, 'missing bundledAudioScript getter');
+ assert.equal(JSON.parse(match[1]), fs.readFileSync('scripts/align-audio.py','utf8').replace(/\r\n?/g,'\n'));
  assert.doesNotMatch(source, /\.plugins\.(?:disablePlugin|enablePlugin)\(/);
 });
 test('repeated build produces identical bytes', () => {
@@ -75,12 +74,12 @@ test("Bilibili uploader entry accepts links and UID labels without coercing digi
 
 test('standard release embeds both maintained Windows scheduler scripts', () => {
  const source = fs.readFileSync('main.js', 'utf8');
- const line = source.split('\n').find(line => line.startsWith('AniLink.prototype.bundledSchedulerScripts = '));
- const sandbox = { AniLink: function(){} };
- vm.runInNewContext(line, sandbox);
- for (const [name, content] of Object.entries(sandbox.AniLink.prototype.bundledSchedulerScripts))
+ const match = source.match(/get bundledSchedulerScripts\(\) \{ return (\{.*?\}); \}/);
+ assert.ok(match, 'missing bundledSchedulerScripts getter');
+ const scripts = JSON.parse(match[1]);
+ for (const [name, content] of Object.entries(scripts))
    assert.equal(content, fs.readFileSync('scripts/' + name, 'utf8').replace(/\r\n?/g, '\n'));
- assert.equal(Object.keys(sandbox.AniLink.prototype.bundledSchedulerScripts).length, 2);
+ assert.equal(Object.keys(scripts).length, 2);
 });
 
 test('sponsorship and feedback artwork is bundled from the repository assets', () => {
@@ -101,15 +100,15 @@ test('build output is identical with LF and CRLF source inputs', (t) => {
   assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep + 'anilink-repro-'));
   fs.rmSync(root, { recursive: true, force: true });
  });
- for (const name of ['src', 'scripts', 'assets','v2']) fs.cpSync(name, path.join(root, name), { recursive: true });
+ for (const name of ['src', 'scripts', 'assets']) fs.cpSync(name, path.join(root, name), { recursive: true });
  for (const name of ['build.js', 'core.js', 'package.json']) fs.copyFileSync(name, path.join(root, name));
- for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','v2/shared.ts']) {
+ for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','src/shared.ts']) {
   const file = path.join(root, name);
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\r\n?/g, '\n'));
  }
  cp.execFileSync(process.execPath, ['build.js'], { cwd: root, env: {...process.env,NODE_PATH:path.resolve('node_modules')} });
  const lf = fs.readFileSync(path.join(root, 'main.js'));
- for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','v2/shared.ts']) {
+ for (const name of ['assets/branding/anilink-icon-white.svg', 'scripts/focus-player.ps1','src/shared.ts']) {
   const file = path.join(root, name);
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/\n/g, '\r\n'));
  }
@@ -119,8 +118,8 @@ test('build output is identical with LF and CRLF source inputs', (t) => {
 });
 
 test('downloader launch remains visible and scheduler recovers abandoned ownership', () => {
- const ux = fs.readFileSync('src/ux.js', 'utf8');
- const open = ux.slice(ux.indexOf('AniLink.prototype.openDownloader ='), ux.indexOf('AniLink.prototype.prepareSchedulerScripts ='));
+ const appSource = require('./app-source.cjs');
+ const open = appSource.methodSource('AniLink', 'openDownloader');
  assert.match(open, /windowsHide: false/);
  const scheduler = fs.readFileSync('scripts/download-scheduler.ps1', 'utf8');
  assert.match(scheduler, /Start-Process -FilePath \$config.exe -ArgumentList \$args -WindowStyle Minimized/);

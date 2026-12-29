@@ -1,18 +1,18 @@
-import { resources, upgrade, followPlan, diagnoseFollowPlan } from "./mikan";
-import { planLogin } from "./login";
-import { exchange, merge as mergeDevices, redactSecrets } from "./device";
-import { validateSetting } from "./controls";
-import { ShelfStore, type VaultDocument } from "./store";
-import { Lane } from "./scheduler";
-import { mediaOperation } from "./media";
-import { bindingState, mergeBindings, readBindings } from "./bindings";
-import { queue, progress, flush, sandbox, restore } from "./sync";
-import { Library, label, undo } from "./domain";
+import { resources, upgrade, followPlan, diagnoseFollowPlan } from "../src/mikan";
+import { planLogin } from "../src/login";
+import { exchange, merge as mergeDevices, redactSecrets } from "../src/device";
+import { validateSetting } from "../src/controls";
+import { ShelfStore, type VaultDocument } from "../src/store";
+import { Lane } from "../src/scheduler";
+import { mediaOperation } from "../src/media";
+import { bindingState, mergeBindings, readBindings } from "../src/bindings";
+import { queue, progress, flush, sandbox, restore } from "../src/sync";
+import { Library, label, undo } from "../src/domain";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { Engine } from "./engine";
-import { mark, ingest, Show } from "./domain";
+import { Engine } from "../src/engine";
+import { mark, ingest, Show } from "../src/domain";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
@@ -889,7 +889,7 @@ test().finally(async () => {
   rmSync(root, { recursive: true, force: true, maxRetries: 4 });
 });
 
-import { subjectUrl, retryUrl } from "./navigation";
+import { subjectUrl, retryUrl } from "../src/navigation";
 assert.equal(
   retryUrl("https://bgm.lat/subject/665390#x"),
   "https://bgm.tv/subject/665390#x",

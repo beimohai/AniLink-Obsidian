@@ -23,11 +23,9 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 test("RSS auto refresh refreshes only active AniLink feeds", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  const source = fs.readFileSync(require.resolve("../src/preferences-runtime.js"), "utf8");
-  const start = source.indexOf("AniLink.prototype.refreshRssSubscriptions =");
-  const end = source.indexOf("AniLink.prototype.focusLocalPlayer =", start);
-  vm.runInNewContext(source.slice(start, end), { AniLink, C });
+  appSource.attach("AniLink", ["refreshRssSubscriptions", "refreshActiveFeeds"], { AniLink, C });
   const p = new AniLink();
   p.state = { shows: [{ id: 1, subscription: { enabled: true, feed: "https://example.test/feed" } }, { id: 2, subscription: { enabled: false, feed: "https://example.test/paused" } }] };
   const calls = [];
@@ -38,13 +36,11 @@ test("RSS auto refresh refreshes only active AniLink feeds", async () => {
 });
 
 test("opening the downloader waits for Web UI and refreshes subscriptions even with polling disabled", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  const source = fs.readFileSync(require.resolve("../src/ux.js"), "utf8");
-  const start = source.indexOf("AniLink.prototype.openDownloader =");
-  const end = source.indexOf("AniLink.prototype.prepareSchedulerScripts =", start);
   let spawned = false, probes = 0;
   const events = [];
-  vm.runInNewContext(source.slice(start, end), {
+  appSource.attach("AniLink", ["openDownloader", "waitForDownloader"], {
     AniLink, fs: { access: async () => {} }, process: { platform: "win32" },
     window: { setTimeout: (callback) => queueMicrotask(callback) },
     execFile: () => {
@@ -74,9 +70,10 @@ test("opening the downloader waits for Web UI and refreshes subscriptions even w
 });
 
 test("enabled Obsidian startup refreshes RSS after downloader readiness with polling disabled", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink { async onload() {} }
-  const source = fs.readFileSync(require.resolve("../src/preferences-runtime.js"), "utf8");
-  vm.runInNewContext(source.slice(source.indexOf("const schedulerUpgradeOnload =")), { AniLink, process: { platform: "linux" } });
+  const schedulerUpgradeOnload = AniLink.prototype.onload;
+  appSource.attach("AniLink", ["onload"], { AniLink, process: { platform: "linux" }, schedulerUpgradeOnload });
   const p = new AniLink(), work = [], events = [];
   p.state = { settings: { downloaderOnStartup: true, autoRefresh: false } };
   p.notify = () => {};
@@ -195,8 +192,9 @@ test("Bangumi mirror routes API calls and retains authentication", async () => {
 });
 
 test("AniClip applies timed video cuts only to the verified episode CID", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  vm.runInNewContext(fs.readFileSync(require.resolve("../src/aniclip.js"), "utf8"), { AniLink, C });
+  appSource.attach("AniLink", ["officialCuts"], { AniLink, C });
   const plugin = new AniLink();
   const cut = { type: "v_l", ss: "22:55", t: "00:03", source: "https://b23.tv/ep674238" };
   plugin.http = { json: async (url) => url.includes("timeline/")
@@ -271,9 +269,10 @@ test("RSS rules match the same bilingual and raw releases selected in source sea
 });
 
 test("upgrade rules exclude older unwatched versions and leave watched episodes untouched", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink { async installSubscription() {} }
-  const source = fs.readFileSync(require.resolve("../src/preferences-runtime.js"), "utf8");
-  vm.runInNewContext(source.slice(source.indexOf("const settingsInstallSubscription ="), source.indexOf("const revisionRefresh =")), { AniLink, C });
+  const settingsInstallSubscription = AniLink.prototype.installSubscription;
+  appSource.attach("AniLink", ["installSubscription", "prepareRevisions"], { AniLink, C, settingsInstallSubscription });
   const p = new AniLink();
   p.state = { settings: { rssUpgradeUnwatched: true } };
   const show = C.newShow({ id: 1, name: "Show", eps: 2 }, [{ id: 10, sort: 1, type: 0 }, { id: 20, sort: 2, type: 0 }]);
@@ -296,13 +295,14 @@ test("upgrade rules exclude older unwatched versions and leave watched episodes 
 
 
 test("existing library folders are reused and missing folders get portable names", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
   const path = require("node:path");
-  const source = fs.readFileSync(require.resolve("../src/preferences-runtime.js"), "utf8");
   let exists = true;
-  vm.runInNewContext(source.slice(source.indexOf("AniLink.prototype.showFolder =")), {
+  appSource.attach("AniLink", ["__libraryFolder"], {
     AniLink, C, path, URL, os: require("node:os"), fs: { stat: async () => { if (!exists) throw Error("ENOENT"); return { isDirectory: () => true }; } },
   });
+  AniLink.prototype.showFolder = AniLink.prototype.__libraryFolder;
   const p = new AniLink();
   const show = { id: 42, title: "Show: Name", subscription: {} };
   p.state = C.defaults();
@@ -318,12 +318,11 @@ test("existing library folders are reused and missing folders get portable names
 });
 
 test("RSS auto configuration uses configured downloader and keeps its existing download path", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  const source = fs.readFileSync(require.resolve("../src/integration.js"), "utf8");
-  const start = source.indexOf("AniLink.prototype.autoConfigure =");
   const path = require("node:path");
   const created = [];
-  vm.runInNewContext(source.slice(start), { AniLink, C, path, URL, process, require, fs: { mkdir: async (value) => created.push(value) } });
+  appSource.attach("AniLink", ["autoConfigure"], { AniLink, C, path, URL, process, require, fs: { mkdir: async (value) => created.push(value) } });
   const p = new AniLink();
   const root = path.resolve("configured-downloads");
   p.state = { settings: {} };
@@ -340,11 +339,10 @@ test("RSS auto configuration uses configured downloader and keeps its existing d
 });
 
 test("system proxy configuration covers RSS and torrent file requests", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  const source = fs.readFileSync(require.resolve("../src/integration.js"), "utf8");
-  const start = source.indexOf("AniLink.prototype.autoConfigure =");
   const path = require("node:path");
-  vm.runInNewContext(source.slice(start), {
+  appSource.attach("AniLink", ["autoConfigure"], {
     AniLink, C, path, URL, process: { platform: "win32" }, fs: { mkdir: async () => {} },
     execFile: (command, args, options, callback) => callback(null, "ProxyEnable REG_DWORD 0x1\nProxyServer REG_SZ 127.0.0.1:7890\n"),
   });

@@ -99,7 +99,7 @@ jobs:
               raise SystemExit("No platform engine hashes collected")
           env = dict(os.environ, ANILINK_ENGINE_HASHES=json.dumps(engine_hashes))
           subprocess.run(["node", "build.js"], check=True, env=env)
-          subprocess.run(["node", "v2/build.cjs", "--prod"], check=True, env=env)
+          subprocess.run(["node", "scripts/v2-build.cjs", "--prod"], check=True, env=env)
           for core in ("main.js", "manifest.json", "styles.css"):
               shutil.copy2(pathlib.Path("dist") / core, out / core)
           (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

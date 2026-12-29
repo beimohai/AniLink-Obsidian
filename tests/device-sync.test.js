@@ -19,7 +19,7 @@
 "use strict";
 const test = require("node:test"),
   assert = require("node:assert/strict"),
-  M = require("../src/sync-model"),
+  M = require("../scripts/load-device-model.cjs"),
   C = require("../core");
 const A = "a".repeat(32),
   B = "b".repeat(32);

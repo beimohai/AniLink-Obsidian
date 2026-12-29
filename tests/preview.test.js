@@ -31,7 +31,8 @@ function fixture() {
     setTimeout: (callback, delay) => { timers.set(++id, { callback, at: clock + delay }); return id; },
     clearTimeout: (key) => timers.delete(key),
   };
-  vm.runInNewContext(fs.readFileSync("src/preview.js", "utf8"), {
+  const appSource = require("./app-source.cjs");
+  appSource.attach("Dashboard", ["bindInformationPreview"], {
     Dashboard, window, C: { record: (state, message) => events.push(message) }, Notice: class {},
   });
   const guest = () => {

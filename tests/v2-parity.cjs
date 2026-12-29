@@ -36,7 +36,7 @@ const scope = (str) =>
 fs.mkdirSync("test-results", { recursive: true });
 fs.writeFileSync("test-results/lab-core.cjs", scope(read("core.js")));
 require("esbuild").buildSync({
-  entryPoints: ["v2/engine.ts"],
+  entryPoints: ["src/engine.ts"],
   platform: "node",
   bundle: true,
   outfile: "test-results/engine.cjs",
@@ -52,11 +52,13 @@ for (const name of ["quarter", "mobile", "mobile-capabilities"]) {
     .replaceAll('"../main"', '"../lab-dist/main.js"')
     .replaceAll("../core.js", "./lab-core.cjs")
     .replaceAll('"../core"', '"./lab-core.cjs"')
+    .replaceAll('"./app-source.cjs"', '"../tests/app-source.cjs"')
     .replaceAll("anilink-mobile-", "anilink-lab-mobile-");
   const file = "test-results/lab-" + name + ".test.cjs";
   fs.writeFileSync(
     file,
-    suite + (name === "quarter" ? "\n" + read("v2/batch.integration.cjs") : ""),
+    suite +
+      (name === "quarter" ? "\n" + read("tests/v2-batch.integration.cjs") : ""),
   );
   suites.push(file);
 }

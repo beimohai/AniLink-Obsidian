@@ -224,7 +224,7 @@ test('mobile identities and captured records are accepted by the merge model', a
   assert.match(plugin.mobileDeviceId, /^[a-f0-9]{32}$/);
   plugin.state.shows.push(C.newShow({ id: 15, name: 'Mobile' }));
   await plugin.persist();
-  const model = require('../src/sync-model');
+  const model = require("../scripts/load-device-model.cjs");
   assert.deepEqual(model.merge(plugin.saved.records), JSON.parse(JSON.stringify(plugin.saved.records)));
 });
 

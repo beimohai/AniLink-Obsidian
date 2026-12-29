@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node", "obsidian"]
   },
-  "include": ["*.ts", "../types/data.d.ts"]
+  "include": ["src/*.ts", "types/data.d.ts"]
 }

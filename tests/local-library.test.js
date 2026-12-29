@@ -23,12 +23,13 @@ const path=require('node:path');
 const os=require('node:os');
 const vm=require('node:vm');
 const C=require('../core');
+const appSource=require('./app-source.cjs');
 async function fixture(t) {
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'anilink-library-'));
  t.after(async()=>{assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep+'anilink-library-'));await fs.rm(root,{recursive:true,force:true});});
  class AniLink {}
  AniLink.prototype.showFolder=async(show,library)=>path.join(library,show.title);
- vm.runInNewContext(await fs.readFile('src/local-library.js','utf8'),{AniLink,C,fs,path,process,Notice:class{}});
+ appSource.attach('AniLink',['libraryRoots','libraryDirectories','attachLocalLibrary'],{AniLink,C,fs,path,process,Notice:class{}});
  const p=new AniLink();p.state=C.defaults();p.state.settings.libraryRoot=root;
  p.persist=async()=>{};p.redraw=()=>{};p.updateEpisodes=async()=>{};p.scanLocalVideos=async()=>{};
  return {p,root};

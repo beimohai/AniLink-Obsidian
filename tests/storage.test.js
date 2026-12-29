@@ -25,7 +25,7 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const vm = require("node:vm");
 const C = require("../core");
-const M = require("../src/sync-model");
+const M = require("../scripts/load-device-model.cjs");
 async function fixture(t, saved, legacy) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "anilink-storage-"));
   // Windows can briefly retain handles after the atomic identity-file rename.
@@ -77,7 +77,15 @@ async function fixture(t, saved, legacy) {
       },
     },
   };
-  vm.runInNewContext(await fs.readFile("src/device-sync.js", "utf8"), context);
+  const appSource = require("./app-source.cjs");
+  const deviceOnload = AniLink.prototype.onload;
+  appSource.attach(
+    "AniLink",
+    ["__settingsOnload", "onExternalSettingsChange"],
+    { ...context, DeviceModel: M, deviceOnload },
+    ["registerDeltaExchange"],
+  );
+  AniLink.prototype.onload = AniLink.prototype.__settingsOnload;
   const p = new AniLink();
   p.app = { vault: { adapter: { getBasePath: () => vault } } };
   p.manifest = { dir: ".obsidian/plugins/anilink" };

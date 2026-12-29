@@ -23,12 +23,11 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const C = require("../core");
 
+const appSource = require("./app-source.cjs");
 function plugin(pages) {
   class AniLink {}
-  const source = fs.readFileSync(require.resolve("../src/integration.js"), "utf8");
-  const start = source.indexOf("AniLink.prototype.findSources =");
-  const end = source.indexOf("AniLink.prototype.subscriptionModal =", start);
-  vm.runInNewContext(source.slice(start, end), { AniLink, C, URL });
+  appSource.attach("AniLink", ["__sourceSearchWithAliases"], { AniLink, C, URL });
+  AniLink.prototype.findSources = AniLink.prototype.__sourceSearchWithAliases;
   const p = new AniLink();
   p.state = C.defaults();
   p.mikanDocument = async (url) => {

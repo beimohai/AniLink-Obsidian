@@ -2,7 +2,7 @@ const ts = require("typescript"),
   fs = require("node:fs"),
   path = require("node:path"),
   crypto = require("node:crypto");
-const files = ["src", "v2", "scripts"].flatMap((dir) =>
+const files = ["src", "scripts"].flatMap((dir) =>
   fs
     .readdirSync(dir, { recursive: true })
     .filter((f) => /\.(?:js|cjs|ts)$/.test(f))

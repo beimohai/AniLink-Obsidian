@@ -3,7 +3,14 @@ const fs = require("node:fs"),
   path = require("node:path"),
   crypto = require("node:crypto"),
   assert = require("node:assert/strict");
-const { localSettings, vaultSettings } = require("../src/sync-model");
+const esbuild = require("esbuild");
+const deviceCode = esbuild.transformSync(
+  fs.readFileSync(path.join(__dirname, "../src/device.ts"), "utf8"),
+  { loader: "ts", format: "cjs", target: "node20", platform: "node" },
+).code;
+const deviceMod = { exports: {} };
+new Function("module", "exports", deviceCode)(deviceMod, deviceMod.exports);
+const { localSettings, vaultSettings } = deviceMod.exports;
 const digest = (b) => crypto.createHash("sha256").update(b).digest("hex");
 function convert(bytes) {
   const source = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));

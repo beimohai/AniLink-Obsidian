@@ -17,7 +17,7 @@
  */
 
 "use strict";
-// BEGIN GENERATED SHARED TS — edit v2/shared.ts and v2/clients.ts
+// BEGIN GENERATED SHARED TS — edit src/shared.ts and src/clients.ts
 function feedPath(show) {
   return `AniLink-${show.id}`;
 }

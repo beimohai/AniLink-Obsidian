@@ -10,7 +10,7 @@ const shelf = [
 ]
   .map((name) =>
     require("esbuild")
-      .transformSync(fs.readFileSync("v2/" + name + ".ts", "utf8"), {
+      .transformSync(fs.readFileSync("src/" + name + ".ts", "utf8"), {
         loader: "ts",
         target: "es2022",
         format: "esm",

@@ -50,17 +50,16 @@ const manifest = isProd
       isDesktopOnly: false,
     };
 fs.writeFileSync(dir + "/manifest.json", JSON.stringify(manifest, null, 2));
-const { createNamespace } = require("./namespace.cjs");
+const { createNamespace } = require("./v2-namespace.cjs");
 const { scope, legacy } = createNamespace(argChannel);
 fs.writeFileSync(
   dir + "/styles.css",
   scope(
     fs.readFileSync("styles.css", "utf8") +
       "\n" +
-      fs.readFileSync("v2/styles.css", "utf8"),
+      fs.readFileSync("src/styles-v2.css", "utf8"),
   ),
 );
-const compatibility = require("./classes.cjs")(legacy);
 const defines = {
   ENGINE_HASH: JSON.stringify(hash),
   ENGINE_HASHES: JSON.stringify(engineHashes),
@@ -78,7 +77,7 @@ const defines = {
 };
 async function build() {
   await esbuild.build({
-    entryPoints: ["v2/entry.cjs"],
+    entryPoints: ["src/entry.cjs"],
     platform: "node",
     format: "cjs",
     bundle: true,
@@ -97,7 +96,7 @@ async function build() {
           }));
           api.onLoad({ filter: /.*/, namespace: "compat" }, () => ({
             contents:
-              compatibility +
+              legacy +
               "\nmodule.exports={Base:module.exports,core:C,Connections,Dashboard,MobileDashboard};",
             loader: "js",
             resolveDir: process.cwd(),
@@ -108,7 +107,7 @@ async function build() {
   });
   if (!isProd) {
     esbuild.buildSync({
-      entryPoints: ["v2/test.ts"],
+      entryPoints: ["tests/v2-engine.test.ts"],
       external: ["electron"],
       platform: "node",
       bundle: true,

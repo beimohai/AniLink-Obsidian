@@ -27,11 +27,9 @@ const crypto = require("node:crypto");
 const C = require("../core");
 
 test("desktop remote scanning reconciles missing files without changing local media", async () => {
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  const source = fs.readFileSync("src/remote.js", "utf8");
-  const start = source.indexOf("AniLink.prototype.scanRemoteVideos =");
-  const end = source.indexOf("AniLink.prototype.cacheRemoteVideo =", start);
-  vm.runInNewContext(source.slice(start, end), { AniLink, C, path });
+  appSource.attach("AniLink", ["scanRemoteVideos"], { AniLink, C, path });
   const p = new AniLink();
   p.state = C.defaults();
   Object.assign(p.state.settings, { remoteEnabled: true, remoteDirectory: "/anime" });
@@ -70,8 +68,9 @@ function remoteCacheFixture(t, rows, files) {
     assert.ok(path.basename(root).startsWith("anilink-remote-xml-"));
     fs.rmSync(root, { recursive: true, force: true });
   });
+  const appSource = require("./app-source.cjs");
   class AniLink {}
-  vm.runInNewContext(fs.readFileSync("src/remote.js", "utf8"), { AniLink, C, fs: fs.promises, path, crypto });
+  appSource.attach("AniLink", ["scanRemoteVideos", "cacheRemoteVideo", "deleteRemoteMedia"], { AniLink, C, fs: fs.promises, path, crypto }, ["remoteDanmakuNames"]);
   const p = new AniLink();
   p.state = C.defaults();
   Object.assign(p.state.settings, { remoteAddress: "https://example.test/dav", remoteDirectory: "/anime" });
