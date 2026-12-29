@@ -4513,7 +4513,8 @@ AniLink.prototype.readDownloadFiles = async function () {
   const settings = this.state.settings;
   const shows = new Map(this.state.shows.filter((show) => !show.demo && show.status > 0)
     .map((show) => [C.feedPath(show), show]));
-  if (!settings.clearCompletedTasks && ![...shows.values()].some(
+  if (!shows.size) return;
+  if (!this.engine && !settings.clearCompletedTasks && ![...shows.values()].some(
     (show) => show.subscription.feed || allFiles(show).some((file) => file.hash && !file.localOnly),
   )) return;
 
@@ -4544,7 +4545,7 @@ AniLink.prototype.readDownloadFiles = async function () {
   }
   for (const task of tasks) {
     const show = shows.get(task.category);
-    const canClear = settings.clearCompletedTasks && !/checking|moving|allocating/i.test(task.state) &&
+    const canClear = !this.localAutoScan && settings.clearCompletedTasks && !/checking|moving|allocating/i.test(task.state) &&
       (task.progress >= 1 || (task.state === "missingFiles" && task.completion_on > 0));
     if (!show) continue;
     try {
@@ -4790,9 +4791,16 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
   if (!files.length) return;
   const rows = show.subscription?.feed ? await this.cachedArticles(show).catch(() => []) : [];
   const saved = new Set(Object.keys(show.torrentBindings || {}).filter(k => /^[a-f0-9]{40}:\d+$/.test(k)).map(k => k.split(":")[0]));
-  if (!rows.length && !saved.size) return;
+  const recorded = Object.entries(show.releaseBindings || {}).filter(([hash, record]) =>
+    /^[a-f0-9]{40}$/i.test(hash) && record?.id);
+  if (this.engine && show.id > 0) {
+    const receipts = await this.engine.call("subjectReceipts", {subject: show.id}).catch(() => []);
+    for (const [hash,id] of receipts) if (!Object.hasOwn(show.releaseBindings || {}, hash)) recorded.push([hash,{id}]);
+  }
+  if (!rows.length && !saved.size && !recorded.length) return;
   const { qbProfile, qbExe } = this.state.settings;
-  const root = path.join(qbProfile || path.join(path.dirname(qbExe),"profile"),"qBittorrent","data","BT_backup");
+  const roots = qbProfile ? [qbProfile] : [qbExe && path.join(path.dirname(qbExe),"profile"), process.env.LOCALAPPDATA];
+  const backups = roots.filter(Boolean).map(dir => path.join(dir,"qBittorrent","data","BT_backup"));
   const hashes = new Map();
   for (const row of rows) {
     const hash = C.rssTorrentHash(row.url) || C.rssTorrentHash(row.link);
@@ -4800,13 +4808,23 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
     const id = C.releaseEpisode(show,row);
     hashes.set(hash,hashes.has(hash) && hashes.get(hash) !== id ? null : id);
   }
+  for (const [hash, record] of recorded) {
+    const key = hash.toLowerCase();
+    if (!hashes.has(key)) hashes.set(key, record.id);
+    else if (hashes.get(key) !== record.id) hashes.set(key, null);
+  }
   for (const hash of saved) if (!hashes.has(hash)) hashes.set(hash,null);
   for (const [hash,id] of hashes) {
     const ep = id && show.episodes.find(e => e.id === id);
     if (this.disposed) return;
     if (!ep && !saved.has(hash)) continue;
     try {
-      const filename = path.join(root,hash+".torrent");
+      let filename;
+      for (const dir of backups) {
+        const candidate = path.join(dir,hash+".torrent");
+        if ((await fs.stat(candidate).catch(() => null))?.isFile()) { filename = candidate; break; }
+      }
+      if (!filename) continue;
       if ((await fs.stat(filename)).size > 16777216) continue;
       const meta = {};
       if (torrentHashes(await fs.readFile(filename),meta)[0] !== hash) continue;
@@ -4819,7 +4837,8 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
         /(?:TV|放送).*?(?:无修|無修|解除|uncensored)/i.test(row.title) && C.isSingleRelease(show,row.title,id));
       let joined;
       for (const entry of entries) {
-        if (allFiles(show).some(f => f.hash === hash && f.index === entry.index)) continue;
+        const prior = allFiles(show).filter(f => f.hash === hash && f.index === entry.index);
+        if (prior.length > 1 || prior.some(f => f.localExists !== false || f.remotePath || f.progress !== 1)) continue;
         const binding = show.torrentBindings?.[hash + ":" + entry.index];
         if (binding?.size && binding.size !== entry.size) continue;
         if (conflict && !binding) continue;
@@ -4869,7 +4888,10 @@ AniLink.prototype.restoreOfflineTasks = async function (show) {
         if (matches.length !== 1 || !show.unmatched.includes(file) || !show.episodes.includes(target) ||
             this.disposed || C.localMediaIdentity(await fs.stat(file.path)) !== file.localIdentity) continue;
         Object.assign(file,{hash,index:entry.index,size:entry.size,episodeId:target.id,localOnly:false});
-        target.files.push(file);
+        if (prior.length) {
+          if (!target.files.includes(prior[0]) || prior[0].localExists !== false) continue;
+          Object.assign(prior[0],file,{unavailable:false});
+        } else target.files.push(file);
         show.unmatched = show.unmatched.filter(f => f !== file);
         C.rememberMedia(show,file,target.id);
         if (ep && target === ep && (!meta.pack || variant)) C.rememberRelease(show,[hash],id,true);
@@ -5652,7 +5674,9 @@ AniLink.prototype.refreshMedia = async function () {
       ),
     ),
   );
-  await this.syncDownloadFiles();
+  try { await this.syncDownloadFiles(); }
+  catch (error) { C.record(this.state, "下载器同步失败，继续检查本地文件：" + error.message); }
+  if (this.disposed) return;
   const checked = await this.scanLocalVideos();
   for (const s of this.state.shows) {
     for (const e of s.episodes)
@@ -10115,9 +10139,14 @@ AniLink.prototype.refresh = function (manual) {
   return this.activeRefresh;
 };
 AniLink.prototype.runRefresh = async function (manual) {
-  await this.retryFeedRemovals();
-  const message = await revisionRefresh.call(this, manual);
-  await this.refreshMedia();
+  let message;
+  if (manual) await this.refreshMedia();
+  try {
+    await this.retryFeedRemovals();
+    message = await revisionRefresh.call(this, manual);
+  } finally {
+    if (!this.disposed && (!manual || this.state.shows.some(show => show.subscription?.enabled))) await this.refreshMedia();
+  }
   await this.refreshMappedDanmaku();
   await this.retryPendingCleanup();
   await this.retireRevisions();
@@ -10757,6 +10786,7 @@ AniLink.prototype.libraryRoots = function () {
   const settings = this.state.settings;
   const configured = [C.isLocalPath(settings.libraryRoot) ? settings.libraryRoot : settings.downloadRoot,
     ...(settings.multiLibraryEnabled && Array.isArray(settings.extraLibraryRoots) ? settings.extraLibraryRoots : [])];
+  configured.push(settings.downloadRoot);
   const roots = new Map();
   for (const value of configured) {
     if (typeof value !== "string" || !value.trim() || !C.isLocalPath(value.trim())) continue;
@@ -10769,6 +10799,11 @@ AniLink.prototype.libraryRoots = function () {
 AniLink.prototype.libraryDirectories = async function (show) {
   const roots = this.libraryRoots();
   const directories = new Set();
+  const saved = show.subscription?.savePath;
+  if (saved && C.isLocalPath(saved) && path.isAbsolute(saved) &&
+      !roots.some(root => C.mediaPathKey(root) === C.mediaPathKey(saved)) &&
+      path.resolve(saved) !== path.parse(saved).root)
+    directories.add(path.resolve(saved));
   if (roots.length) directories.add(await this.showFolder(show, roots[0]));
   for (const root of roots) {
     directories.add(path.join(root, C.folderName(show.title, show.id)));

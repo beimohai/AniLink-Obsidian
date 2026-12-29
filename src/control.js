@@ -270,7 +270,9 @@ AniLink.prototype.refreshMedia = async function () {
       ),
     ),
   );
-  await this.syncDownloadFiles();
+  try { await this.syncDownloadFiles(); }
+  catch (error) { C.record(this.state, "下载器同步失败，继续检查本地文件：" + error.message); }
+  if (this.disposed) return;
   const checked = await this.scanLocalVideos();
   for (const s of this.state.shows) {
     for (const e of s.episodes)

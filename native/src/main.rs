@@ -371,7 +371,9 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
 }
 fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     match q["op"].as_str().unwrap_or("") {
-        "planFeed" | "receipt" | "coordinates" | "media" => desktop::handle(db, root, &q),
+        "subjectReceipts" | "planFeed" | "receipt" | "coordinates" | "media" => {
+            desktop::handle(db, root, &q)
+        }
         "shelfRead" | "shelfCommit" => library::handle(db, &q),
         "scan" => refresh(db, root),
         "follow" => mikan::follow(db, &q),

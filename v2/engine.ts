@@ -52,6 +52,7 @@ type Operations = {
     { subject: number; rows: { resource: string; episode: number }[] },
     { index: number; changed: boolean }[],
   ];
+  subjectReceipts: [{ subject: number }, [string, number][]];
   receipt: [
     {
       subject: number;

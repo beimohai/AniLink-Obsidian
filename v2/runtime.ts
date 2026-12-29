@@ -756,18 +756,21 @@ class Desktop extends (Base as new (
       callback: () => this.open(),
     });
     if (this.engine) {
-      this.app.workspace.onLayoutReady(() => {
-        if (!this.disposed)
-          void this.reconcile().catch((e) => console.warn("AniLink Lab", e));
-      });
       const visiblePoll = () => {
         if (
-          !this.disposed &&
-          !document.hidden &&
-          this.app.workspace.getLeavesOfType(view).length
+          this.disposed ||
+          document.hidden ||
+          !this.app.workspace.getLeavesOfType(view).length
         )
-          this.reconcile().catch((e) => console.warn("AniLink Lab", e));
+          return;
+        void this.checkLocalMedia().catch((e) =>
+          console.warn("AniLink Lab 本地刷新", e),
+        );
       };
+      this.app.workspace.onLayoutReady(visiblePoll);
+      this.registerEvent(
+        this.app.workspace.on("active-leaf-change", visiblePoll),
+      );
       document.addEventListener("visibilitychange", visiblePoll);
       this.register(() =>
         document.removeEventListener("visibilitychange", visiblePoll),
@@ -775,15 +778,64 @@ class Desktop extends (Base as new (
       this.registerInterval(window.setInterval(visiblePoll, 5000));
     }
   }
+  private mediaPass?: Promise<void>;
+  private nextLocalCheck = 0;
+  private pendingLocalSave = false;
+  localAutoScan = false;
+  private mediaSnapshot() {
+    return JSON.stringify(
+      this.state.shows.map((s) => [
+        s.id,
+        s.unmatched,
+        s.torrentBindings,
+        s.releaseBindings,
+        s.episodes.filter((e) => e.files?.length).map((e) => [e.id, e.files]),
+      ]),
+    );
+  }
+  async checkLocalMedia() {
+    if (this.disposed || this.mediaPass || this.state.settings.remoteEnabled)
+      return;
+    if (Date.now() < this.nextLocalCheck) return this.reconcile();
+    this.nextLocalCheck = Date.now() + 15000;
+    return this.startMediaPass(true);
+  }
   async refreshMedia() {
-    await super.refreshMedia();
-    if (!this.engine || this.disposed) return;
-    try {
-      await this.engine.call("scan", {});
-      await this.reconcile(true);
-    } catch (error) {
-      console.warn("AniLink Lab 索引不可用", error);
-    }
+    while (this.mediaPass) await this.mediaPass.catch(() => {});
+    if (!this.disposed) await this.startMediaPass(false);
+  }
+  private startMediaPass(automatic: boolean) {
+    this.localAutoScan = automatic;
+    const run = Promise.resolve()
+      .then(async () => {
+        const before = this.mediaSnapshot();
+        try {
+          await super.refreshMedia();
+        } finally {
+          if (!this.disposed) {
+            if (this.engine) {
+              try {
+                if (!automatic) await this.engine.call("scan", {});
+                await this.reconcile(!automatic);
+              } catch (error) {
+                console.warn("AniLink Lab 索引不可用", error);
+              }
+            }
+            this.pendingLocalSave ||= before !== this.mediaSnapshot();
+            if (this.pendingLocalSave && !this.disposed) {
+              await this.persist();
+              this.pendingLocalSave = false;
+              if (!this.disposed) this.redraw(true);
+            }
+          }
+        }
+      })
+      .finally(() => {
+        this.localAutoScan = false;
+        this.mediaPass = undefined;
+      });
+    this.mediaPass = run;
+    return run;
   }
   reconcile(force = false) {
     if (force) this.rescanRequested = true;

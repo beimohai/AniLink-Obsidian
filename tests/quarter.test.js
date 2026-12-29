@@ -194,6 +194,7 @@ function plugin(http, Notice = class {}, Modal = class {}) {
           ? { shell: {} }
           : require(id),
     module: { exports: {} },
+    process: { platform: process.platform, env: {} },
     console,
     window: { setTimeout, clearTimeout, setInterval, clearInterval },
     setTimeout,
@@ -1067,6 +1068,8 @@ test("manual download sends the episode already selected by the caller as a qBit
   const h = harness(), p = plugin(h.http), show = fixture();
   let reserved = false;
   if (p.reserveRelease) p.engine = { async call(op, args) {
+    if (op === "scan") return {};
+    if (op === "bindingsSince") return {revision:0,rows:[]};
     assert.equal(op, "receipt");
     if (args.strict) {
       assert.equal(args.subject, 42);

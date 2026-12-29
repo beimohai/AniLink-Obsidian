@@ -214,6 +214,15 @@ fn media(root: &Path, q: &Value) -> R<Value> {
 }
 pub fn handle(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
     match q["op"].as_str() {
+        Some("subjectReceipts") => {
+            let mut stmt=db.prepare_cached("SELECT hash,episode FROM task_receipts WHERE subject=? AND episode>0 AND length(hash)=40")?;
+            let rows = stmt
+                .query_map([id(&q["subject"])?], |r| {
+                    Ok(json!([r.get::<_, String>(0)?, r.get::<_, i64>(1)?]))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Array(rows))
+        }
         Some("planFeed") => plan(db, q),
         Some("coordinates") => coordinates(db, q),
         Some("receipt") => receipt(db, q),

@@ -208,6 +208,9 @@ async function test() {
     engine.call("receipt", { ...receipt, episode: 777, strict: true }),
     /conflicting/,
   );
+  assert.deepEqual(await engine.call("subjectReceipts", { subject: 1 }), [
+    ["d".repeat(40), 100],
+  ]);
   assert.equal((await engine.call("receipt", receipt))?.episode, 100);
   await assert.rejects(
     engine.call("receipt", {

@@ -447,9 +447,14 @@ AniLink.prototype.refresh = function (manual) {
   return this.activeRefresh;
 };
 AniLink.prototype.runRefresh = async function (manual) {
-  await this.retryFeedRemovals();
-  const message = await revisionRefresh.call(this, manual);
-  await this.refreshMedia();
+  let message;
+  if (manual) await this.refreshMedia();
+  try {
+    await this.retryFeedRemovals();
+    message = await revisionRefresh.call(this, manual);
+  } finally {
+    if (!this.disposed && (!manual || this.state.shows.some(show => show.subscription?.enabled))) await this.refreshMedia();
+  }
   await this.refreshMappedDanmaku();
   await this.retryPendingCleanup();
   await this.retireRevisions();

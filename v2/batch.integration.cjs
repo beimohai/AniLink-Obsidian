@@ -365,3 +365,80 @@ test("desktop progress action requests incremental repaint", async () => {
   await p.run(async () => {}, false, true);
   assert.deepEqual(draws, [true]);
 });
+
+test("automatic local refresh recovers renamed files from recorded task without RSS or downloader", async (t) => {
+  const path = require("node:path"),
+    crypto = require("node:crypto");
+  const root = fs.mkdtempSync(
+    path.join(require("node:os").tmpdir(), "anilink-refresh-"),
+  );
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = path.join(root, "qBittorrent", "data", "BT_backup"),
+    folder = path.join(root, "custom", "nested");
+  fs.mkdirSync(base, { recursive: true });
+  fs.mkdirSync(folder, { recursive: true });
+  const sha = (v) => crypto.createHash("sha1").update(v).digest();
+  const info = Buffer.concat([
+    Buffer.from("d6:lengthi5e4:name5:x.mkv12:piece lengthi3e6:pieces40:"),
+    sha("abc"),
+    sha("de"),
+    Buffer.from("e"),
+  ]);
+  const hash = sha(info).toString("hex");
+  fs.writeFileSync(
+    path.join(base, hash + ".torrent"),
+    Buffer.concat([Buffer.from("d4:info"), info, Buffer.from("e")]),
+  );
+  const p = plugin(harness().http),
+    s = fixture();
+  delete p.scanLocalVideos;
+  p.dir = root;
+  s.status = 3;
+  s.subscription = {
+    enabled: false,
+    feed: "",
+    savePath: path.join(root, "custom"),
+  };
+  s.releaseBindings = { [hash]: { id: 104, single: true } };
+  p.state.shows = [s];
+  Object.assign(p.state.settings, {
+    autoRefresh: false,
+    qbProfile: root,
+    libraryRoot: path.join(root, "library"),
+    downloadRoot: path.join(root, "downloads"),
+  });
+  let writes = 0,
+    paints = 0;
+  p.persist = async () => {
+    writes++;
+  };
+  p.redraw = () => {
+    paints++;
+  };
+  p.syncDownloadFiles = async () => {
+    throw Error("offline");
+  };
+  p.ensureDownloader = () => assert.fail("must not launch");
+  fs.writeFileSync(path.join(folder, "Show - 05.mkv"), "xxxxx");
+  fs.writeFileSync(path.join(folder, "random.mkv"), "abcde");
+  await p.checkLocalMedia();
+  const f = s.episodes.find((e) => e.id === 104).files[0];
+  assert.equal(f?.name, "random.mkv");
+  assert.equal(f.localExists, true);
+  assert.equal(f.progress, 1);
+  assert.ok(writes && paints);
+  assert.equal(s.unmatched.length, 1);
+  fs.unlinkSync(f.path);
+  await p.refreshMedia();
+  assert.equal(f.localExists, false);
+  fs.writeFileSync(f.path, "xxxxx");
+  await p.refreshMedia();
+  assert.equal(f.localExists, false);
+  fs.writeFileSync(f.path, "abcde");
+  await p.refreshMedia();
+  assert.equal(f.localExists, true);
+  assert.equal(s.episodes.find((e) => e.id === 104).files.length, 1);
+  const unchanged = writes;
+  await p.refreshMedia();
+  assert.equal(writes, unchanged);
+});
