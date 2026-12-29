@@ -82,9 +82,9 @@ jobs:
           match = re.search(r"^## " + re.escape(version) + r" — \d{4}-\d{2}-\d{2}[ \t]*\n(.*?)(?=^## |\Z)", changelog, re.M | re.S)
           if not match:
               raise SystemExit("Missing changelog for " + version)
-          pathlib.Path("release-notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
           out = pathlib.Path("release-assets")
           out.mkdir(exist_ok=True)
+          (out / "release-notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
           platform_archives = []
           engine_hashes = {}
           for p in sorted(pathlib.Path("release-artifacts").rglob("anilink-*.tar.gz")):
@@ -144,9 +144,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: final-release-assets
-          path: |
-            release-assets/*
-            release-notes.md
+          path: release-assets/
           if-no-files-found: error
 
   verify-final-release:
@@ -169,16 +167,7 @@ jobs:
           path: final-assets
       - name: Unpack final platform bundle and run clean-vault smoke
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const { execFileSync } = require("node:child_process");
-            const manifest = JSON.parse(fs.readFileSync("final-assets/release-manifest.json", "utf8"));
-            const archive = `anilink-${manifest.version}-${process.platform}-${process.arch}.tar.gz`;
-            fs.rmSync("dist", { recursive: true, force: true });
-            fs.mkdirSync("dist", { recursive: true });
-            execFileSync("tar", ["-xzf", path.join("final-assets", archive), "-C", "dist"], { stdio: "inherit" });
-          '
+          node scripts/verify-release-bundle.cjs final-assets
           npm run v2:smoke
 
   publish-release:
