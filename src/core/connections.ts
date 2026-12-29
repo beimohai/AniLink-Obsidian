@@ -17,6 +17,7 @@
  */
 
 class Connections extends PluginSettingTab {
+    [key: string]: any;
     constructor(app, p) {
         super(app, p);
         this.p = p;
@@ -29,6 +30,9 @@ class Connections extends PluginSettingTab {
         el.addClass("al-plugin-settings", "al-settings-v2");
         const heading = (name) => new Setting(el).setName(name).setHeading().settingEl.addClass("al-settings-section-header");
         const save = async (key, value) => {
+            if (key === "bgmToken" && value !== s.bgmToken) {
+                p.onBgmTokenChanged?.(s.bgmToken, value);
+            }
             if (["bgmToken", "bgmMirror", "bgmMirrorApi", "bgmMirrorData"].includes(key))
                 p.queries?.clear();
             s[key] = value;
@@ -37,6 +41,12 @@ class Connections extends PluginSettingTab {
                 p.background("更新番剧数据源", () => p.refreshDisplayMetadata());
             if (key === "rssDefaultQuality" || key === "rssDefaultLanguage" || key === "rssDefaultExclude")
                 await p.applyRssDefaults();
+            if (key === "idleMinutes")
+                await p.armIdleShutdown?.();
+            if (key === "downloadRoot")
+                await p.rebindMediaRoot?.().catch(() => { void 0; });
+            if (["qbUrl", "qbExe", "qbProfile", "downloadRoot", "idleMinutes"].includes(key) && p.isLoginSchedulerEnabled?.())
+                await p.configureLoginScheduler?.(true, true).catch(() => { void 0; });
         };
         const { text, choice, toggle } = settingsControls(el, s, save, fn => p.run(fn));
         const picker = (row, getInput, directory) => sideAction(row, "选择路径", () => p.run(async () => {
@@ -134,9 +144,9 @@ class Connections extends PluginSettingTab {
             picker(root.row, root.input, true);
             text("空闲后退出（分钟）", "idleMinutes");
             const startupSetting = new Setting(el).setName("开机自动启动").addToggle((control) => {
-                const startup = path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "AniLink-downloads.lnk");
-                control.setValue(fsSync.existsSync(startup));
-                control.setDisabled(process.platform !== "win32");
+                const supported = ["win32", "darwin", "linux"].includes(process.platform);
+                control.setValue(supported && Boolean(p.isLoginSchedulerEnabled?.()));
+                control.setDisabled(!supported);
                 control.onChange((enabled) => p.run(() => p.configureLoginScheduler(enabled)));
             });
             const connectionSetting = new Setting(el).setName("检查连接").addButton((b) => b.setButtonText("检查连接").onClick(() => p.run(async () => {

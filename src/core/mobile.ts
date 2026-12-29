@@ -17,6 +17,7 @@
  */
 
 class MobileAniLink extends AniLink {
+    [key: string]: any;
     async onload() {
         this.document = await this.loadData();
         if (this.document?.storage === "vault" && !Array.isArray(this.document.state?.shows))
@@ -35,7 +36,7 @@ class MobileAniLink extends AniLink {
         this.mobileDeviceId = legacyDeviceId;
         if (!/^[a-f0-9]{32}$/.test(this.mobileDeviceId || "")) {
             this.mobileDeviceId = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-            for (const record of Object.values(this.document?.records || {}))
+            for (const record of Object.values(this.document?.records || {}) as any[])
                 if (record.device === legacyDeviceId)
                     record.device = this.mobileDeviceId;
         }
@@ -70,9 +71,20 @@ class MobileAniLink extends AniLink {
         this.notify("startup", "AniLink 已加载");
         const synchronize = () => this.background("Bangumi 自动同步", () => this.syncMobile());
         this.lastMobileSync = Date.now();
+        this.lastMobileSyncAttempt = Date.now();
+        this.mobileSyncFailures = 0;
         this.registerInterval(window.setInterval(() => {
+            if (this.disposed || !this.state.settings.bgmToken)
+                return;
             const minutes = Number(this.state.settings.bgmSyncMinutes);
-            if (minutes > 0 && Date.now() - this.lastMobileSync >= Math.max(1, minutes) * 60000)
+            if (!(minutes > 0))
+                return;
+            const intervalMs = Math.max(1, minutes) * 60000;
+            const backoffMs = this.mobileSyncFailures > 0
+                ? Math.min(30 * 60000, 60000 * 2 ** Math.min(this.mobileSyncFailures - 1, 5))
+                : 0;
+            const now = Date.now();
+            if (now - this.lastMobileSync >= intervalMs && now - this.lastMobileSyncAttempt >= backoffMs)
                 synchronize();
         }, 30000));
         if (this.state.settings.bgmToken && this.state.settings.bgmSyncStartup !== false)
@@ -176,14 +188,24 @@ class MobileAniLink extends AniLink {
         C.applyMobileProgress(this.state, show, progress);
     }
     async syncMobile() {
+        if (!this.state.settings.bgmToken)
+            return;
         if (this.mobileSyncTask)
             return this.mobileSyncTask;
+        this.lastMobileSyncAttempt = Date.now();
         this.mobileSyncTask = (async () => {
-            await this.pullAccount();
-            await this.sync();
-            this.lastMobileSync = Date.now();
-            await this.persist();
-            this.redraw();
+            try {
+                await this.pullAccount();
+                await this.sync();
+                this.lastMobileSync = Date.now();
+                this.mobileSyncFailures = 0;
+                await this.persist();
+                this.redraw();
+            }
+            catch (error) {
+                this.mobileSyncFailures = (this.mobileSyncFailures || 0) + 1;
+                throw error;
+            }
         })().finally(() => { this.mobileSyncTask = null; });
         return this.mobileSyncTask;
     }
@@ -295,7 +317,7 @@ class MobileAniLink extends AniLink {
         const url = this.mobileRemoteUrl(settings, directory);
         if (!url.pathname.endsWith("/"))
             url.pathname += "/";
-        const headers = { Depth: "1", "Content-Type": "application/xml" };
+        const headers: Record<string, string> = { Depth: "1", "Content-Type": "application/xml" };
         if (settings.remoteUser || settings.remotePassword) {
             const bytes = new TextEncoder().encode((settings.remoteUser || "") + ":" + (settings.remotePassword || ""));
             headers.Authorization = "Basic " + btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
@@ -410,6 +432,7 @@ class MobileAniLink extends AniLink {
     }
 }
 class MobileDashboard extends Dashboard {
+    [key: string]: any;
     withMobileFiles(shows, render) {
         const saved = [];
         for (const show of shows)

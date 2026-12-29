@@ -45,21 +45,45 @@ export function episodeRanges(values: number[]) {
 export function episodeDownloadTag(showId: number, episodeId: number) {
   return `AniLink-${showId}-Episode-${episodeId}`;
 }
+export function accountTag(token?: string) {
+  const raw = String(token || "");
+  if (!raw) return "";
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return "acct:" + (hash >>> 0).toString(16).padStart(8, "0");
+}
 export function queueJob(
-  state: Pick<AniLinkData.State, "queue">,
-  job: AniLinkData.Job,
+  state: Pick<AniLinkData.State, "queue"> & {
+    bgmAccountId?: string;
+    settings?: Partial<AniLinkData.Settings>;
+  },
+  job: AniLinkData.Job & { account?: string },
 ) {
-  const found = state.queue.find((x) => x.key === job.key);
+  const account =
+    job.account ||
+    state.bgmAccountId ||
+    accountTag(state.settings?.bgmToken) ||
+    "";
+  const found = state.queue.find(
+    (x) =>
+      x.key === job.key &&
+      ((x as AniLinkData.Job & { account?: string }).account || "") === account,
+  ) as (AniLinkData.Job & { account?: string }) | undefined;
   if (found) {
     found.payload = { ...found.payload, ...job.payload };
     found.error = "";
     found.attempts = 0;
     found.updated = Date.now();
     found.revision = (found.revision || 0) + 1;
+    if (account) found.account = account;
     return found;
   }
   const item = {
     ...job,
+    ...(account ? { account } : {}),
     attempts: 0,
     error: "",
     updated: Date.now(),

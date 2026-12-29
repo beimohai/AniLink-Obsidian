@@ -164,42 +164,89 @@ pub fn load_device_settings(cwd: &Path) -> Value {
     {
         return val;
     }
-    let Ok(entries) = fs::read_dir(&base) else {
-        return Value::Null;
-    };
-    let mut best: Option<(std::time::SystemTime, Value)> = None;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".device.json"))
-            && let Ok(meta) = entry.metadata()
-            && let Ok(modified) = meta.modified()
-            && let Some(val) = read_file(&p)
-            && best.as_ref().is_none_or(|(t, _)| modified > *t)
-        {
-            best = Some((modified, val));
-        }
-    }
-    best.map_or(Value::Null, |(_, v)| v)
+    Value::Null
 }
 
-pub fn configured_media_root(cwd: &Path) -> R<PathBuf> {
+pub fn root_id(root: &Path) -> String {
+    let normalized = root
+        .canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase();
+    format!("{:x}", Sha1::digest(normalized.as_bytes()))
+}
+
+pub fn cache_root(cwd: &Path) -> R<PathBuf> {
+    let cwd_canon = cwd.canonicalize()?;
+    let cache = cwd_canon.join("media-cache");
+    if cache.exists() {
+        if cache.symlink_metadata()?.file_type().is_symlink() {
+            return Err("unsafe cache".into());
+        }
+        let canon = cache.canonicalize()?;
+        if !canon.starts_with(&cwd_canon) {
+            return Err("unsafe cache".into());
+        }
+        return Ok(canon);
+    }
+    Ok(cache)
+}
+
+pub fn roots_info(cwd: &Path, root: &Path, offline: bool) -> R<Value> {
+    let media_display = root
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    let cache = cache_root(cwd)?;
+    let cache_display = cache
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    Ok(json!({
+        "mediaRoot": media_display,
+        "mediaRootId": root_id(root),
+        "cacheRoot": cache_display,
+        "cacheRootId": root_id(&cache),
+        "offline": offline,
+    }))
+}
+
+pub struct MediaRootState {
+    pub path: PathBuf,
+    pub offline: bool,
+}
+
+pub fn resolve_media_root(cwd: &Path) -> R<MediaRootState> {
     if let Some(custom) = std::env::var_os("ANILINK_MEDIA_ROOT").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(custom);
+        let p = PathBuf::from(&custom);
         if p.is_absolute() && p.is_dir() {
-            return Ok(p.canonicalize()?);
+            return Ok(MediaRootState {
+                path: p.canonicalize()?,
+                offline: false,
+            });
         }
     }
     if std::env::var("ANILINK_CHANNEL").is_ok_and(|v| v == "prod") {
         let settings = load_device_settings(cwd);
         if let Some(root_str) = settings["downloadRoot"]
             .as_str()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             let p = PathBuf::from(root_str);
-            if p.is_absolute() && p.is_dir() {
-                return Ok(p.canonicalize()?);
+            if p.is_absolute() {
+                if p.is_dir() {
+                    return Ok(MediaRootState {
+                        path: p.canonicalize()?,
+                        offline: false,
+                    });
+                }
+                // Configured external drive/directory is currently offline: do NOT silently write videos into plugin media dir.
+                return Ok(MediaRootState {
+                    path: p,
+                    offline: true,
+                });
             }
         }
     }
@@ -208,7 +255,10 @@ pub fn configured_media_root(cwd: &Path) -> R<PathBuf> {
     if !root.starts_with(cwd.canonicalize()?) {
         return Err("unsafe media root".into());
     }
-    Ok(root)
+    Ok(MediaRootState {
+        path: root,
+        offline: false,
+    })
 }
 
 pub fn open() -> R<Connection> {
@@ -485,6 +535,42 @@ fn vault_rename_reuses_db_and_clone_isolates() -> R<()> {
         fs::read(corrupt_dir.join("library.sqlite"))?,
         b"not a sqlite file"
     );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn device_settings_never_fall_back_to_other_vault() -> R<()> {
+    let root = std::env::temp_dir().join(format!(
+        "anilink-dev-iso-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let base = root.join("local-data");
+    let vault_a = root.join("vault-a").join("plugins").join("anilink");
+    let vault_b = root.join("vault-b").join("plugins").join("anilink");
+    fs::create_dir_all(&vault_a)?;
+    fs::create_dir_all(&vault_b)?;
+    let dir_a = resolve_vault_dir(&base, &vault_a)?;
+    let dir_b = resolve_vault_dir(&base, &vault_b)?;
+    let dev_a = base.join("aaaa.device.json");
+    let dev_b = base.join("bbbb.device.json");
+    fs::write(&dev_a, r#"{"settings":{"qbUser":"alice"}}"#)?;
+    fs::write(&dev_b, r#"{"settings":{"qbUser":"bob"}}"#)?;
+    fs::write(
+        dir_a.join("device-file.txt"),
+        format!("{}\n", dev_a.display()),
+    )?;
+    fs::write(
+        dir_b.join("device-file.txt"),
+        format!("{}\n", dev_b.display()),
+    )?;
+    // Remove vault A's device file -> A must NOT read B's device file.
+    fs::remove_file(&dev_a)?;
+    let loaded = load_device_settings(&vault_a);
+    assert!(loaded.is_null(), "expected Null, got {loaded}");
     fs::remove_dir_all(root)?;
     Ok(())
 }

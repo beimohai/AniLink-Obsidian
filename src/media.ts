@@ -1,12 +1,13 @@
 import { relative, isAbsolute, join, sep, dirname, parse } from "node:path";
 import {
   readdir,
-  rename,
   unlink,
   rmdir,
   lstat,
   realpath,
   link,
+  open,
+  readFile,
 } from "node:fs/promises";
 import type { Engine } from "./engine";
 type Action = "entries" | "move" | "unlink" | "rmdir";
@@ -50,15 +51,33 @@ async function assertSafeExternalPath(target: string, expect: "file" | "dir") {
     throw Error("真实路径越界，已拒绝操作");
   return info;
 }
+export type MediaRootOptions = {
+  mediaRoot?: string;
+  cacheRoot?: string;
+  mediaRootId?: string;
+  cacheRootId?: string;
+};
 export async function mediaOperation(
   engine: Engine | undefined,
   dir: string,
   action: Action,
   path: string,
   target?: string,
+  opts?: MediaRootOptions,
 ) {
-  for (const base of ["media", "media-cache"]) {
-    const root = join(dir, base);
+  const roots: { root: string; cache: boolean; rootId?: string }[] = [
+    {
+      root: opts?.mediaRoot || join(dir, "media"),
+      cache: false,
+      rootId: opts?.mediaRootId,
+    },
+    {
+      root: opts?.cacheRoot || join(dir, "media-cache"),
+      cache: true,
+      rootId: opts?.cacheRootId,
+    },
+  ];
+  for (const { root, cache, rootId } of roots) {
     const relativePath = inside(root, path);
     if (relativePath === undefined) continue;
     if (action !== "entries" && !relativePath)
@@ -78,7 +97,8 @@ export async function mediaOperation(
       action,
       path: relativePath,
       target: dest,
-      cache: base === "media-cache",
+      cache,
+      rootId,
       size: info ? Number(info.size) : undefined,
       stamp: info?.mtimeNs.toString(),
     });
@@ -123,7 +143,36 @@ export async function mediaOperation(
       } catch (e) {
         if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
       }
-      return rename(path, target);
+      // Cross-volume atomic move: exclusive staging file on target volume -> verify size -> no-overwrite link -> unlink source.
+      const srcInfo = await lstat(path);
+      const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.part`;
+      const fh = await open(tmp, "wx");
+      try {
+        const buf = await readFile(path);
+        if (buf.length !== srcInfo.size)
+          throw Error("跨卷移动校验失败：源文件大小变化");
+        await fh.writeFile(buf);
+        await fh.sync();
+      } catch (e) {
+        await fh.close().catch(() => {});
+        await unlink(tmp).catch(() => {});
+        throw e;
+      }
+      await fh.close();
+      try {
+        const tmpInfo = await lstat(tmp);
+        if (tmpInfo.size !== srcInfo.size)
+          throw Error("跨卷移动校验失败：目标文件不完整");
+        await link(tmp, target);
+      } catch (e) {
+        await unlink(tmp).catch(() => {});
+        if ((e as NodeJS.ErrnoException)?.code === "EEXIST")
+          throw Error("目标文件已存在，拒绝覆盖");
+        throw e;
+      }
+      await unlink(tmp).catch(() => {});
+      await unlink(path);
+      return;
     }
   }
 }

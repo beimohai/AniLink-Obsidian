@@ -17,6 +17,7 @@
  */
 
 class Dashboard extends ItemView {
+    [key: string]: any;
     constructor(leaf, p) {
         super(leaf);
         this.p = p;
@@ -491,7 +492,7 @@ class Dashboard extends ItemView {
         ]
             .sort()
             .reverse();
-        for (const q of quarters)
+        for (const q of quarters as string[])
             selectEl.createEl("option", {
                 value: q,
                 text: q.split("-")[0] +
@@ -667,9 +668,24 @@ class Dashboard extends ItemView {
         };
         if (!this.alignmentObserver) {
             this.alignmentObserver = true;
-            const resize = () => window.requestAnimationFrame(() => this.alignWorkspace());
+            this.alignFrame = 0;
+            const resize = () => {
+                if (this.alignFrame)
+                    return;
+                this.alignFrame = window.requestAnimationFrame(() => {
+                    this.alignFrame = 0;
+                    if (this.contentEl?.isConnected)
+                        this.alignWorkspace();
+                });
+            };
             window.addEventListener("resize", resize);
-            this.register(() => window.removeEventListener("resize", resize));
+            this.register(() => {
+                window.removeEventListener("resize", resize);
+                if (this.alignFrame) {
+                    window.cancelAnimationFrame(this.alignFrame);
+                    this.alignFrame = 0;
+                }
+            });
         }
         this.alignWorkspace();
     }
@@ -768,7 +784,7 @@ class Dashboard extends ItemView {
                 page.guest.setAttribute("src", page.url);
             }
             active = key;
-            for (const [k, value] of Object.entries(pages)) {
+            for (const [k, value] of Object.entries(pages) as [string, any][]) {
                 if (value.guest)
                     value.guest.hidden = k !== key;
                 if (value.loading)

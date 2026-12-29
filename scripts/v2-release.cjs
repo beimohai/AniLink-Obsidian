@@ -10,6 +10,24 @@ const channel = process.argv.includes("--prod")
     : process.env.ANILINK_CHANNEL || "lab";
 const isProd = channel === "prod";
 const dir = path.resolve(isProd ? "dist" : "lab-dist");
+const engine =
+  process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine";
+if (
+  !fs.existsSync(path.join(dir, "manifest.json")) ||
+  !fs.existsSync(path.join(dir, "main.js")) ||
+  !fs.existsSync(path.join(dir, engine))
+) {
+  execFileSync(
+    "cargo",
+    ["build", "--locked", "--manifest-path", "native/Cargo.toml", "--release"],
+    { stdio: "inherit" },
+  );
+  execFileSync(
+    process.execPath,
+    ["scripts/v2-build.cjs", isProd ? "--prod" : "--lab"],
+    { stdio: "inherit" },
+  );
+}
 const { id, version } = JSON.parse(
   fs.readFileSync(path.join(dir, "manifest.json"), "utf8"),
 );
@@ -20,8 +38,6 @@ if (isProd) {
   if (id !== "anilink-lab" || !/^2\.\d+\.\d+-alpha\.\d+$/.test(version))
     throw Error("unexpected lab package: " + id + "@" + version);
 }
-const engine =
-  process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine";
 const files = ["manifest.json", "main.js", "styles.css", engine];
 if (process.platform !== "win32") fs.chmodSync(path.join(dir, engine), 0o755);
 const hash = (file) =>

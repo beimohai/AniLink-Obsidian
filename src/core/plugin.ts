@@ -16,7 +16,8 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-class AniLink extends Plugin {
+class AniLink extends ObsidianPlugin {
+    [key: string]: any;
     /* __BUNDLED_SCRIPTS__ */
 
     loadCoverImage(address) { return loadShelfCover.call(this, address); }
@@ -305,10 +306,7 @@ class AniLink extends Plugin {
                     await this.armIdleShutdown();
                 }
             });
-        if (process.platform !== "win32")
-            return;
-        const shortcut = path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "AniLink-downloads.lnk");
-        if (fsSync.existsSync(shortcut))
+        if (this.isLoginSchedulerEnabled?.())
             this.background("更新开机调度器", () => this.configureLoginScheduler(true, true));
     }
     async open() {
@@ -392,7 +390,7 @@ class AniLink extends Plugin {
             }, "mod-warning");
         }).open();
     }
-    confirm(title, text, fn, selected) {
+    confirm(title, text, fn, selected?) {
         if (title !== "移出书架？")
             return removalConfirm.call(this, title, text, fn);
         new Panel(this, title, (el, m) => {
@@ -631,7 +629,7 @@ class AniLink extends Plugin {
             return;
         }
         this.playPreparing = true;
-        const buttons = [...document.querySelectorAll(".al-root button")].filter((button) => button.textContent === "播放");
+        const buttons = [...document.querySelectorAll(".al-root button")].filter((button) => button.textContent === "播放") as HTMLButtonElement[];
         for (const button of buttons) {
             button.disabled = true;
             button.textContent = "准备弹幕…";
@@ -1000,7 +998,7 @@ class AniLink extends Plugin {
         const aliases = C.bangumiAliases(subject);
         if (aliases && Number(subject.id) === Number(s.id))
             s.bangumiAliases = aliases;
-        const old = new Map(s.episodes.map((e) => [e.id, e]));
+        const old = new Map<any, any>(s.episodes.map((e) => [e.id, e]));
         if (rows.length) {
             const ids = new Set(rows.map((e) => e.id));
             s.episodes = [
@@ -1539,13 +1537,13 @@ class AniLink extends Plugin {
                                         .filter((v) => v && v !== "未标注"))
                                         tags.createSpan({ text: value });
                                     const episodes = [
-                                        ...new Set(profile.rows
+                                        ...new Set<number>(profile.rows
                                             .map((a) => C.resolveEpisode({ ...s, subscription: {} }, a.title))
                                             .filter(Boolean)
                                             .map((e) => e.ep || e.sort)),
                                     ].sort((a, b) => a - b);
                                     info.createEl("p", {
-                                        text: single || specialOnly ? `${[...new Set(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
+                                        text: single || specialOnly ? `${[...new Set<string>(targets.map(t => t.label))].sort((a, b) => a === "正片" ? -1 : b === "正片" ? 1 : a.localeCompare(b, "zh", { numeric: true })).join("、")} · ${profile.rows.length} 个资源` : episodes.length
                                             ? `${C.episodeRanges(episodes)}集 · RSS 共 ${profile.rows.length} 个资源 · Bangumi 共 ${s.total || "待确认"} 集`
                                             : `RSS 共 ${profile.rows.length} 个资源 · 已识别 0 集 · Bangumi 共 ${s.total || "待确认"} 集`,
                                         cls: "al-muted",
@@ -1693,10 +1691,10 @@ class AniLink extends Plugin {
             }),
         });
         if (useSystemProxy && process.platform === "win32") {
-            const registry = await new Promise((resolve, reject) => execFile("reg.exe", [
+            const registry = await new Promise<string>((resolve, reject) => execFile("reg.exe", [
                 "query",
                 "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-            ], { windowsHide: true }, (e, out) => (e ? reject(e) : resolve(out))));
+            ], { windowsHide: true }, (e, out) => (e ? reject(e) : resolve(String(out || "")))));
             const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(registry);
             const address = registry
                 .match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i)?.[1]
@@ -1837,7 +1835,7 @@ class AniLink extends Plugin {
     fankuModal(s) {
         return this.run(() => this.openFanku(s));
     }
-    async cachedArticles(show, feeds) {
+    async cachedArticles(show, feeds?) {
         const name = C.feedPath(show), url = show.subscription.feed;
         const live = feeds?.[name];
         if (live?.url === url && live.articles?.length)
@@ -1854,7 +1852,7 @@ class AniLink extends Plugin {
         if (!/^[a-f0-9]{32}$/i.test(uid))
             return [];
         const data = JSON.parse(await fs.readFile(path.join(root, "data", "rss", "articles", uid + ".json"), "utf8"));
-        return Object.values(data).filter(row => row.title).map(row => ({ title: row.title, date: row.date, id: row.id, link: row.link, url: row.torrentURL }));
+        return (Object.values(data) as any[]).filter(row => row.title).map(row => ({ title: row.title, date: row.date, id: row.id, link: row.link, url: row.torrentURL }));
     }
     readFeed(url) {
         this.feedRequests ||= new Map();
@@ -1909,7 +1907,7 @@ class AniLink extends Plugin {
     }
     async readDownloadFiles() {
         const settings = this.state.settings;
-        const shows = new Map(this.state.shows.filter((show) => !show.demo && show.status > 0)
+        const shows = new Map<string, any>(this.state.shows.filter((show) => !show.demo && show.status > 0)
             .map((show) => [C.feedPath(show), show]));
         if (!shows.size)
             return;
@@ -2040,7 +2038,7 @@ class AniLink extends Plugin {
             C.record(this.state, `自动清除下载任务失败：${error.message}`);
         }
     }
-    async downloadRelease(s, article, allowStart = false, episodeId, expectedSubscription) {
+    async downloadRelease(s, article, allowStart = false, episodeId?, expectedSubscription?) {
         const obsolete = () => this.disposed || expectedSubscription && (s.subscription !== expectedSubscription ||
             !expectedSubscription.enabled || !this.state.shows.includes(s) || !s.episodes.some(e => e.id === episodeId &&
             !e.watched && !e.skipBackfill && !e.files?.some(f => f.localExists !== false)));
@@ -2179,7 +2177,7 @@ class AniLink extends Plugin {
             return;
         const rows = show.subscription?.feed ? await this.cachedArticles(show).catch(() => []) : [];
         const saved = new Set(Object.keys(show.torrentBindings || {}).filter(k => /^[a-f0-9]{40}:\d+$/.test(k)).map(k => k.split(":")[0]));
-        const recorded = Object.entries(show.releaseBindings || {}).filter(([hash, record]) => /^[a-f0-9]{40}$/i.test(hash) && record?.id);
+        const recorded = (Object.entries(show.releaseBindings || {}) as [string, any][]).filter(([hash, record]) => /^[a-f0-9]{40}$/i.test(hash) && record?.id);
         if (this.engine && show.id > 0) {
             const receipts = await this.engine.call("subjectReceipts", { subject: show.id }).catch(() => []);
             for (const [hash, id] of receipts)
@@ -2228,7 +2226,7 @@ class AniLink extends Plugin {
                     continue;
                 if ((await fs.stat(filename)).size > 16777216)
                     continue;
-                const meta = {};
+                const meta: Record<string, any> = {};
                 if (torrentHashes(await fs.readFile(filename), meta)[0] !== hash)
                     continue;
                 const block = meta["piece length"];
@@ -2393,7 +2391,7 @@ class AniLink extends Plugin {
             for (const [label, urlKey, tokenKey, fallback, connect] of [
                 ["ANI-RSS", "aniUrl", "aniKey", "http://127.0.0.1:7789", () => this.ani()],
                 ["AutoBangumi", "abUrl", "abToken", "http://127.0.0.1:7892", () => this.ab()],
-            ]) {
+            ] as [string, string, string, string, () => any][]) {
                 el.createEl("h3", { text: label });
                 const url = field(el, "服务地址", this.state.settings[urlKey] || fallback);
                 const token = field(el, label === "ANI-RSS" ? "API Key" : "API Token", this.state.settings[tokenKey], "password");
@@ -2643,6 +2641,17 @@ class AniLink extends Plugin {
         this.settingsUnloadTask.catch((error) => console.error("AniLink 退出保存失败", error));
         settingsUnload.call(this);
     }
+    onBgmTokenChanged(oldToken, _newToken) {
+        const oldAccount = this.state.bgmAccountId || (oldToken ? bgmAccountTag(oldToken) : "legacy:unowned");
+        for (const job of this.state.queue || []) {
+            if (!job.account)
+                job.account = oldAccount;
+        }
+        this.state.bgmAccountId = "";
+        this.state.bgmAccountSwitched = true;
+        this.queries?.clear();
+        window.clearTimeout(this.pushRetryTimer);
+    }
     sync() {
         if (this.syncPromise)
             return this.syncPromise;
@@ -2650,7 +2659,34 @@ class AniLink extends Plugin {
             const token = this.state.settings.bgmToken;
             if (!token)
                 return;
-            const cooldown = Number(this.state.bgmCooldownUntil || 0);
+            const tokTag = bgmAccountTag(token);
+            if (this.state.bgmAccountSwitched && !this.state.bgmAccountId && typeof this.bgm()?.call === "function") {
+                try {
+                    const me = await this.bgm().call("/v0/me");
+                    if ((this.disposed && !this.exitSyncRunning) || this.state.settings.bgmToken !== token)
+                        return;
+                    if (me?.username) {
+                        const verified = "bgm:" + me.username;
+                        this.state.bgmAccountId = verified;
+                        for (const j of this.state.queue) {
+                            if (j.account === tokTag)
+                                j.account = verified;
+                        }
+                    }
+                }
+                catch (e) {
+                    if ((this.disposed && !this.exitSyncRunning) || this.state.settings.bgmToken !== token)
+                        return;
+                    if (bgmHttpStatus(e) === 401) {
+                        this.state.syncError = "Bangumi 授权已过期或 Token 无效 (401)，请重新登录";
+                        await this.persist();
+                        return;
+                    }
+                }
+            }
+            const currentAccount = this.state.bgmAccountId || tokTag;
+            const cooldownMap = this.state.bgmCooldowns || {};
+            const cooldown = Number(cooldownMap[currentAccount] ?? (!this.state.bgmCooldowns ? (this.state.bgmCooldownUntil || 0) : 0));
             if (cooldown > Date.now()) {
                 window.clearTimeout(this.pushRetryTimer);
                 this.pushRetryTimer = window.setTimeout(() => {
@@ -2661,12 +2697,13 @@ class AniLink extends Plugin {
                 this.register(() => window.clearTimeout(this.pushRetryTimer));
                 return;
             }
-            const currentAccount = this.state.bgmAccountId || bgmAccountTag(token);
+            const isOwnedJob = (job) => job.account === currentAccount ||
+                job.account === tokTag ||
+                (!job.account && !this.state.bgmAccountSwitched);
             const failed = new Set();
             let failure = "";
             for (let pass = 0; pass < 5; pass++) {
-                const jobs = this.state.queue.filter((job) => !failed.has(job.showId) &&
-                    (!job.account || job.account === currentAccount));
+                const jobs = this.state.queue.filter((job) => !failed.has(job.showId) && isOwnedJob(job));
                 if (!jobs.length)
                     break;
                 for (const job of jobs) {
@@ -2729,8 +2766,13 @@ class AniLink extends Plugin {
                         const delay = status === 429
                             ? bgmRetryAfterMs(e)
                             : Math.min(300000, 15000 * 2 ** Math.min(job.attempts - 1, 5));
-                        if (status === 429)
+                        if (status === 429) {
+                            this.state.bgmCooldowns = {
+                                ...(this.state.bgmCooldowns || {}),
+                                [currentAccount]: Date.now() + delay,
+                            };
                             this.state.bgmCooldownUntil = Date.now() + delay;
+                        }
                         window.clearTimeout(this.pushRetryTimer);
                         this.pushRetryTimer = window.setTimeout(() => {
                             if (!this.disposed)
@@ -2760,6 +2802,10 @@ class AniLink extends Plugin {
         s.status = status;
         s.localChangedAt = Date.now();
         s.cancelRemotePending = false;
+        if (Number(status) !== 5) {
+            s.cleanupPending = false;
+            delete s.cleanupRevision;
+        }
         C.queueJob(this.state, {
             key: `collection:${s.id}`,
             kind: "collection",
@@ -2775,7 +2821,7 @@ class AniLink extends Plugin {
     async changeStatus(show, status) {
         await lifecycleStatus.call(this, show, status);
         if (Number(status) === 5)
-            await this.cleanupShow(show, { allowStart: true });
+            await this.cleanupShow(show, { allowStart: true, deleteWholeFolder: false });
     }
     async pauseCompletedSubscription(s) {
         if (s.status === 2) {
@@ -2825,7 +2871,7 @@ class AniLink extends Plugin {
                 return;
             try {
                 if (pending.backendId && ["ani", "ab"].includes(pending.backend)) {
-                    await this[pending.backend]().remove(pending.backendId);
+                    await (this as any)[pending.backend]().remove(pending.backendId);
                     delete pending.backendId;
                 }
                 if (this.disposed || show.subscription.feed || show.pendingFeedRemoval !== pending)
@@ -3056,7 +3102,7 @@ class AniLink extends Plugin {
         C.record(this.state, `${s.title}：已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
         await this.persist();
     }
-    queueWatchedCleanup(show, episodes, completed = false, retryHashes) {
+    queueWatchedCleanup(show, episodes, completed = false, retryHashes?) {
         const savedFolders = [
             show.subscription?.savePath,
             ...episodes.flatMap((e) => (e.files || []).filter((f) => !f.remotePath && C.isLocalPath(f.path)).map((f) => path.dirname(path.resolve(f.path)))),
@@ -3275,7 +3321,7 @@ class AniLink extends Plugin {
                     continue;
                 }
                 if (group.some((file) => file.path)) {
-                    const tasks = await qb.call("torrents/info?hashes=" + encodeURIComponent(hash));
+                    const tasks = await qb.call("torrents/info?hashes=" + encodeURIComponent(String(hash)));
                     const current = Array.isArray(tasks) && tasks.find((task) => task.hash === hash);
                     if (!current?.save_path || actual.some((row) => {
                         const file = group.find((known) => known.index === row.index);
@@ -3333,7 +3379,7 @@ class AniLink extends Plugin {
             }
             catch (e) {
                 if (/HTTP 404/.test(e.message)) {
-                    const remaining = await qb.call("torrents/info?hashes=" + encodeURIComponent(hash));
+                    const remaining = await qb.call("torrents/info?hashes=" + encodeURIComponent(String(hash)));
                     if (Array.isArray(remaining) && remaining.length === 0) {
                         const roots = this.libraryRoots();
                         const removed = [];
@@ -3545,7 +3591,7 @@ class AniLink extends Plugin {
             ["bgm", () => this.bgm().call("/v0/me")],
             ["qb", () => this.qb().call("app/version")],
             ["player", () => fs.access(this.state.settings.playerExe)],
-        ]) {
+        ] as [string, () => Promise<any>][]) {
             try {
                 const r = await fn();
                 this.health[key] = {
@@ -3579,7 +3625,7 @@ class AniLink extends Plugin {
         const command = "Expand-Archive -LiteralPath " + quote(archive) + " -DestinationPath " + quote(root) + " -Force";
         const program = process.platform === "win32" ? "powershell.exe" : "unzip";
         const args = process.platform === "win32" ? ["-NoProfile", "-WindowStyle", "Hidden", "-Command", command] : ["-o", archive, "-d", root];
-        await new Promise((resolve, reject) => execFile(program, args, { windowsHide: true }, (error) => error ? reject(error) : resolve()));
+        await new Promise<void>((resolve, reject) => execFile(program, args, { windowsHide: true }, (error) => error ? reject(error) : resolve()));
         const directory = (await fs.readdir(root)).find((name) => name.startsWith("rclone-") && name.endsWith(suffix));
         if (!directory)
             throw Error("rclone 安装包中未找到程序");
@@ -3592,7 +3638,7 @@ class AniLink extends Plugin {
         await this.persist();
         new Notice("rclone 组件已安装");
     }
-    async remoteCommand(settings, args, input) {
+    async remoteCommand(settings, args, input?) {
         let executable = settings.rcloneExe;
         if (!executable) {
             const bundled = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "tools", process.platform === "win32" ? "rclone.exe" : "rclone");
@@ -3641,9 +3687,9 @@ class AniLink extends Plugin {
                 env[prefix + "KNOWN_HOSTS_FILE"] = path.join(os.homedir(), ".ssh", "known_hosts");
         }
         if (settings.remotePassword) {
-            env[prefix + "PASS"] = (await execute(["obscure", "-"], env, settings.remotePassword)).trim();
+            env[prefix + "PASS"] = String(await execute(["obscure", "-"], env, settings.remotePassword)).trim();
         }
-        return execute([...args, "--retries", "1", "--low-level-retries", "1", "--contimeout", "15s"], env, input);
+        return execute([...args, "--retries", "1", "--low-level-retries", "1", "--contimeout", "15s"], env, input) as Promise<string>;
     }
     remoteTarget(directory) {
         const value = String(directory || "").replace(/\\/g, "/");
@@ -3694,20 +3740,42 @@ class AniLink extends Plugin {
                 await fs.unlink(temporary).catch(() => { });
             }
         };
-        if (!await fs.access(file.path).then(() => true, () => false))
+        const directory = path.posix.dirname(file.remotePath);
+        const remoteName = path.posix.basename(file.remotePath);
+        const localExists = await fs.access(file.path).then(() => true, () => false);
+        let dirRows = null;
+        let remoteSignature = "";
+        try {
+            dirRows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+            const entry = Array.isArray(dirRows) ? dirRows.find((r) => r?.Name === remoteName) : null;
+            if (entry)
+                remoteSignature = `${entry.Size ?? ""}|${entry.ModTime ?? ""}|${entry.Hashes?.MD5 || entry.Hashes?.SHA1 || entry.ETag || ""}`;
+        }
+        catch {
+            if (!localExists)
+                throw Error("远程视频不可达且本地无有效缓存");
+        }
+        const staleVideo = localExists && remoteSignature && file.remoteSignature && file.remoteSignature !== remoteSignature;
+        if (!localExists || staleVideo) {
             await copy(file.remotePath, file.path);
+            if (staleVideo) {
+                await fs.unlink(file.path + ".anilink.xml").catch(() => { void 0; });
+                await fs.unlink(file.path.replace(/\.[^.]+$/, ".xml")).catch(() => { void 0; });
+            }
+        }
+        if (remoteSignature)
+            file.remoteSignature = remoteSignature;
         const exactXml = file.path + ".anilink.xml";
         const legacyXml = file.path.replace(/\.[^.]+$/, ".xml");
-        const directory = path.posix.dirname(file.remotePath);
         try {
             const target = await this.localDanmakuTarget(file);
-            if (target === legacyXml && file.danmakuPath === legacyXml && file.danmakuMatchVersion === 3 &&
+            if (!staleVideo && target === legacyXml && file.danmakuPath === legacyXml && file.danmakuMatchVersion === 3 &&
                 await fs.access(legacyXml).then(() => true, () => false))
                 return;
             if (!await fs.access(exactXml).then(() => true, () => false)) {
                 await fs.unlink(legacyXml).catch((error) => { if (error.code !== "ENOENT")
                     throw error; });
-                const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+                const rows = dirRows || JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
                 const [name] = remoteDanmakuNames(file.remotePath, rows);
                 if (!name)
                     return;
@@ -3722,7 +3790,9 @@ class AniLink extends Plugin {
     }
     async deleteRemoteMedia(file) {
         const settings = { ...this.state.settings };
-        if (file.remoteStore && file.remoteStore !== C.remoteMediaStore(settings))
+        if (!file.remoteStore)
+            throw Error("旧版远程记录缺少媒体库归属标识，已拒绝自动删除");
+        if (file.remoteStore !== C.remoteMediaStore(settings))
             throw Error("视频绑定在另一远程媒体库");
         const directory = path.posix.dirname(file.remotePath);
         const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
@@ -3763,8 +3833,8 @@ class AniLink extends Plugin {
         if (!options.some((item) => item.rank === 0)) {
             try {
                 const ffprobe = await dandanMediaTool(exe, "ffprobe");
-                const result = JSON.parse(await subtitleTool(ffprobe, ["-v", "error", "-select_streams", "s",
-                    "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=default", "-of", "json", video], 12000));
+                const result = JSON.parse(String(await subtitleTool(ffprobe, ["-v", "error", "-select_streams", "s",
+                    "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=default", "-of", "json", video], 12000)));
                 for (const track of result.streams || []) {
                     const extension = EMBEDDED_SUBTITLE[track.codec_name];
                     if (extension && Number.isSafeInteger(track.index))
@@ -4014,7 +4084,7 @@ class AniLink extends Plugin {
                 return;
             const pending = new Map();
             const history = new Map();
-            for (const [coordinate, record] of Object.entries(s.torrentBindings || {})) {
+            for (const [coordinate, record] of Object.entries(s.torrentBindings || {}) as [string, any][]) {
                 if (!record.identity)
                     continue;
                 history.set(record.identity, history.has(record.identity) ? null : { coordinate, record });
@@ -4115,16 +4185,31 @@ class AniLink extends Plugin {
         if (!exe)
             throw Error("请在连接配置中选择qBittorrent程序路径");
         await fs.access(exe);
-        const wasRunning = await this.qb().call("app/version").then(() => true, () => false);
+        const wasRunning = await this.qb().call("app/version").then(() => true, (err) => !/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(String(err?.message || "")));
         const args = this.state.settings.qbProfile ? ["--profile=" + this.state.settings.qbProfile, "--no-splash"] : ["--no-splash"];
-        await new Promise((resolve, reject) => {
+        const spawnedChild: any = await new Promise((resolve, reject) => {
             const macApplication = process.platform === "darwin" && exe.endsWith(".app");
             const child = execFile(macApplication ? "open" : exe, macApplication ? ["-a", exe, "--args", ...args] : args, { windowsHide: false }, () => { });
             child.once("error", reject);
-            child.once("spawn", resolve);
+            child.once("spawn", () => resolve(child));
         });
-        if (!wasRunning)
+        const qbHost = (() => {
+            try { return new URL(this.state.settings.qbUrl || "").hostname; }
+            catch { return ""; }
+        })();
+        const isLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(qbHost);
+        if (!wasRunning && (isLoopback || !this.state.settings.qbUrl)) {
             this.downloaderStartedByAniLink = true;
+            this.ownedQbProcess = {
+                pid: spawnedChild?.pid || 0,
+                startedAt: Date.now(),
+                url: String(this.state.settings.qbUrl || "").trim(),
+            };
+            spawnedChild?.once?.("exit", () => {
+                if (this.ownedQbProcess?.pid === spawnedChild.pid)
+                    this.revokeDownloaderOwnership?.();
+            });
+        }
         if (refreshSubscriptions) {
             await this.waitForDownloader();
             try {
@@ -4208,7 +4293,7 @@ class AniLink extends Plugin {
         }
         else
             args.push("-Uninstall");
-        await new Promise((resolve, reject) => execFile(powerShell, args, { windowsHide: true }, (error) => error ? reject(error) : resolve()));
+        await new Promise<void>((resolve, reject) => execFile(powerShell, args, { windowsHide: true }, (error) => error ? reject(error) : resolve()));
         if (!automatic)
             new Notice(enable ? "已启用 AniLink 登录检查" : "已停用 AniLink 登录检查");
     }
@@ -4549,7 +4634,7 @@ class AniLink extends Plugin {
             this.pumpDanmaku();
             return pending.promise;
         }
-        const job = { show, episode, file, background, key };
+        const job: Record<string, any> = { show, episode, file, background, key };
         job.promise = new Promise((resolve, reject) => Object.assign(job, { resolve, reject }));
         jobs.set(key, job);
         this.pumpDanmaku();
@@ -4567,56 +4652,162 @@ class AniLink extends Plugin {
         });
         this.register(() => this.app.workspace.offref(event));
     }
-    async cleanupShow(show, { allowStart = false } = {}) {
-        show.subscription.enabled = false;
-        show.cleanupPending = true;
-        await this.persist();
-        const root = path.resolve(this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
-        const configured = show.subscription.savePath;
-        const folder = path.resolve(configured || await this.showFolder(show, root));
-        const relative = path.relative(root, folder);
-        if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
-            throw Error("清理目录必须是番剧下载目录内的独立文件夹");
-        const shared = this.state.shows.some((other) => other.id !== show.id &&
-            allFiles(other).some((file) => file.path &&
-                (file.path === folder || file.path.startsWith(folder + path.sep))));
-        if (shared)
-            throw Error("其他番剧仍使用该文件夹，清理已保留");
-        const hashes = [
-            ...new Set(allFiles(show)
-                .filter((file) => file.hash && !file.localOnly)
-                .map((file) => file.hash)),
-        ];
-        if (show.subscription.feed || hashes.length) {
-            await this.ensureDownloader({ allowStart });
-            if (show.subscription.feed)
-                await this.removeManagedSubscription(show);
-            for (const hash of hashes)
-                await this.qb().call("torrents/delete", { hashes: hash, deleteFiles: "false" });
+    async cleanupShow(show, { allowStart = false, deleteWholeFolder = false } = {}) {
+        if (Number(show.status) !== 5) {
+            show.cleanupPending = false;
+            delete show.cleanupRevision;
+            await this.persist();
+            return false;
         }
-        await fs.rm(folder, { recursive: true, force: true });
-        for (const episode of show.episodes)
-            episode.files = [];
-        show.unmatched = [];
-        show.subscription.feed = "";
-        show.cleanupPending = false;
-        C.record(this.state, show.title + "：已清理番剧目录与RSS任务");
-        await this.persist();
+        this.cleaningShows ??= new Set();
+        if (this.cleaningShows.has(show.id))
+            return false;
+        this.cleaningShows.add(show.id);
+        const expectedRevision = show.localRevision || 0;
+        const stillValid = () => !this.disposed &&
+            Number(show.status) === 5 &&
+            show.cleanupPending === true &&
+            (show.localRevision || 0) === expectedRevision;
+        try {
+            show.subscription.enabled = false;
+            show.cleanupPending = true;
+            show.cleanupRevision = expectedRevision;
+            await this.persist();
+            if (!stillValid())
+                return false;
+            const root = path.resolve(this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
+            const configured = show.subscription.savePath;
+            const folder = path.resolve(configured || await this.showFolder(show, root));
+            if (!stillValid())
+                return false;
+            const relative = path.relative(root, folder);
+            if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
+                throw Error("清理目录必须是番剧下载目录内的独立文件夹");
+            const normKey = (p) => C.mediaPathKey(path.resolve(p)).replace(/\\/g, "/");
+            const folderKey = normKey(folder);
+            const otherFileKeys = new Set();
+            let folderShared = false;
+            for (const other of this.state.shows) {
+                if (other.id === show.id)
+                    continue;
+                if (other.subscription?.savePath) {
+                    const otherSave = normKey(other.subscription.savePath);
+                    if (otherSave === folderKey || otherSave.startsWith(folderKey + "/") || folderKey.startsWith(otherSave + "/"))
+                        folderShared = true;
+                }
+                for (const file of allFiles(other)) {
+                    if (!file.path)
+                        continue;
+                    const fk = normKey(file.path);
+                    otherFileKeys.add(fk);
+                    if (fk === folderKey || fk.startsWith(folderKey + "/"))
+                        folderShared = true;
+                }
+            }
+            if (folderShared && deleteWholeFolder)
+                throw Error("其他番剧仍使用该文件夹，整目录删除已拒绝");
+            const ownedFiles = allFiles(show).filter((file) => file.path && !file.remotePath && !otherFileKeys.has(normKey(file.path)));
+            const hashes = [
+                ...new Set(allFiles(show)
+                    .filter((file) => file.hash && !file.localOnly)
+                    .map((file) => file.hash)),
+            ];
+            if (show.subscription.feed || hashes.length) {
+                await this.ensureDownloader({ allowStart });
+                if (!stillValid())
+                    return false;
+                if (show.subscription.feed)
+                    await this.removeManagedSubscription(show);
+                if (!stillValid())
+                    return false;
+                for (const hash of hashes) {
+                    if (!stillValid())
+                        return false;
+                    await this.qb().call("torrents/delete", { hashes: hash, deleteFiles: "false" });
+                }
+            }
+            if (!stillValid())
+                return false;
+            const unlinkGuarded = async (targetPath) => {
+                if (!stillValid())
+                    return;
+                const exists = await fs.lstat(targetPath).then((st) => st.isFile() && !st.isSymbolicLink(), () => false);
+                if (!exists)
+                    return;
+                if (this.mediaOperation)
+                    await this.mediaOperation("unlink", targetPath);
+                else
+                    await fs.unlink(targetPath);
+            };
+            for (const file of ownedFiles) {
+                if (!stillValid())
+                    return false;
+                const resolvedFile = path.resolve(file.path);
+                const fileKey = normKey(resolvedFile);
+                if (!fileKey.startsWith(folderKey + "/") && fileKey !== folderKey)
+                    continue;
+                await unlinkGuarded(resolvedFile);
+                for (const xmlPath of await pairedDanmakuPaths(resolvedFile))
+                    await unlinkGuarded(xmlPath).catch(() => { void 0; });
+            }
+            if (!stillValid())
+                return false;
+            if (deleteWholeFolder && !folderShared) {
+                const st = await fs.lstat(folder).catch(() => null);
+                if (st && st.isDirectory() && !st.isSymbolicLink())
+                    await fs.rm(folder, { recursive: true, force: true });
+            }
+            else if (!folderShared) {
+                if (this.mediaOperation)
+                    await this.mediaOperation("rmdir", folder).catch((e) => {
+                        if (e?.code !== "ENOTEMPTY" && e?.code !== "ENOENT")
+                            throw e;
+                    });
+                else
+                    await fs.rmdir(folder).catch((e) => {
+                        if (e?.code !== "ENOTEMPTY" && e?.code !== "ENOENT")
+                            throw e;
+                    });
+            }
+            if (!stillValid())
+                return false;
+            for (const episode of show.episodes)
+                episode.files = [];
+            show.unmatched = [];
+            show.subscription.feed = "";
+            show.cleanupPending = false;
+            delete show.cleanupRevision;
+            C.record(this.state, show.title + "：已清理归属文件与RSS任务");
+            await this.persist();
+            return true;
+        }
+        finally {
+            this.cleaningShows.delete(show.id);
+        }
     }
     async retryPendingCleanup() {
+        let cleared = false;
         for (const show of this.state.shows.filter((s) => s.cleanupPending)) {
+            if (Number(show.status) !== 5) {
+                show.cleanupPending = false;
+                delete show.cleanupRevision;
+                cleared = true;
+                continue;
+            }
             try {
-                await this.cleanupShow(show);
+                await this.cleanupShow(show, { allowStart: false, deleteWholeFolder: false });
             }
             catch (error) {
                 C.record(this.state, "番剧清理待重试：" + error.message);
             }
         }
+        if (cleared)
+            await this.persist();
     }
     buildConnectionsModal() {
         new Panel(this, "连接配置", (el, modal) => {
             modal.modalEl.addClass("al-connections-flat");
-            const inputs = {}, settings = this.state.settings;
+            const inputs: Record<string, any> = {}, settings = this.state.settings;
             const section = (title) => {
                 const area = el.createDiv("al-connection-section");
                 area.createEl("h3", { text: title });
@@ -4816,7 +5007,7 @@ class AniLink extends Plugin {
         const status = calibration.createEl("p", { cls: "al-calibration-status" });
         const check = calibration.createDiv("al-actions al-calibration-actions");
         const installers = calibration.createDiv("al-actions al-calibration-installers");
-        const installButtons = {};
+        const installButtons: Record<string, any> = {};
         const inspect = async () => {
             const result = await this.calibrationDependencies();
             status.setText(`Python：${result.python ? "已就绪" : "未找到"}；NumPy：${result.numpy ? "已就绪" : "未安装"}；FFmpeg：${result.ffmpeg ? "已就绪" : "未找到"}`);
@@ -4857,7 +5048,7 @@ class AniLink extends Plugin {
     }
     async installCalibrationNumpy() {
         const program = await this.calibrationPython();
-        return new Promise((resolve, reject) => execFile(program, ["-m", "pip", "install", "--user", "numpy"], { windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => error ? reject(Error(String(stderr || "NumPy 安装失败"))) : resolve()));
+        return new Promise<void>((resolve, reject) => execFile(program, ["-m", "pip", "install", "--user", "numpy"], { windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => error ? reject(Error(String(stderr || "NumPy 安装失败"))) : resolve()));
     }
     async alignSourceAudio(source, target, { verifyEpisode = false } = {}) {
         const program = await this.calibrationPython();
@@ -5123,13 +5314,13 @@ class AniLink extends Plugin {
             return;
         const script = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "focus-player.ps1");
         await fs.writeFile(script, this.bundledFocusScript, "utf8");
-        await new Promise((resolve, reject) => execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-File", script, "-Executable", this.state.settings.playerExe], { windowsHide: true }, (error) => error ? reject(error) : resolve()));
+        await new Promise<void>((resolve, reject) => execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-File", script, "-Executable", this.state.settings.playerExe], { windowsHide: true }, (error) => error ? reject(error) : resolve()));
     }
-    queueAlignment(...args) {
+    queueAlignment(source, target, options?) {
         const task = (this.alignmentTail || Promise.resolve()).then(() => {
             if (this.disposed)
                 throw Error("插件已卸载");
-            return this.alignSourceAudio(...args);
+            return this.alignSourceAudio(source, target, options);
         });
         this.alignmentTail = task.then(() => undefined, () => undefined);
         return task;
@@ -5260,7 +5451,7 @@ class AniLink extends Plugin {
         }
         await this.persist();
     }
-    async prepareRevisions(show, sub, feedRows) {
+    async prepareRevisions(show, sub, feedRows?) {
         const policy = C.revisionPolicy(this.state.settings, sub);
         if (policy === "standard") {
             sub.supersededTitles = [];
@@ -5296,7 +5487,7 @@ class AniLink extends Plugin {
                     const replacementHashes = await this.rssReleaseHashes(best.row);
                     if (!replacementHashes.length)
                         continue;
-                    for (const hash of old) {
+                    for (const hash of old as Set<string>) {
                         if (show.episodes.some((other) => other.id !== episodeId && other.files?.some((file) => file.hash === hash)))
                             continue;
                         if (!replacementHashes.includes(hash.toLowerCase())) {
@@ -5321,14 +5512,12 @@ class AniLink extends Plugin {
     }
     async runRefresh(manual) {
         let message;
-        if (manual)
-            await this.refreshMedia();
         try {
             await this.retryFeedRemovals();
             message = await revisionRefresh.call(this, manual);
         }
         finally {
-            if (!this.disposed && (!manual || this.state.shows.some(show => show.subscription?.enabled)))
+            if (!this.disposed)
                 await this.refreshMedia();
         }
         await this.refreshMappedDanmaku();
@@ -5401,7 +5590,7 @@ class AniLink extends Plugin {
         }
         return target;
     }
-    showFolder(show, root) {
+    showFolder(show, root?) {
         if (C.isLocalPath(show.localLibraryPath) && show.status > 0)
             return Promise.resolve(show.localLibraryPath);
         return libraryFolder.call(this, show, root);
@@ -5423,7 +5612,7 @@ class AniLink extends Plugin {
             }
             const document = this.aniclipCache.get(quarter);
             const names = C.biliNames(show);
-            const entry = Object.values(document.data?.[quarter] || {}).find((item) => item && names.includes(item.title));
+            const entry = (Object.values(document.data?.[quarter] || {}) as any[]).find((item) => item && names.includes(item.title));
             const seconds = (value) => String(value || "").split(":").reduce((total, part) => total * 60 + Number(part), 0);
             const cuts = [];
             for (const cut of entry?.list?.[String(episode)] || []) {
@@ -5447,7 +5636,7 @@ class AniLink extends Plugin {
             return [];
         }
     }
-    notify(kind, message, duration) {
+    notify(kind, message, duration?) {
         const keys = { startup: "startupNotifications", playback: "playbackNotifications", progress: "progressNotifications", download: "downloadNotifications", refresh: "refreshNotifications", sync: "syncNotifications" };
         const fallback = kind !== "download";
         if ((this.state.settings[keys[kind]] ?? fallback) === false)
@@ -5557,7 +5746,7 @@ class AniLink extends Plugin {
             }));
         }).open();
     }
-    async displayMetadata(show, cached) {
+    async displayMetadata(show, cached?) {
         const settings = this.state.settings;
         const base = settings.bgmMirror && settings.bgmMirrorData !== false ? "https://api.bgm.lat" : "https://api.bgm.tv";
         const read = () => new C.Bangumi(this.http, "", base).call("/v0/subjects/" + show.id);

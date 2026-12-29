@@ -11,7 +11,7 @@ export function seasonUrl(now = new Date()) {
 export function settingsControls(
   el: HTMLElement,
   s: Record<string, unknown>,
-  save: (key: string, value: string | boolean) => Promise<void>,
+  save: (key: string, value: string | boolean | number) => Promise<void>,
   run: (fn: () => Promise<void>) => void,
 ) {
   const choice = (
@@ -68,10 +68,14 @@ export function settingsControls(
         if (!input.validity.valid) input.reportValidity();
       });
       control.onChange((value) => {
-        const error =
-          validateSetting(key, password ? value : value.trim()) || "";
+        const raw = password ? value : value.trim();
+        const error = validateSetting(key, raw) || "";
         input.setCustomValidity(error);
-        if (!error) run(() => save(key, password ? value : value.trim()));
+        if (!error) {
+          const normalized =
+            key === "idleMinutes" ? (raw === "" ? 0 : Number(raw)) : raw;
+          run(() => save(key, normalized));
+        }
       });
     });
     if (password) row.settingEl.addClass("al-password-setting");

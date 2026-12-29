@@ -77,6 +77,26 @@ type Operations = {
     { subject: number; hash: string },
     { cancelled: boolean },
   ];
+  roots: [
+    {},
+    {
+      mediaRoot: string;
+      mediaRootId: string;
+      cacheRoot: string;
+      cacheRootId: string;
+      offline?: boolean;
+    },
+  ];
+  rebindRoot: [
+    {},
+    {
+      mediaRoot: string;
+      mediaRootId: string;
+      cacheRoot: string;
+      cacheRootId: string;
+      offline?: boolean;
+    },
+  ];
   media: [
     {
       action: "entries" | "move" | "unlink" | "rmdir";
@@ -85,6 +105,7 @@ type Operations = {
       target?: string;
       size?: number;
       stamp?: string;
+      rootId?: string;
     },
     DirectoryItem[] | null,
   ];
@@ -117,7 +138,7 @@ type Operations = {
   ];
   bindingsSince: [
     { revision: number },
-    { revision: number; rows: Binding[] | null },
+    { revision: number; rootId?: string; mediaRoot?: string; rows: Binding[] | null },
   ];
   bindings: [{}, Binding[]];
   enqueue: [Job, number];

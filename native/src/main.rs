@@ -369,13 +369,22 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
     tx.commit()?;
     Ok(complete)
 }
-fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
+fn handle(db: &mut Connection, cwd: &Path, root: &Path, offline: bool, q: Value) -> R<Value> {
     match q["op"].as_str().unwrap_or("") {
         "subjectReceipts" | "planFeed" | "receipt" | "cancelReceipt" | "coordinates" | "media" => {
-            desktop::handle(db, root, &q)
+            if offline && q["op"] == "media" && q["cache"] != true {
+                return Err("configured media root is offline".into());
+            }
+            desktop::handle(db, cwd, root, &q)
         }
+        "roots" => storage::roots_info(cwd, root, offline),
         "shelfRead" | "shelfCommit" => library::handle(db, &q),
-        "scan" => refresh(db, root),
+        "scan" => {
+            if offline {
+                return Ok(json!({"added":0,"removed":0,"count":0,"offline":true}));
+            }
+            refresh(db, root)
+        }
         "follow" => mikan::follow(db, &q),
         "diagnostics" => storage::diagnostics(db),
         "health" => storage::health(db),
@@ -387,9 +396,15 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
             let rows = if q["revision"].as_i64() == Some(rev) {
                 Value::Null
             } else {
-                handle(db, root, json!({"op":"bindings"}))?
+                handle(db, cwd, root, offline, json!({"op":"bindings"}))?
             };
-            Ok(json!({"revision":rev,"rows":rows}))
+            Ok(json!({
+                "revision": rev,
+                "rootId": storage::root_id(root),
+                "mediaRoot": root.to_string_lossy().trim_start_matches(r"\\?\"),
+                "offline": offline,
+                "rows": rows
+            }))
         }
         "list" | "bindings" => {
             let sql = if q["op"] == "bindings" {
@@ -454,7 +469,9 @@ fn main() -> R<()> {
         return login::launch();
     }
     let base = std::env::current_dir()?;
-    let root = storage::configured_media_root(&base)?;
+    let mut root_state = storage::resolve_media_root(&base)?;
+    let mut root = root_state.path.clone();
+    let mut watched_root: Option<PathBuf> = None;
     let mut db = storage::open()?;
     db.busy_timeout(Duration::from_secs(4))?;
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? > 2 {
@@ -482,7 +499,10 @@ fn main() -> R<()> {
             let _ = tx.send(Input::Change(paths));
         }
     })?;
-    watcher.watch(&root, notify::RecursiveMode::Recursive)?;
+    if !root_state.offline {
+        watcher.watch(&root, notify::RecursiveMode::Recursive)?;
+        watched_root = Some(root.clone());
+    }
     let standalone = std::env::args().any(|v| v == "--daemon");
     let _daemon_lock = if standalone {
         let lock = fs::OpenOptions::new()
@@ -523,35 +543,54 @@ fn main() -> R<()> {
     loop {
         let now = Instant::now();
         if now >= deadline && !first_scan {
-            if standalone
-                && now >= next_feed
-                && (std::env::var_os("ANILINK_QB_URL").is_some()
-                    || std::env::var_os("ANILINK_LAB_QB_PORT").is_some())
-                && let Ok(origin) = std::env::var("ANILINK_RSS_ORIGINS")
-                    .or_else(|_| std::env::var("ANILINK_LAB_RSS_ORIGIN"))
+            if root_state.offline
+                && let Ok(rechecked) = storage::resolve_media_root(&base)
+                && !rechecked.offline
             {
-                next_feed = now + Duration::from_secs(600);
-                if let Err(e) = rss::refresh(&mut db, &root, &origin) {
-                    eprintln!("RSS: {e}")
+                if let Some(prev) = watched_root.take() {
+                    let _ = watcher.unwatch(&prev);
+                }
+                if watcher
+                    .watch(&rechecked.path, notify::RecursiveMode::Recursive)
+                    .is_ok()
+                {
+                    watched_root = Some(rechecked.path.clone());
+                    root = rechecked.path.clone();
+                    root_state = rechecked;
+                    next_full = now;
                 }
             }
-            let active = now >= next_full || !changes.is_empty();
-            let index = if now >= next_full {
-                next_full = now + Duration::from_secs(300);
-                refresh(&mut db, &root).map(|_| ())
-            } else if changes.is_empty() {
-                Ok(())
-            } else {
-                delta(&mut db, &root, &changes)
-            };
-            changes.clear();
-            if let Err(e) = index {
-                eprintln!("{e}");
-                next_full = now
-            } else if (active || standalone)
-                && let Err(e) = spool::process_tasks(&mut db, &root)
-            {
-                eprintln!("{e}")
+            if !root_state.offline {
+                if standalone
+                    && now >= next_feed
+                    && (std::env::var_os("ANILINK_QB_URL").is_some()
+                        || std::env::var_os("ANILINK_LAB_QB_PORT").is_some())
+                    && let Ok(origin) = std::env::var("ANILINK_RSS_ORIGINS")
+                        .or_else(|_| std::env::var("ANILINK_LAB_RSS_ORIGIN"))
+                {
+                    next_feed = now + Duration::from_secs(600);
+                    if let Err(e) = rss::refresh(&mut db, &root, &origin) {
+                        eprintln!("RSS: {e}")
+                    }
+                }
+                let active = now >= next_full || !changes.is_empty();
+                let index = if now >= next_full {
+                    next_full = now + Duration::from_secs(300);
+                    refresh(&mut db, &root).map(|_| ())
+                } else if changes.is_empty() {
+                    Ok(())
+                } else {
+                    delta(&mut db, &root, &changes)
+                };
+                changes.clear();
+                if let Err(e) = index {
+                    eprintln!("{e}");
+                    next_full = now
+                } else if (active || standalone)
+                    && let Err(e) = spool::process_tasks(&mut db, &base, &root)
+                {
+                    eprintln!("{e}")
+                }
             }
             deadline = Instant::now() + Duration::from_secs(30);
         }
@@ -622,7 +661,41 @@ fn main() -> R<()> {
             continue;
         }
         let id = req["id"].clone();
-        let response = match handle(&mut db, &root, req) {
+        if req["op"] == "rebindRoot" {
+            let response = match storage::resolve_media_root(&base) {
+                Ok(next) => {
+                    if let Some(prev) = watched_root.take() {
+                        let _ = watcher.unwatch(&prev);
+                    }
+                    if !next.offline {
+                        if let Err(e) = watcher.watch(&next.path, notify::RecursiveMode::Recursive)
+                        {
+                            json!({"id":id,"error":e.to_string(),"code":"EIO"})
+                        } else {
+                            watched_root = Some(next.path.clone());
+                            root = next.path.clone();
+                            root_state = next;
+                            next_full = Instant::now();
+                            match storage::roots_info(&base, &root, root_state.offline) {
+                                Ok(v) => json!({"id":id,"value":v}),
+                                Err(e) => json!({"id":id,"error":e.to_string(),"code":"EIO"}),
+                            }
+                        }
+                    } else {
+                        root = next.path.clone();
+                        root_state = next;
+                        match storage::roots_info(&base, &root, root_state.offline) {
+                            Ok(v) => json!({"id":id,"value":v}),
+                            Err(e) => json!({"id":id,"error":e.to_string(),"code":"EIO"}),
+                        }
+                    }
+                }
+                Err(e) => json!({"id":id,"error":e.to_string(),"code":"EIO"}),
+            };
+            writeln!(io::stdout(), "{}", response)?;
+            continue;
+        }
+        let response = match handle(&mut db, &base, &root, root_state.offline, req) {
             Ok(value) => json!({"id":id,"value":value}),
             Err(e) => {
                 let code = e.downcast_ref::<io::Error>().map(|e| match e.kind() {

@@ -98,8 +98,9 @@ test("remote danmaku uses the exact video name and discards ambiguous legacy XML
   const { p, requests } = remoteCacheFixture(t,
     ["same.mkv", "same.mp4", "same.xml", "same.mkv.anilink.xml"],
     { "/anime/same.mkv": "first video", "/anime/same.mp4": "second video", "/anime/same.mkv.anilink.xml": "exact XML" });
-  const first = { remotePath: "/anime/same.mkv" };
-  const second = { remotePath: "/anime/same.mp4" };
+  const first = { remotePath: "/anime/same.mkv", remoteStore: C.remoteMediaStore(p.state.settings) };
+  const second = { remotePath: "/anime/same.mp4", remoteStore: C.remoteMediaStore(p.state.settings) };
+  await assert.rejects(() => p.deleteRemoteMedia({ remotePath: "/anime/legacy.mkv" }), /归属标识/);
   await p.cacheRemoteVideo(first);
   await p.cacheRemoteVideo(second);
   const oldCache = path.join(path.dirname(second.path), "same.xml");

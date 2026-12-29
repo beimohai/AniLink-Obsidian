@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const ts = require("typescript");
+const esbuild = require("esbuild");
 
 const coreFiles = [
   "ui.ts",
@@ -18,16 +19,20 @@ const classMethods = new Map();
 const topFunctions = new Map();
 
 for (const name of coreFiles) {
-  const raw = fs.readFileSync(
+  const tsRaw = fs.readFileSync(
     path.join(__dirname, "../src/core", name),
     "utf8",
   );
+  const raw = esbuild.transformSync(tsRaw, {
+    loader: "ts",
+    target: "es2022",
+  }).code;
   const sourceFile = ts.createSourceFile(
     name,
     raw,
     ts.ScriptTarget.Latest,
     true,
-    ts.ScriptKind.TS,
+    ts.ScriptKind.JS,
   );
   for (const st of sourceFile.statements) {
     if (ts.isClassDeclaration(st) && st.name) {

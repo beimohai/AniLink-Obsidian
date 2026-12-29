@@ -79,30 +79,61 @@ function retryAfterMs(error: unknown) {
   return 60000;
 }
 export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
-  const state = host.state;
+  const state = host.state as AniLinkData.State & {
+    bgmAccountId?: string;
+    bgmCooldownUntil?: number;
+    bgmCooldowns?: Record<string, number>;
+    bgmAccountSwitched?: boolean;
+  };
   const token = state.settings.bgmToken;
   if (!token) return;
+  const tokTag = accountTag(token);
+  if (
+    state.bgmAccountSwitched &&
+    !state.bgmAccountId &&
+    typeof host.bgm().call === "function"
+  ) {
+    try {
+      const me = (await host.bgm().call("/v0/me")) as { username?: string };
+      if (stopped(host) || state.settings.bgmToken !== token) return;
+      if (me?.username) {
+        const verified = "bgm:" + me.username;
+        state.bgmAccountId = verified;
+        for (const j of state.queue as (Job & { account?: string })[]) {
+          if (j.account === tokTag) j.account = verified;
+        }
+      }
+    } catch (e) {
+      if (stopped(host) || state.settings.bgmToken !== token) return;
+      const status = httpStatus(e);
+      if (status === 401) {
+        state.syncError = "Bangumi 授权已过期或 Token 无效 (401)，请重新登录";
+        await host.persist();
+        return;
+      }
+    }
+  }
+  const currentAccount = state.bgmAccountId || tokTag;
+  const cooldownMap = state.bgmCooldowns || {};
   const cooldown = Number(
-    (state as AniLinkData.State & { bgmCooldownUntil?: number })
-      .bgmCooldownUntil || 0,
+    cooldownMap[currentAccount] ??
+      (!state.bgmCooldowns ? state.bgmCooldownUntil || 0 : 0),
   );
   if (cooldown > Date.now()) {
     if (!stopped(host)) retry(Math.max(1000, cooldown - Date.now()));
     return;
   }
-  const currentAccount =
-    (state as AniLinkData.State & { bgmAccountId?: string }).bgmAccountId ||
-    accountTag(token);
+  const isOwnedJob = (j: Job & { account?: string }) =>
+    j.account === currentAccount ||
+    j.account === tokTag ||
+    (!j.account && !state.bgmAccountSwitched);
   const failed = new Set<number>();
   let authFailed = false;
   let rateLimited = false;
   let delay = Infinity;
   for (let pass = 0; pass < 5; pass++) {
     const jobs = state.queue.filter(
-      (j) =>
-        !failed.has(j.showId) &&
-        (!(j as Job & { account?: string }).account ||
-          (j as Job & { account?: string }).account === currentAccount),
+      (j) => !failed.has(j.showId) && isOwnedJob(j as Job & { account?: string }),
     );
     if (!jobs.length) break;
     for (const job of jobs) {
@@ -146,9 +177,11 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
         if (status === 429) {
           rateLimited = true;
           const wait = retryAfterMs(e);
-          (
-            state as AniLinkData.State & { bgmCooldownUntil?: number }
-          ).bgmCooldownUntil = Date.now() + wait;
+          state.bgmCooldowns = {
+            ...(state.bgmCooldowns || {}),
+            [currentAccount]: Date.now() + wait,
+          };
+          state.bgmCooldownUntil = Date.now() + wait;
           await host.persist();
           if (!stopped(host)) retry(wait);
           return;
@@ -178,18 +211,13 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
       state.lastPush = Date.now();
       state.syncError =
         state.queue.find(
-          (j) =>
-            j.error &&
-            (!(j as Job & { account?: string }).account ||
-              (j as Job & { account?: string }).account === currentAccount),
+          (j) => j.error && isOwnedJob(j as Job & { account?: string }),
         )?.error || "";
       await host.persist();
     }
   }
-  const remaining = state.queue.some(
-    (j) =>
-      !(j as Job & { account?: string }).account ||
-      (j as Job & { account?: string }).account === currentAccount,
+  const remaining = state.queue.some((j) =>
+    isOwnedJob(j as Job & { account?: string }),
   );
   if (remaining && !stopped(host) && !authFailed)
     retry(Number.isFinite(delay) ? delay : 1000);

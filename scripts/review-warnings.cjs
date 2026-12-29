@@ -30,13 +30,21 @@ const { ESLint } = require('eslint');
     for (const message of result.messages)
       counts[message.ruleId || 'parser'] = (counts[message.ruleId || 'parser'] || 0) + 1;
   }
+  const totalWarnings = Object.values(counts).reduce((a, b) => a + b, 0);
+  const cssImportant = (fs.readFileSync('styles.css', 'utf8').match(/!important/g) || []).length;
+  const MAX_WARNINGS = 11610;
+  const MAX_CSS_IMPORTANT = 56;
   fs.mkdirSync('test-results', { recursive: true });
   fs.writeFileSync('test-results/warnings-review.json', JSON.stringify(results, null, 2) + '\n');
   console.log(JSON.stringify({
     errors,
+    totalWarnings,
+    maxWarnings: MAX_WARNINGS,
     rules: counts,
-    cssImportant: (fs.readFileSync('styles.css', 'utf8').match(/!important/g) || []).length,
+    cssImportant,
+    maxCssImportant: MAX_CSS_IMPORTANT,
     report: 'test-results/warnings-review.json',
   }, null, 2));
-  if (errors) process.exitCode = 1;
+  if (errors || totalWarnings > MAX_WARNINGS || cssImportant > MAX_CSS_IMPORTANT)
+    process.exitCode = 1;
 })().catch((error) => { console.error(error); process.exitCode = 1; });

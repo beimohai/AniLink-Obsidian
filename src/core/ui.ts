@@ -16,23 +16,21 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-const { Plugin, ItemView, Modal, Notice, requestUrl, Setting, PluginSettingTab, Platform, addIcon, setIcon, } = (require("obsidian"));
-let desktop;
-let shell;
-let fs;
-let path;
-let execFile;
-let spawn;
-let fsSync;
-let os;
-let crypto;
+const { Plugin: ObsidianPlugin, ItemView, Modal, Notice, requestUrl, Setting, PluginSettingTab, Platform, addIcon, setIcon, } = (require("obsidian"));
+let desktop: any;
+let shell: any;
+let fs: any;
+let path: any;
+let execFile: any;
+let spawn: any;
+let os: any;
+var crypto: Crypto;
 if (Platform.isDesktop) {
     desktop = (require("electron"));
     ({ shell } = desktop);
     fs = (require("fs/promises"));
     path = (require("path"));
     ({ execFile, spawn } = (require("child_process")));
-    fsSync = (require("fs"));
     os = (require("os"));
     crypto = (require("crypto"));
 }
@@ -100,6 +98,7 @@ function mediaFileKey(file) {
     return "local:" + C.mediaPathKey(file.path);
 }
 class Panel extends Modal {
+    [key: string]: any;
     constructor(p, title, render) {
         super(p.app);
         this.p = p;

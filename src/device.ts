@@ -381,6 +381,7 @@ export function redactSecrets(
   }
   return out;
 }
+const verifiedDeltaCache = new WeakMap<DeltaAdapter, Map<string, Records>>();
 export async function exchange(
   adapter: DeltaAdapter,
   folder: string,
@@ -395,16 +396,36 @@ export async function exchange(
       path.startsWith(folder + "/") &&
       /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1)),
   );
+  let cache = verifiedDeltaCache.get(adapter);
+  if (!cache) {
+    cache = new Map<string, Records>();
+    verifiedDeltaCache.set(adapter, cache);
+  }
+  const activeSet = new Set(files);
+  for (const key of cache.keys()) {
+    if (!activeSet.has(key)) cache.delete(key);
+  }
   const remote: Records = {};
-  const ownFiles: string[] = [];
+  const validOwnFiles: string[] = [];
+  let ownReadFailed = false;
   const skipped: string[] = [];
   for (const path of files) {
-    if (path.startsWith(folder + "/" + device + "-")) ownFiles.push(path);
+    const isOwn = path.startsWith(folder + "/" + device + "-");
+    const cachedRecords = cache.get(path);
+    if (cachedRecords) {
+      for (const [k, v] of Object.entries(cachedRecords)) {
+        const old = remote[k];
+        remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
+      }
+      if (isOwn) validOwnFiles.push(path);
+      continue;
+    }
     let doc: { version?: number; records?: Records };
     try {
       doc = JSON.parse(await adapter.read(path));
     } catch (e) {
       if (options?.resilient) {
+        if (isOwn) ownReadFailed = true;
         skipped.push(path);
         continue;
       }
@@ -417,6 +438,7 @@ export async function exchange(
       Array.isArray(doc.records)
     ) {
       if (options?.resilient) {
+        if (isOwn) ownReadFailed = true;
         skipped.push(path);
         continue;
       }
@@ -430,15 +452,18 @@ export async function exchange(
       )
     ) {
       if (options?.resilient) {
+        if (isOwn) ownReadFailed = true;
         skipped.push(path);
         continue;
       }
       throw Error("增量包校验失败");
     }
+    cache.set(path, validRecords);
     for (const [k, v] of Object.entries(validRecords)) {
       const old = remote[k];
       remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
     }
+    if (isOwn) validOwnFiles.push(path);
   }
   const union = merge(current, remote);
   const patch: Records = {};
@@ -451,7 +476,7 @@ export async function exchange(
   }
   const threshold = options?.compactThreshold ?? 16;
   const shouldCompact =
-    Boolean(adapter.remove) && ownFiles.length >= threshold;
+    Boolean(adapter.remove) && !ownReadFailed && validOwnFiles.length >= threshold;
   if (shouldCompact) {
     const owned: Records = {};
     let maxN = 0;
@@ -475,7 +500,7 @@ export async function exchange(
       if ((await adapter.read(checkpoint + ".tmp")) !== data)
         throw Error("增量检查点写入不完整");
       await adapter.rename(checkpoint + ".tmp", checkpoint);
-      for (const oldFile of ownFiles) {
+      for (const oldFile of validOwnFiles) {
         if (oldFile !== checkpoint)
           await adapter.remove!(oldFile).catch(() => {});
       }

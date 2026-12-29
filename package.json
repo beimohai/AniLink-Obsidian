@@ -1,6 +1,6 @@
 {
   "name": "obsidian-anilink",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "scripts": {
     "build": "node scripts/v2-build.cjs --base",
@@ -12,9 +12,9 @@
     "package": "npm run v2:package",
     "lab:package": "node scripts/v2-release.cjs",
     "lab:migrate": "node scripts/v2-migrate.cjs",
-    "lab:build": "tsc -p tsconfig.v2.json && cargo build --locked --manifest-path native/Cargo.toml --release && node scripts/v2-build.cjs --lab",
+    "lab:build": "tsc -p tsconfig.v2.json && tsc -p tsconfig.core.json && cargo build --locked --manifest-path native/Cargo.toml --release && node scripts/v2-build.cjs --lab",
     "lab:test": "npm run lab:build && cargo test --locked --manifest-path native/Cargo.toml --release && node test-results/lab.cjs && node tests/v2-parity.cjs",
-    "v2:build": "tsc -p tsconfig.v2.json && cargo build --locked --manifest-path native/Cargo.toml --release && node scripts/v2-build.cjs --prod",
+    "v2:build": "tsc -p tsconfig.v2.json && tsc -p tsconfig.core.json && cargo build --locked --manifest-path native/Cargo.toml --release && node scripts/v2-build.cjs --prod",
     "v2:package": "node scripts/v2-release.cjs --prod",
     "v2:smoke": "node tests/v2-smoke-prod.cjs",
     "v2:test": "npm run v2:build && npm run v2:smoke && npm run lab:test"

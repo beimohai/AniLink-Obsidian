@@ -152,9 +152,12 @@ fn checked(root: &Path, relative: &str) -> R<PathBuf> {
     }
     Ok(path)
 }
-fn media(root: &Path, q: &Value) -> R<Value> {
+fn media(cwd: &Path, root: &Path, q: &Value) -> R<Value> {
     let base = if q["cache"] == true {
-        let folder = root.parent().ok_or("parent")?.join("media-cache");
+        let folder = storage::cache_root(cwd)?;
+        if !folder.exists() {
+            return Err("cache directory missing".into());
+        }
         if folder.symlink_metadata()?.file_type().is_symlink() || folder.canonicalize()? != folder {
             return Err("unsafe cache".into());
         }
@@ -162,6 +165,12 @@ fn media(root: &Path, q: &Value) -> R<Value> {
     } else {
         root.to_owned()
     };
+    if let Some(expected_root_id) = q["rootId"].as_str().filter(|s| !s.is_empty()) {
+        let actual_root_id = storage::root_id(&base);
+        if expected_root_id != actual_root_id {
+            return Err("media root mismatch".into());
+        }
+    }
     let path = checked(&base, q["path"].as_str().ok_or("path")?)?;
     let op = q["action"].as_str().ok_or("action")?;
     if op == "entries" {
@@ -237,7 +246,7 @@ fn cancel_receipt(db: &mut Connection, q: &Value) -> R<Value> {
     Ok(json!({"cancelled": removed > 0}))
 }
 
-pub fn handle(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
+pub fn handle(db: &mut Connection, cwd: &Path, root: &Path, q: &Value) -> R<Value> {
     match q["op"].as_str() {
         Some("subjectReceipts") => {
             let mut stmt=db.prepare_cached("SELECT hash,episode FROM task_receipts WHERE subject=? AND episode>0 AND length(hash)=40")?;
@@ -252,7 +261,7 @@ pub fn handle(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
         Some("coordinates") => coordinates(db, q),
         Some("receipt") => receipt(db, q),
         Some("cancelReceipt") => cancel_receipt(db, q),
-        Some("media") => media(root, q),
+        Some("media") => media(cwd, root, q),
         _ => Err("unknown desktop operation".into()),
     }
 }

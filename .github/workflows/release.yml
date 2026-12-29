@@ -141,6 +141,54 @@ jobs:
               encoding="utf-8",
           )
           PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-release-assets
+          path: |
+            release-assets/*
+            release-notes.md
+          if-no-files-found: error
+
+  verify-final-release:
+    needs: [release]
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: final-release-assets
+          path: final-assets
+      - name: Unpack final platform bundle and run clean-vault smoke
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const manifest = JSON.parse(fs.readFileSync("final-assets/release-manifest.json", "utf8"));
+            const archive = `anilink-${manifest.version}-${process.platform}-${process.arch}.tar.gz`;
+            fs.rmSync("dist", { recursive: true, force: true });
+            fs.mkdirSync("dist", { recursive: true });
+            execFileSync("tar", ["-xzf", path.join("final-assets", archive), "-C", "dist"], { stdio: "inherit" });
+          '
+          npm run v2:smoke
+
+  publish-release:
+    needs: [verify-final-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: final-release-assets
+          path: release-assets
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: |
@@ -153,4 +201,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --title "AniLink $GITHUB_REF_NAME" --notes-file release-notes.md
+          gh release create "$GITHUB_REF_NAME" release-assets/main.js release-assets/manifest.json release-assets/styles.css release-assets/*.tar.gz release-assets/SHA256SUMS.txt release-assets/release-manifest.json --verify-tag --title "AniLink $GITHUB_REF_NAME" --notes-file release-assets/release-notes.md

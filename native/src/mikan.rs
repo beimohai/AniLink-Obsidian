@@ -282,7 +282,24 @@ pub fn releases(db: &mut Connection, show: &Value, url: &str) -> R<Value> {
                 fetched_any = true;
                 p
             }
-            Err(_) if fetched_any => break,
+            Err(_) if fetched_any => {
+                // Page 2+ failed: retain cached rows for this subject/group so we do not lose earlier pages.
+                if id > 0
+                    && let Ok(mut query) = db.prepare(
+                        "SELECT body FROM mikan_release WHERE subject=? AND grp=? ORDER BY updated DESC LIMIT 2000",
+                    )
+                    && let Ok(mut rows) = query.query(params![id, group])
+                {
+                    while let Ok(Some(r)) = rows.next() {
+                        if let Ok(raw_body) = r.get::<_, String>(0)
+                            && let Ok(item) = serde_json::from_str::<Value>(&raw_body)
+                        {
+                            collected.push(item);
+                        }
+                    }
+                }
+                break;
+            }
             Err(e) => {
                 if id > 0 {
                     let mut query = db.prepare(

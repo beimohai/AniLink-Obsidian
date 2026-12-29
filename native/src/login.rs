@@ -2,6 +2,42 @@ use super::*;
 use std::net::ToSocketAddrs;
 use std::process::{Command, Stdio};
 
+fn parse_idle_minutes(settings: &Value) -> Option<u64> {
+    let raw = settings["idleMinutes"].as_u64().or_else(|| {
+        settings["idleMinutes"]
+            .as_str()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    })?;
+    (raw > 0).then_some(raw.max(5) * 60)
+}
+
+pub fn is_qb_task_active(t: &Value) -> bool {
+    if t["dlspeed"].as_i64().unwrap_or(0) > 0 {
+        return true;
+    }
+    let state = t["state"].as_str().unwrap_or("").to_ascii_lowercase();
+    if state.is_empty()
+        || state.contains("downloading")
+        || state.contains("forceddl")
+        || state.contains("metadl")
+        || state.contains("queueddl")
+        || state.contains("stalleddl")
+        || state.contains("checking")
+        || state.contains("moving")
+        || state.contains("allocating")
+        || state.contains("unknown")
+    {
+        return true;
+    }
+    let incomplete =
+        t["progress"].as_f64().unwrap_or(0.0) < 1.0 || t["amount_left"].as_i64().unwrap_or(0) > 0;
+    let inactive_state = state.contains("missing")
+        || state.contains("error")
+        || state.contains("paused")
+        || state.contains("stopped");
+    incomplete && !inactive_state
+}
+
 fn parse_loopback_port(qb_url: &str) -> R<u16> {
     let rest = qb_url
         .strip_prefix("http://")
@@ -94,6 +130,20 @@ pub fn launch() -> R<()> {
     } else {
         Value::Null
     };
+    let (qb_url, port) = if is_prod {
+        if let Some(latest_url) = settings["qbUrl"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(latest_port) = parse_loopback_port(latest_url)
+        {
+            (latest_url.to_owned(), latest_port)
+        } else {
+            (qb_url, port)
+        }
+    } else {
+        (qb_url, port)
+    };
     let mut daemon = Command::new(std::env::current_exe()?);
     daemon
         .arg("--daemon")
@@ -111,10 +161,7 @@ pub fn launch() -> R<()> {
         daemon.env("ANILINK_RSS_ORIGINS", &origins);
         daemon.env("ANILINK_LAB_RSS_ORIGIN", &origins);
     }
-    let idle_secs = settings["idleMinutes"]
-        .as_u64()
-        .filter(|m| *m > 0)
-        .map(|m| m.max(5) * 60);
+    let idle_secs = parse_idle_minutes(&settings);
     let mut service = daemon.spawn()?;
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
@@ -162,14 +209,7 @@ pub fn launch() -> R<()> {
                     let rows: Value =
                         serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()?;
                     let arr = rows.as_array()?;
-                    Some(arr.iter().any(|t| {
-                        t["dlspeed"].as_i64().unwrap_or(0) > 0
-                            || t["progress"].as_f64().unwrap_or(0.0) < 1.0
-                                && !matches!(
-                                    t["state"].as_str(),
-                                    Some("pausedDL" | "stoppedDL" | "error" | "missingFiles")
-                                )
-                    }))
+                    Some(arr.iter().any(is_qb_task_active))
                 })();
                 match active {
                     Some(false) => {
@@ -179,10 +219,15 @@ pub fn launch() -> R<()> {
                             if let Some(ref c) = auth_cookie {
                                 stop = stop.header("Cookie", c);
                             }
-                            let _ = stop.send_empty();
-                            let _ = service.kill();
-                            let _ = service.wait();
-                            return Ok(());
+                            if stop
+                                .send_empty()
+                                .is_ok_and(|resp| resp.status().is_success())
+                            {
+                                let _ = service.kill();
+                                let _ = service.wait();
+                                return Ok(());
+                            }
+                            idle_since = None;
                         }
                     }
                     _ => idle_since = None,

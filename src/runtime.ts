@@ -5,7 +5,7 @@ import {
   upgrade,
   feedKey,
 } from "./mikan";
-import { configureLogin } from "./login";
+import { configureLogin, isLoginConfigured } from "./login";
 import { ShelfStore, type VaultDocument } from "./store";
 import { QueryCache, ShelfUpdates } from "./interface";
 import { Lane } from "./scheduler";
@@ -203,6 +203,38 @@ class Desktop extends (Base as new (
   private downloaderIdleSince: number | null = null;
   private downloaderLastActivity = 0;
   private ownedQbUrl = "";
+  private engineRoots?: {
+    mediaRoot: string;
+    mediaRootId: string;
+    cacheRoot: string;
+    cacheRootId: string;
+    offline?: boolean;
+  };
+  private activeMediaRoot() {
+    return this.engineRoots?.mediaRoot || join(this.dir, "media");
+  }
+  private activeCacheRoot() {
+    return this.engineRoots?.cacheRoot || join(this.dir, "media-cache");
+  }
+  private isOwnedQbProcessAlive() {
+    const proc = (
+      this as unknown as {
+        ownedQbProcess?: { pid?: number; startedAt?: number; url?: string };
+      }
+    ).ownedQbProcess;
+    if (!proc) return true;
+    if (proc.url && proc.url !== String(this.state.settings.qbUrl || "").trim())
+      return false;
+    if (typeof proc.pid === "number" && proc.pid > 0) {
+      try {
+        process.kill(proc.pid, 0);
+        return true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code === "ESRCH") return false;
+      }
+    }
+    return true;
+  }
   private isQbTaskActive(row: {
     state?: string;
     progress?: number;
@@ -232,6 +264,7 @@ class Desktop extends (Base as new (
     (
       this as unknown as { downloaderStartedByAniLink?: boolean }
     ).downloaderStartedByAniLink = false;
+    (this as unknown as { ownedQbProcess?: unknown }).ownedQbProcess = undefined;
     this.ownedQbUrl = "";
     this.downloaderIdleSince = null;
     window.clearInterval(this.idleShutdownTimer);
@@ -266,7 +299,8 @@ class Desktop extends (Base as new (
         !(this as unknown as { downloaderStartedByAniLink?: boolean })
           .downloaderStartedByAniLink ||
         !this.ownedQbUrl ||
-        activeUrl !== this.ownedQbUrl
+        activeUrl !== this.ownedQbUrl ||
+        !this.isOwnedQbProcessAlive()
       ) {
         this.revokeDownloaderOwnership();
         return;
@@ -310,15 +344,28 @@ class Desktop extends (Base as new (
     }, 15000);
     (this.idleShutdownTimer as unknown as NodeJS.Timeout).unref?.();
   }
+  async rebindMediaRoot() {
+    if (!this.engine) return;
+    this.engineRoots = await this.engine.call("rebindRoot", {});
+    this.fileRevision = -1;
+  }
+  isLoginSchedulerEnabled() {
+    return isLoginConfigured(this.dir, CHANNEL);
+  }
   async configureLoginScheduler(enabled: boolean, automatic = false) {
-    if (automatic) return;
+    if (automatic && !this.isLoginSchedulerEnabled()) return;
+    const targetHash = expectedEngineHash(
+      typeof ENGINE_HASHES === "object" && ENGINE_HASHES
+        ? ENGINE_HASHES
+        : ENGINE_HASH,
+    );
     configureLogin(
       this.dir,
       this.state.settings,
       this.state.shows
         .filter((s) => s.subscription.enabled && s.subscription.feed)
         .map((s) => s.subscription.feed),
-      ENGINE_HASH,
+      targetHash,
       enabled,
       CHANNEL,
     );
@@ -491,6 +538,17 @@ class Desktop extends (Base as new (
                   this.disposed
                 )
                   return;
+                const pendingSwitch = {
+                  from: before.feed,
+                  to: trial.subscription.feed,
+                  at: Date.now(),
+                };
+                (
+                  show as AniLinkData.Show & {
+                    pendingFeedUpgrade?: typeof pendingSwitch;
+                  }
+                ).pendingFeedUpgrade = pendingSwitch;
+                await this.persist();
                 let removedOld = false;
                 let committed = false;
                 try {
@@ -512,6 +570,11 @@ class Desktop extends (Base as new (
                   )
                     return;
                   show.subscription = trial.subscription;
+                  delete (
+                    show as AniLinkData.Show & {
+                      pendingFeedUpgrade?: typeof pendingSwitch;
+                    }
+                  ).pendingFeedUpgrade;
                   await this.persist();
                   committed = true;
                   core.record(this.state, show.title + " · 已切换蜜柑官方分类源");
@@ -529,6 +592,12 @@ class Desktop extends (Base as new (
                   ) {
                     await qb.removeSubscription(show).catch(() => {});
                     await qb.install(show, before).catch(() => {});
+                    delete (
+                      show as AniLinkData.Show & {
+                        pendingFeedUpgrade?: typeof pendingSwitch;
+                      }
+                    ).pendingFeedUpgrade;
+                    await this.persist().catch(() => {});
                   }
                 }
               } catch (e) {
@@ -828,7 +897,12 @@ class Desktop extends (Base as new (
     path: string,
     target?: string,
   ) {
-    return mediaOperation(this.engine, this.dir, action, path, target);
+    return mediaOperation(this.engine, this.dir, action, path, target, {
+      mediaRoot: this.activeMediaRoot(),
+      cacheRoot: this.activeCacheRoot(),
+      mediaRootId: this.engineRoots?.mediaRootId,
+      cacheRootId: this.engineRoots?.cacheRootId,
+    });
   }
   private opening = new Map<string, Promise<void>>();
   private settingsBrowser?: SettingsBrowser;
@@ -917,7 +991,22 @@ class Desktop extends (Base as new (
         ANILINK_CHANNEL: CHANNEL,
         ...(deviceFile ? { ANILINK_DEVICE_FILE: deviceFile } : {}),
       });
-      this.register(() => this.engine?.close());
+      this.register(() => {
+        const pending = (
+          this as unknown as { settingsUnloadTask?: Promise<unknown> }
+        ).settingsUnloadTask;
+        if (pending)
+          void Promise.resolve(pending).catch(() => {}).finally(() => {
+            this.engine?.close();
+          });
+        else this.engine?.close();
+      });
+      this.engine
+        .call("roots", {})
+        .then((roots) => {
+          if (!this.disposed) this.engineRoots = roots;
+        })
+        .catch(() => {});
     } catch (e) {
       void this.openRecoveryModal(
         "原生引擎启动失败，已保留原始数据并停止加载。",
@@ -1110,22 +1199,51 @@ class Desktop extends (Base as new (
   }
   private async applyIndex() {
     if (!this.engine) return;
+    // Fast-path: query engine revision before serializing the full shelf binding state.
+    if (
+      !this.pendingIndexSave &&
+      this.fileRevision >= 0 &&
+      Date.now() < this.checkAfter &&
+      this.lastIndex
+    ) {
+      const probe = await this.engine.call("bindingsSince", {
+        revision: this.fileRevision,
+      });
+      if (!probe.rows) return;
+    }
     const cached =
       !this.pendingIndexSave &&
       Date.now() < this.checkAfter &&
       this.lastIndex ===
-        this.fileRevision + ":" + bindingState(this.state.shows);
-    const { rows: files, revision } = await this.engine.call("bindingsSince", {
+        this.fileRevision +
+          ":" +
+          (this.engineRoots?.mediaRootId || "") +
+          ":" +
+          bindingState(this.state.shows);
+    const {
+      rows: files,
+      revision,
+      rootId,
+      mediaRoot,
+    } = await this.engine.call("bindingsSince", {
       revision: cached ? this.fileRevision : -1,
     });
+    if (mediaRoot && rootId) {
+      this.engineRoots = {
+        mediaRoot,
+        mediaRootId: rootId,
+        cacheRoot: this.activeCacheRoot(),
+        cacheRootId: this.engineRoots?.cacheRootId || "",
+      };
+    }
     if (!files) return;
     this.fileRevision = revision;
     if (this.disposed) return;
-    const snapshot = revision + ":";
+    const snapshot = revision + ":" + (rootId || "") + ":";
     const signature = () => snapshot + bindingState(this.state.shows);
     const before = signature();
     const { valid, retry } = await readBindings(
-      join(this.dir, "media"),
+      mediaRoot || this.activeMediaRoot(),
       files,
       core.localMediaIdentity,
     );
@@ -1146,7 +1264,7 @@ class Desktop extends (Base as new (
     target: string,
     opts: { verifyEpisode?: boolean } = {},
   ) {
-    const media = join(this.dir, "media");
+    const media = this.activeMediaRoot();
     const rel = [source, target].map((f) => relative(media, f));
     if (
       this.engine &&
@@ -1284,10 +1402,11 @@ class Desktop extends (Base as new (
     modal.titleEl.setText("AniLink 2.0 · 原生引擎");
     const root = modal.contentEl;
     const actions = root.createDiv(`${CSS_PREFIX}actions`);
+    const mediaDir = this.activeMediaRoot();
     const result = root.createEl("pre", {
-      text: "媒体目录 " + join(this.dir, "media"),
+      text: "媒体目录 " + mediaDir,
     });
-    const read = (f: string) => readFile(join(this.dir, "media", f), "utf8");
+    const read = (f: string) => readFile(join(mediaDir, f), "utf8");
     const run = (name: string, fn: (engine: Engine) => Promise<unknown>) => {
       const b = actions.createEl("button", { text: name });
       b.onclick = async () => {
@@ -1326,7 +1445,7 @@ class Desktop extends (Base as new (
       }),
     );
     run("合并弹幕", async (e) => {
-      const names = (await readdir(join(this.dir, "media"))).filter((n) =>
+      const names = (await readdir(mediaDir)).filter((n) =>
         /^danmaku(-[a-z0-9]+)?[.]xml$/i.test(n),
       );
       return e.call("merge", {

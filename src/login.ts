@@ -163,6 +163,56 @@ export function planLogin(
     description: isProd ? "AniLink 独立下载服务" : "AniLink Lab 独立下载服务",
   };
 }
+export function isLoginConfigured(
+  dir: string,
+  channel = typeof ANILINK_CHANNEL === "string" ? ANILINK_CHANNEL : "lab",
+  platform = process.platform,
+): boolean {
+  const resolvedDir = resolve(dir);
+  if (platform === "darwin") {
+    const home = process.env.HOME;
+    if (!home) return false;
+    const label = `com.beimohai.${channel === "prod" ? "anilink" : "anilink-lab"}.downloads`;
+    const plistPath = join(home, "Library", "LaunchAgents", `${label}.plist`);
+    if (!existsSync(plistPath)) return false;
+    const existing = readFileSync(plistPath, "utf8");
+    const m = existing.match(
+      /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/,
+    );
+    return !m || resolve(m[1]) === resolvedDir;
+  }
+  if (platform === "linux") {
+    const configHome =
+      process.env.XDG_CONFIG_HOME ||
+      (process.env.HOME ? join(process.env.HOME, ".config") : "");
+    if (!configHome) return false;
+    const desktopPath = join(
+      configHome,
+      "autostart",
+      `${channel === "prod" ? "anilink" : "anilink-lab"}-downloads.desktop`,
+    );
+    if (!existsSync(desktopPath)) return false;
+    const existing = readFileSync(desktopPath, "utf8");
+    const owner =
+      existing.match(/^X-AniLink-Vault=(.+)$/m)?.[1] ||
+      existing.match(/^Path=(.+)$/m)?.[1];
+    return !owner || resolve(owner.trim()) === resolvedDir;
+  }
+  if (platform === "win32" && process.env.APPDATA) {
+    const prefix = channel === "prod" ? "AniLink" : "AniLinkLab";
+    const file = join(
+      process.env.APPDATA,
+      "Microsoft",
+      "Windows",
+      "Start Menu",
+      "Programs",
+      "Startup",
+      prefix + "-downloads.lnk",
+    );
+    return existsSync(file);
+  }
+  return false;
+}
 export function configureLogin(
   dir: string,
   s: LoginSettings,
@@ -186,7 +236,19 @@ export function configureLogin(
       if (m && resolve(m[1]) !== resolvedDir)
         throw Error("检测到其他仓库或外部登录任务，未改动");
       if (!enabled) {
-        spawnSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
+        const listed = spawnSync("launchctl", ["list", label], {
+          stdio: "ignore",
+        });
+        if (!listed.error && listed.status === 0) {
+          const rm = spawnSync("launchctl", ["remove", label], {
+            encoding: "utf8",
+          });
+          if (rm.error) throw rm.error;
+          if (rm.status !== 0)
+            throw Error(
+              `移除 macOS LaunchAgent 失败 (${rm.status}): ${(rm.stderr || "").trim()}`,
+            );
+        }
         unlinkSync(plistPath);
         return;
       }
@@ -196,9 +258,8 @@ export function configureLogin(
     if (!existsSync(s.qbExe) || binaryDigest(plan.target) !== hash)
       throw Error("下载器不存在或引擎版本不匹配");
     mkdirSync(agentsDir, { recursive: true });
+    // Register LaunchAgent plist for next login without forcing immediate RunAtLoad execution.
     writeFileSync(plistPath, renderLaunchAgentPlist(label, plan), "utf8");
-    spawnSync("launchctl", ["unload", plistPath], { stdio: "ignore" });
-    spawnSync("launchctl", ["load", "-w", plistPath], { stdio: "ignore" });
     return;
   }
   if (process.platform === "linux") {

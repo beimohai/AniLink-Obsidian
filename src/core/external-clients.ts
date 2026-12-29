@@ -92,7 +92,7 @@ function torrentHashes(bytes, metadata = null) {
                 while (row < pos - 1) {
                     if (bytes[row++] !== 100)
                         throw invalid();
-                    const entry = { offset };
+                    const entry: Record<string, any> = { offset };
                     while (bytes[row] !== 101) {
                         const [a, b] = string(row);
                         const field = bytes.toString("ascii", a, b);
@@ -144,7 +144,7 @@ async function verifyJoinedPieces(plugin, meta, files) {
     }
     const buffer = Buffer.alloc(Math.min(block, 1048576));
     let position = 0, digest = crypto.createHash("sha1");
-    async function consume(end, handle) {
+    async function consume(end, handle?) {
         while (position < end) {
             if (plugin.disposed)
                 return false;
@@ -186,6 +186,7 @@ async function verifyJoinedPieces(plugin, meta, files) {
         return candidates;
 }
 class AniRssClient {
+    [key: string]: any;
     constructor(p) {
         this.p = p;
     }
@@ -237,10 +238,11 @@ class AniRssClient {
     }
 }
 class AutoBangumiClient {
+    [key: string]: any;
     constructor(p) {
         this.p = p;
     }
-    async call(endpoint, body, method = body === undefined ? "GET" : "POST") {
+    async call(endpoint, body?, method = body === undefined ? "GET" : "POST") {
         const s = this.p.state.settings;
         if (!s.abToken)
             throw Error("AutoBangumi 尚未连接，请打开追番后端配置");

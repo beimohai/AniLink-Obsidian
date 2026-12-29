@@ -39,18 +39,33 @@ function episodeRanges(values) {
 function episodeDownloadTag(showId, episodeId) {
   return `AniLink-${showId}-Episode-${episodeId}`;
 }
+function accountTag(token) {
+  const raw = String(token || "");
+  if (!raw) return "";
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return "acct:" + (hash >>> 0).toString(16).padStart(8, "0");
+}
 function queueJob(state, job) {
-  const found = state.queue.find((x) => x.key === job.key);
+  const account = job.account || state.bgmAccountId || accountTag(state.settings?.bgmToken) || "";
+  const found = state.queue.find(
+    (x) => x.key === job.key && (x.account || "") === account
+  );
   if (found) {
     found.payload = { ...found.payload, ...job.payload };
     found.error = "";
     found.attempts = 0;
     found.updated = Date.now();
     found.revision = (found.revision || 0) + 1;
+    if (account) found.account = account;
     return found;
   }
   const item = {
     ...job,
+    ...account ? { account } : {},
     attempts: 0,
     error: "",
     updated: Date.now(),
@@ -1286,7 +1301,19 @@ function remoteMediaStore(settings) {
   const address = String(settings.remoteAddress || "").trim();
   if (!address) return protocol;
   const url = new URL(address.includes("://") ? address : protocol + "://" + address);
-  return protocol + ":" + url.host.toLowerCase() + url.pathname.replace(/\/+$/, "");
+  const root = remoteMediaPath(settings.remoteDirectory || "") || "/";
+  const rawUser = String(settings.remoteUsername || "").trim().toLowerCase();
+  const acct = rawUser ? accountTag("u:" + rawUser).replace(/^acct:/, "u:") : "u:anon";
+  return (
+    protocol +
+    ":" +
+    url.host.toLowerCase() +
+    url.pathname.replace(/\/+$/, "") +
+    "#root=" +
+    root +
+    "#acct=" +
+    acct
+  );
 }
 /** @param {string} value */
 function remoteMediaPath(value) {

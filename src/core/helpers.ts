@@ -161,7 +161,7 @@ function alignDanmakuNode(node, cid, align) {
     return key;
 }
 function mergeDanmakuNodes(fresh, saved, alignments) {
-    const freshNodes = Array.from(fresh);
+    const freshNodes = Array.from(fresh) as any[];
     const keys = new Set(Array.from(freshNodes, (node) => node.getAttribute("anilink-key")));
     const rowIds = new Set(Array.from(freshNodes, (node) => node.getAttribute("p").split(",")[7]).filter(Boolean));
     const retained = [];

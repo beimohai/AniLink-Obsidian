@@ -703,9 +703,13 @@ function settingsControls(el, s, save, run) {
         if (!input.validity.valid) input.reportValidity();
       });
       control.onChange((value) => {
-        const error = validateSetting(key, password ? value : value.trim()) || "";
+        const raw = password ? value : value.trim();
+        const error = validateSetting(key, raw) || "";
         input.setCustomValidity(error);
-        if (!error) run(() => save(key, password ? value : value.trim()));
+        if (!error) {
+          const normalized = key === "idleMinutes" ? raw === "" ? 0 : Number(raw) : raw;
+          run(() => save(key, normalized));
+        }
       });
     });
     if (password) row.settingEl.addClass("al-password-setting");
@@ -924,23 +928,21 @@ function saveSnapshot(host) {
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-const { Plugin, ItemView, Modal, Notice, requestUrl, Setting, PluginSettingTab, Platform, addIcon, setIcon } = require("obsidian");
+const { Plugin: ObsidianPlugin, ItemView, Modal, Notice, requestUrl, Setting, PluginSettingTab, Platform, addIcon, setIcon } = require("obsidian");
 let desktop;
 let shell;
 let fs;
 let path;
 let execFile;
 let spawn;
-let fsSync;
 let os;
-let crypto;
+var crypto;
 if (Platform.isDesktop) {
   desktop = require("electron");
   ({ shell } = desktop);
   fs = require("fs/promises");
   path = require("path");
   ({ execFile, spawn } = require("child_process"));
-  fsSync = require("fs");
   os = require("os");
   crypto = require("crypto");
 }
@@ -985,18 +987,33 @@ function episodeRanges(values) {
 function episodeDownloadTag(showId, episodeId) {
   return `AniLink-${showId}-Episode-${episodeId}`;
 }
+function accountTag(token) {
+  const raw = String(token || "");
+  if (!raw) return "";
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return "acct:" + (hash >>> 0).toString(16).padStart(8, "0");
+}
 function queueJob(state, job) {
-  const found = state.queue.find((x) => x.key === job.key);
+  const account = job.account || state.bgmAccountId || accountTag(state.settings?.bgmToken) || "";
+  const found = state.queue.find(
+    (x) => x.key === job.key && (x.account || "") === account
+  );
   if (found) {
     found.payload = { ...found.payload, ...job.payload };
     found.error = "";
     found.attempts = 0;
     found.updated = Date.now();
     found.revision = (found.revision || 0) + 1;
+    if (account) found.account = account;
     return found;
   }
   const item = {
     ...job,
+    ...account ? { account } : {},
     attempts: 0,
     error: "",
     updated: Date.now(),
@@ -2230,7 +2247,19 @@ function remoteMediaStore(settings) {
   const address = String(settings.remoteAddress || "").trim();
   if (!address) return protocol;
   const url = new URL(address.includes("://") ? address : protocol + "://" + address);
-  return protocol + ":" + url.host.toLowerCase() + url.pathname.replace(/\/+$/, "");
+  const root = remoteMediaPath(settings.remoteDirectory || "") || "/";
+  const rawUser = String(settings.remoteUsername || "").trim().toLowerCase();
+  const acct = rawUser ? accountTag("u:" + rawUser).replace(/^acct:/, "u:") : "u:anon";
+  return (
+    protocol +
+    ":" +
+    url.host.toLowerCase() +
+    url.pathname.replace(/\/+$/, "") +
+    "#root=" +
+    root +
+    "#acct=" +
+    acct
+  );
 }
 /** @param {string} value */
 function remoteMediaPath(value) {
@@ -3172,9 +3201,24 @@ class Dashboard extends ItemView {
     };
     if (!this.alignmentObserver) {
       this.alignmentObserver = true;
-      const resize = () => window.requestAnimationFrame(() => this.alignWorkspace());
+      this.alignFrame = 0;
+      const resize = () => {
+        if (this.alignFrame)
+          return;
+        this.alignFrame = window.requestAnimationFrame(() => {
+          this.alignFrame = 0;
+          if (this.contentEl?.isConnected)
+            this.alignWorkspace();
+        });
+      };
       window.addEventListener("resize", resize);
-      this.register(() => window.removeEventListener("resize", resize));
+      this.register(() => {
+        window.removeEventListener("resize", resize);
+        if (this.alignFrame) {
+          window.cancelAnimationFrame(this.alignFrame);
+          this.alignFrame = 0;
+        }
+      });
     }
     this.alignWorkspace();
   }
@@ -3549,7 +3593,7 @@ class Dashboard extends ItemView {
   }
 }
 
-class AniLink extends Plugin {
+class AniLink extends ObsidianPlugin {
       get bundledAudioScript() { return "# AniLink-Obsidian\n# Copyright (C) 2026 北漠海 (beimohai)\n#\n# This program is free software: you can redistribute it and/or modify\n# it under the terms of the GNU Affero General Public License as published by\n# the Free Software Foundation, either version 3 of the License, or\n# (at your option) any later version.\n#\n# This program is distributed in the hope that it will be useful,\n# but WITHOUT ANY WARRANTY; without even the implied warranty of\n# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the\n# GNU Affero General Public License for more details.\n#\n# You should have received a copy of the GNU Affero General Public License\n# along with this program. If not, see <https://www.gnu.org/licenses/>.\n\n\"\"\"Estimate target_time = source_time + offset from matching audio windows.\"\"\"\nimport argparse, json, subprocess, time\nfrom pathlib import Path\nimport numpy as np\n\n\nOPENING_SECONDS = 180\nINITIAL_SAMPLE_FRACTIONS = (.2, .5, .8)\nRETRY_SAMPLE_FRACTIONS = (.1, .35, .65)\n\n\ndef audio(filename, ffmpeg, start=0, duration=OPENING_SECONDS):\n    headers = ['-headers', 'Referer: https://www.bilibili.com/\\r\\n',\n               '-user_agent', 'Mozilla/5.0'] if filename.startswith('https://') else []\n    seek = ['-ss', str(start)] if start else []\n    result = subprocess.run([ffmpeg, '-v', 'error', *headers, *seek, '-i', filename, '-t', str(duration),\n                             '-vn', '-ac', '1', '-ar', '2000', '-f', 'f32le', '-'],\n                            capture_output=True, check=True, timeout=45)\n    return np.frombuffer(result.stdout, dtype='<f4').astype(np.float64)\n\n\ndef align_spectral(source, target, rate=2000):\n    source = source[:OPENING_SECONDS * rate]\n    target = target[:OPENING_SECONDS * rate]\n    if min(len(source), len(target)) < 24 * rate:\n        raise ValueError(\"Need at least 24 seconds of opening audio\")\n    def fingerprint(signal):\n        frames=np.lib.stride_tricks.sliding_window_view(signal,256)[::40]\n        spectrum=np.abs(np.fft.rfft(frames*np.hanning(256),axis=1))**2\n        bands=np.stack([np.log1p(spectrum[:,lo:hi].mean(axis=1)*1000) for lo,hi in [(2,5),(5,9),(9,15),(15,24),(24,38),(38,58),(58,85),(85,125)]],axis=1)\n        return (bands-bands.mean(axis=0))/np.maximum(bands.std(axis=0),.001)\n    a,b=fingerprint(source),fingerprint(target);window=400;matches=[]\n    def match(fraction):\n        start=int((min(len(a),len(b))-window)*fraction);sample=a[start:start+window];sample=sample-sample.mean(axis=0)\n        size=1<<(len(b)+window-1).bit_length()\n        corr=np.fft.irfft(np.fft.rfft(b,size,axis=0)*np.fft.rfft(sample[::-1],size,axis=0),size,axis=0)[window-1:len(b)].sum(axis=1)\n        cumulative=np.concatenate(([0],np.cumsum((b*b).sum(axis=1))))\n        score=corr/np.sqrt(np.maximum((cumulative[window:]-cumulative[:-window])*(sample*sample).sum(),1e-20))\n        best=int(score.argmax());return {'source':start*.02,'target':best*.02,'offset':round((best-start)*.02,3),'score':float(score[best])}\n    def consensus(anchors):\n        reliable = [anchor for anchor in anchors if anchor['score'] >= .55]\n        clusters = [\n            [anchor for anchor in reliable if candidate['offset'] <= anchor['offset'] <= candidate['offset'] + .15]\n            for candidate in reliable\n        ]\n        return max(clusters, key=lambda group: (len(group), sum(anchor['score'] for anchor in group)), default=[])\n    matches = [match(fraction) for fraction in INITIAL_SAMPLE_FRACTIONS]\n    accepted = consensus(matches)\n    retried = bool(len(accepted) < 3 or np.median([anchor[\"score\"] for anchor in accepted]) < .6)\n    if retried:\n        # One extra batch only. A failed result exits instead of scheduling another retry.\n        matches.extend(match(fraction) for fraction in RETRY_SAMPLE_FRACTIONS)\n        accepted = consensus(matches)\n    if len(accepted) < 3 or np.median([anchor['score'] for anchor in accepted]) < .6:\n        raise ValueError('Opening audio confidence too low after retry ' + json.dumps(matches))\n    competing = consensus([anchor for anchor in matches if anchor not in accepted])\n    if len(competing) >= 3:\n        raise ValueError('Ambiguous opening audio offsets ' + json.dumps(matches))\n    return {'offsetSeconds':float(np.median([anchor['offset'] for anchor in accepted])),\n            'anchors':accepted, 'rejectedAnchors':[anchor for anchor in matches if anchor not in accepted],\n            'retried':retried, 'sampling':'opening-consensus-v2'}\n\n\n\ndef verify_episode(read_source, read_target, opening_offset=0):\n    # Different episodes often share the same opening. Require matching scenes\n    # at two separate points in the feature with agreeing time offsets.\n    matches = []\n    for at in (240, 390, 540):\n        start = max(0., round(at - opening_offset - 55, 2))\n        try:\n            scene = align_spectral(read_target(at, 40), read_source(start, 150))\n        except ValueError:\n            continue\n        source_at = round(start + scene['offsetSeconds'], 3)\n        matches.append({'source': source_at, 'target': at, 'offset': round(at - source_at, 3),\n                        'score': float(np.median([anchor['score'] for anchor in scene['anchors']]))})\n    accepted = max(\n        ([match for match in matches if abs(match['offset'] - origin['offset']) <= .25] for origin in matches),\n        key=lambda group: (len(group), sum(match['score'] for match in group)), default=[],\n    )\n    if len(accepted) < 2:\n        raise ValueError('Episode audio does not match')\n    return {'offsetSeconds': float(np.median([match['offset'] for match in accepted])),\n            'anchors': accepted, 'rejectedAnchors': [match for match in matches if match not in accepted],\n            'sampling': 'episode-audio-consensus'}\n\n\nif __name__ == '__main__':\n    parser=argparse.ArgumentParser()\n    parser.add_argument('source');parser.add_argument('target')\n    parser.add_argument('--ffmpeg',default='ffmpeg')\n    parser.add_argument('--verify-episode', action='store_true')\n    parser.add_argument('--xml');parser.add_argument('--output')\n    args=parser.parse_args();started=time.perf_counter()\n    try:\n        result = align_spectral(audio(args.source, args.ffmpeg), audio(args.target, args.ffmpeg))\n    except ValueError:\n        if not args.verify_episode:\n            raise\n        result = None\n    if args.verify_episode:\n        result = verify_episode(\n            lambda start, duration: audio(args.source, args.ffmpeg, start, duration),\n            lambda start, duration: audio(args.target, args.ffmpeg, start, duration),\n            result['offsetSeconds'] if result else 0,\n        )\n    if args.xml:\n        import xml.etree.ElementTree as ET\n        if not args.output or Path(args.xml).resolve()==Path(args.output).resolve():\n            raise ValueError('Provide a separate output XML path')\n        tree=ET.parse(args.xml)\n        for node in list(tree.getroot()):\n            if node.tag!='d':continue\n            fields=node.attrib['p'].split(',');stamp=float(fields[0])+result['offsetSeconds']\n            if stamp<0:tree.getroot().remove(node)\n            else:fields[0]=str(round(stamp,3));node.set('p',','.join(fields))\n        with open(args.output,'xb') as handle:tree.write(handle,encoding='utf-8',xml_declaration=True)\n    result['elapsedSeconds']=time.perf_counter()-started\n    print(json.dumps(result))\n\n\n\n\n"; }
     get bundledFocusScript() { return "# AniLink-Obsidian\n# Copyright (C) 2026 北漠海 (beimohai)\n#\n# This program is free software: you can redistribute it and/or modify\n# it under the terms of the GNU Affero General Public License as published by\n# the Free Software Foundation, either version 3 of the License, or\n# (at your option) any later version.\n#\n# This program is distributed in the hope that it will be useful,\n# but WITHOUT ANY WARRANTY; without even the implied warranty of\n# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the\n# GNU Affero General Public License for more details.\n#\n# You should have received a copy of the GNU Affero General Public License\n# along with this program. If not, see <https://www.gnu.org/licenses/>.\n\nparam([string]$Executable)\n$ErrorActionPreference = 'Stop'\nAdd-Type -AssemblyName System.Windows.Forms\nAdd-Type @'\nusing System;\nusing System.Runtime.InteropServices;\npublic static class AniLinkPlayerWindow {\n  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr window, int command);\n  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr window);\n  [DllImport(\"user32.dll\")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);\n}\n'@\nfor ($attempt = 0; $attempt -lt 30; $attempt++) {\n  $player = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Executable -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1\n  if ($player) {\n    $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea\n    [AniLinkPlayerWindow]::ShowWindow($player.MainWindowHandle, 9) | Out-Null\n    [AniLinkPlayerWindow]::SetWindowPos($player.MainWindowHandle, [IntPtr]::Zero, $area.X, $area.Y, $area.Width, $area.Height, 0x0040) | Out-Null\n    [AniLinkPlayerWindow]::SetForegroundWindow($player.MainWindowHandle) | Out-Null\n    break\n  }\n  Start-Sleep -Milliseconds 250\n}\n"; }
     get bundledSchedulerScripts() { return {"download-scheduler.ps1":"# AniLink-Obsidian\n# Copyright (C) 2026 北漠海 (beimohai)\n#\n# This program is free software: you can redistribute it and/or modify\n# it under the terms of the GNU Affero General Public License as published by\n# the Free Software Foundation, either version 3 of the License, or\n# (at your option) any later version.\n#\n# This program is distributed in the hope that it will be useful,\n# but WITHOUT ANY WARRANTY; without even the implied warranty of\n# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the\n# GNU Affero General Public License for more details.\n#\n# You should have received a copy of the GNU Affero General Public License\n# along with this program. If not, see <https://www.gnu.org/licenses/>.\n\nparam([switch]$InspectOnly, [switch]$Once, [switch]$ManageRunning, [string]$ConfigPath = (Join-Path $PSScriptRoot 'scheduler.json'))\n$ErrorActionPreference = 'Stop'\n$taskRoot = Split-Path -Parent ([IO.Path]::GetFullPath($ConfigPath))\n$taskMutex = [Threading.Mutex]::new($false, 'Local\\AniLinkDownloadScheduler')\nif (-not $InspectOnly) {\n try { $schedulerAcquired = $taskMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $schedulerAcquired = $true }\n if (-not $schedulerAcquired) { $taskMutex.Dispose(); exit }\n}\n$owned = $false\n$idleSince = $null\n$nextStart = [datetime]::MinValue\n$startedAt = [datetime]::MinValue\n$refreshed = $false\ntry {\n do {\n  try {\n   $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json\n   if ($config.deviceSettingsFile -and (Test-Path -LiteralPath $config.deviceSettingsFile)) {\n    $settings = (Get-Content -LiteralPath $config.deviceSettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json).settings\n   } else { $settings = $null }\n   if (-not $settings.qbUrl) {\n    $document = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json\n    $legacy = if ($document.state) { $document.state.settings } else { $document.settings }\n    if (-not $legacy) { throw 'AniLink settings document is missing.' }\n    if ($settings) {\n     foreach ($entry in $settings.PSObject.Properties) { $legacy | Add-Member -MemberType NoteProperty -Name $entry.Name -Value $entry.Value -Force }\n    }\n    $settings = $legacy\n   }\n   $mode = if ($Once) { 'once' } else { $settings.downloadMode }\n   if ($mode -eq 'off' -or -not $mode) { break }\n   $wake = [Math]::Max(5, [int]$settings.wakeMinutes)\n   $idle = [Math]::Min(120, [Math]::Max(1, [int]$settings.idleMinutes))\n   $running = @(Get-CimInstance Win32_Process -Filter \"Name='qbittorrent.exe'\" | Where-Object { $_.ExecutablePath -eq $config.exe })\n   if ($InspectOnly) {\n    @{ mode=$mode; running=($running.Count -gt 0); wakeMinutes=$wake; idleMinutes=$idle; startup=(Test-Path -LiteralPath \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AniLink-downloads.lnk\") } | ConvertTo-Json -Compress\n    break\n   }\n    if (($ManageRunning -or $Once) -and $running.Count -and -not $owned) { $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false }\n    if ($ManageRunning -and -not $running.Count) { break }\n    if (-not $running.Count -and (Get-Date) -ge $nextStart) {\n    $args = @('--no-splash')\n    if ($config.profile) { $args = @(\"--profile=$($config.profile)\") + $args }\n    Start-Process -FilePath $config.exe -ArgumentList $args -WindowStyle Minimized\n    $owned = $true; $startedAt = Get-Date; $idleSince = $null; $refreshed = $false\n   }\n   if ($owned) {\n    $root = $settings.qbUrl.TrimEnd('/')\n    $uri = [uri]$root\n    if ($uri.Host -notin @('127.0.0.1', 'localhost', '::1')) { throw 'Local scheduler requires loopback qBittorrent.' }\n    Invoke-WebRequest -Uri \"$root/api/v2/auth/login\" -Method Post -Body @{username=$settings.qbUser; password=$settings.qbPassword} -SessionVariable qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     if (-not $refreshed) {\n      $feeds = Invoke-RestMethod -Uri \"$root/api/v2/rss/items\" -WebSession $qbSession -TimeoutSec 20\n      $retired = @{}\n      if ($config.dataFile -and (Test-Path -LiteralPath $config.dataFile)) {\n       $snapshot = Get-Content -LiteralPath $config.dataFile -Raw -Encoding UTF8 | ConvertFrom-Json\n       $library = if ($snapshot.state) { $snapshot.state } else { $snapshot }\n       foreach ($show in $library.shows) {\n        if (-not $show.pendingFeedRemoval -or $show.subscription.feed -or $show.id -notmatch '^[1-9][0-9]*$') { continue }\n        $id = $show.id\n        $key = \"AniLink-${id}\"\n        $retired[$key] = $true\n       }\n       if ($retired.Count) {\n        $rules = Invoke-RestMethod -Uri \"$root/api/v2/rss/rules\" -WebSession $qbSession -TimeoutSec 20\n        foreach ($key in $retired.Keys) {\n         if ($rules.PSObject.Properties[$key]) { Invoke-WebRequest -Uri \"$root/api/v2/rss/removeRule\" -Method Post -Body @{ruleName=$key} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null }\n         if ($feeds.PSObject.Properties[$key]) { Invoke-WebRequest -Uri \"$root/api/v2/rss/removeItem\" -Method Post -Body @{path=$key} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null }\n        }\n       }\n      }\n      foreach ($feed in $feeds.PSObject.Properties) { if (-not $retired[$feed.Name] -and $feed.Name -like 'AniLink*') { Invoke-WebRequest -Uri \"$root/api/v2/rss/refreshItem\" -Method Post -Body @{itemPath=$feed.Name} -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null } }\n      $refreshed = $true\n     }\n    $tasks = Invoke-RestMethod -Uri \"$root/api/v2/torrents/info\" -WebSession $qbSession -TimeoutSec 20\n    # Only the plugin can verify bindings and safely retire its own completed tasks.\n    # Missing, errored and stopped tasks cannot make download progress.\n    $pending = @($tasks | Where-Object {\n     ([int64]$_.dlspeed -gt 0) -or\n     ($_.state -match 'downloading|forcedDL|metaDL|queuedDL|stalledDL|checking|moving|allocating|unknown') -or\n     (([double]$_.progress -lt 1 -or [int64]$_.amount_left -gt 0) -and $_.state -notmatch 'missing|error|paused|stopped')\n    })\n    if ($pending.Count) { $idleSince = $null }\n    elseif (-not $idleSince) { $idleSince = Get-Date }\n    if (($mode -eq 'once' -or $mode -eq 'cycle') -and $idleSince -and ((Get-Date)-$idleSince).TotalMinutes -ge $idle -and ((Get-Date)-$startedAt).TotalMinutes -ge $idle) {\n     Invoke-WebRequest -Uri \"$root/api/v2/app/shutdown\" -Method Post -WebSession $qbSession -TimeoutSec 20 -UseBasicParsing | Out-Null\n     $owned = $false; $idleSince = $null\n     if ($mode -eq 'once') {\n      @{checked=(Get-Date).ToString('o');mode=$mode;ownsDownloader=$false;pendingDownloads=0;state='idle-exit';error=$null} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n      break\n     }\n     $nextStart = (Get-Date).AddMinutes($wake)\n    }\n   }\n   @{checked=(Get-Date).ToString('o');mode=$mode;ownsDownloader=$owned;idleSince=($idleSince);pendingDownloads=$pending.Count;nextStart=$nextStart.ToString('o');error=$null} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n  } catch {\n   $idleSince = $null\n   if ($InspectOnly) { throw }\n   @{checked=(Get-Date).ToString('o');error=$_.Exception.Message} | ConvertTo-Json -Compress | Set-Content -LiteralPath \"$taskRoot\\scheduler-status.json\" -Encoding UTF8\n  }\n  if (-not $InspectOnly) { Start-Sleep -Seconds 15 }\n  } while (-not $InspectOnly)\n} finally {\n if (-not $InspectOnly) { $taskMutex.ReleaseMutex() }\n $taskMutex.Dispose()\n}\n","install-scheduler.ps1":"# AniLink-Obsidian\n# Copyright (C) 2026 北漠海 (beimohai)\n#\n# This program is free software: you can redistribute it and/or modify\n# it under the terms of the GNU Affero General Public License as published by\n# the Free Software Foundation, either version 3 of the License, or\n# (at your option) any later version.\n#\n# This program is distributed in the hope that it will be useful,\n# but WITHOUT ANY WARRANTY; without even the implied warranty of\n# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the\n# GNU Affero General Public License for more details.\n#\n# You should have received a copy of the GNU Affero General Public License\n# along with this program. If not, see <https://www.gnu.org/licenses/>.\n\nparam(\n [string]$PluginDataPath,\n [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'AniLink\\services'),\n [string]$QbExe,\n [string]$QbProfile = '',\n [string]$DeviceSettingsPath = '',\n [switch]$Uninstall\n)\n$ErrorActionPreference = 'Stop'\n$startup = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Startup\\AniLink-downloads.lnk'\nif ($Uninstall) {\n if (Test-Path -LiteralPath $startup) { Remove-Item -LiteralPath $startup }\n Write-Output 'AniLink login startup shortcut removed; downloads and files were not changed.'\n exit\n}\nif (-not $PluginDataPath -or -not (Test-Path -LiteralPath $PluginDataPath -PathType Leaf)) { throw 'A configured AniLink data.json path is required.' }\n$settingsPath = if ($DeviceSettingsPath) { $DeviceSettingsPath } else { $PluginDataPath }\n$dataDocument = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json\nif (-not $dataDocument.state.settings -and -not $dataDocument.settings) { throw 'The selected data document has no AniLink settings.' }\nif (-not (Test-Path -LiteralPath $QbExe -PathType Leaf)) { throw 'qBittorrent executable does not exist.' }\nif ($DeviceSettingsPath -and -not (Test-Path -LiteralPath $DeviceSettingsPath -PathType Leaf)) { throw 'AniLink device settings file does not exist.' }\nNew-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null\n$target = Join-Path $InstallRoot 'download-scheduler.ps1'\nif ([IO.Path]::GetFullPath($target) -ne [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'download-scheduler.ps1'))) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'download-scheduler.ps1') -Destination $target -Force }\nif ($QbProfile -and -not (Test-Path -LiteralPath $QbProfile -PathType Container)) { throw 'qBittorrent profile directory does not exist.' }\n$configFile = Join-Path $InstallRoot 'scheduler.json'\n$tempFile = Join-Path $InstallRoot ([IO.Path]::GetRandomFileName())\n@{dataFile=[IO.Path]::GetFullPath($PluginDataPath);deviceSettingsFile=if($DeviceSettingsPath){[IO.Path]::GetFullPath($DeviceSettingsPath)}else{''};exe=[IO.Path]::GetFullPath($QbExe);profile=if($QbProfile){[IO.Path]::GetFullPath($QbProfile)}else{''}} | ConvertTo-Json | Set-Content -LiteralPath $tempFile -Encoding UTF8\nif (Test-Path -LiteralPath $configFile) { [IO.File]::Replace($tempFile, $configFile, \"$configFile.bak\") }\nelse { [IO.File]::Move($tempFile, $configFile) }\n$shell = New-Object -ComObject WScript.Shell\n$shortcut = $shell.CreateShortcut($startup)\n$shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'\n$shortcut.Arguments = \"-NoProfile -WindowStyle Hidden -File `\"$target`\" -Once\"\n$shortcut.WorkingDirectory = $InstallRoot\n$shortcut.WindowStyle = 7\n$shortcut.Save()\nWrite-Output 'AniLink login startup shortcut created; it takes effect at the next login.'\n"}; }
@@ -3828,10 +3872,7 @@ class AniLink extends Plugin {
           await this.armIdleShutdown();
         }
       });
-    if (process.platform !== "win32")
-      return;
-    const shortcut = path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "AniLink-downloads.lnk");
-    if (fsSync.existsSync(shortcut))
+    if (this.isLoginSchedulerEnabled?.())
       this.background("\u66F4\u65B0\u5F00\u673A\u8C03\u5EA6\u5668", () => this.configureLoginScheduler(true, true));
   }
   async open() {
@@ -5144,7 +5185,7 @@ class AniLink extends Plugin {
       const registry = await new Promise((resolve, reject) => execFile("reg.exe", [
         "query",
         "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
-      ], { windowsHide: true }, (e, out) => e ? reject(e) : resolve(out)));
+      ], { windowsHide: true }, (e, out) => e ? reject(e) : resolve(String(out || ""))));
       const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(registry);
       const address = registry.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i)?.[1]?.trim();
       const local2 = address?.match(/^(?:http=)?(127\.0\.0\.1|localhost):(\d+)$/i);
@@ -6036,6 +6077,17 @@ class AniLink extends Plugin {
     this.settingsUnloadTask.catch((error) => console.error("AniLink \u9000\u51FA\u4FDD\u5B58\u5931\u8D25", error));
     settingsUnload.call(this);
   }
+  onBgmTokenChanged(oldToken, _newToken) {
+    const oldAccount = this.state.bgmAccountId || (oldToken ? bgmAccountTag(oldToken) : "legacy:unowned");
+    for (const job of this.state.queue || []) {
+      if (!job.account)
+        job.account = oldAccount;
+    }
+    this.state.bgmAccountId = "";
+    this.state.bgmAccountSwitched = true;
+    this.queries?.clear();
+    window.clearTimeout(this.pushRetryTimer);
+  }
   sync() {
     if (this.syncPromise)
       return this.syncPromise;
@@ -6043,7 +6095,33 @@ class AniLink extends Plugin {
       const token = this.state.settings.bgmToken;
       if (!token)
         return;
-      const cooldown = Number(this.state.bgmCooldownUntil || 0);
+      const tokTag = bgmAccountTag(token);
+      if (this.state.bgmAccountSwitched && !this.state.bgmAccountId && typeof this.bgm()?.call === "function") {
+        try {
+          const me = await this.bgm().call("/v0/me");
+          if (this.disposed && !this.exitSyncRunning || this.state.settings.bgmToken !== token)
+            return;
+          if (me?.username) {
+            const verified = "bgm:" + me.username;
+            this.state.bgmAccountId = verified;
+            for (const j of this.state.queue) {
+              if (j.account === tokTag)
+                j.account = verified;
+            }
+          }
+        } catch (e) {
+          if (this.disposed && !this.exitSyncRunning || this.state.settings.bgmToken !== token)
+            return;
+          if (bgmHttpStatus(e) === 401) {
+            this.state.syncError = "Bangumi \u6388\u6743\u5DF2\u8FC7\u671F\u6216 Token \u65E0\u6548 (401)\uFF0C\u8BF7\u91CD\u65B0\u767B\u5F55";
+            await this.persist();
+            return;
+          }
+        }
+      }
+      const currentAccount = this.state.bgmAccountId || tokTag;
+      const cooldownMap = this.state.bgmCooldowns || {};
+      const cooldown = Number(cooldownMap[currentAccount] ?? (!this.state.bgmCooldowns ? this.state.bgmCooldownUntil || 0 : 0));
       if (cooldown > Date.now()) {
         window.clearTimeout(this.pushRetryTimer);
         this.pushRetryTimer = window.setTimeout(() => {
@@ -6054,11 +6132,11 @@ class AniLink extends Plugin {
         this.register(() => window.clearTimeout(this.pushRetryTimer));
         return;
       }
-      const currentAccount = this.state.bgmAccountId || bgmAccountTag(token);
+      const isOwnedJob = (job) => job.account === currentAccount || job.account === tokTag || !job.account && !this.state.bgmAccountSwitched;
       const failed = /* @__PURE__ */ new Set();
       let failure = "";
       for (let pass = 0; pass < 5; pass++) {
-        const jobs = this.state.queue.filter((job) => !failed.has(job.showId) && (!job.account || job.account === currentAccount));
+        const jobs = this.state.queue.filter((job) => !failed.has(job.showId) && isOwnedJob(job));
         if (!jobs.length)
           break;
         for (const job of jobs) {
@@ -6114,8 +6192,13 @@ class AniLink extends Plugin {
               return;
             }
             const delay = status === 429 ? bgmRetryAfterMs(e) : Math.min(3e5, 15e3 * 2 ** Math.min(job.attempts - 1, 5));
-            if (status === 429)
+            if (status === 429) {
+              this.state.bgmCooldowns = {
+                ...this.state.bgmCooldowns || {},
+                [currentAccount]: Date.now() + delay
+              };
               this.state.bgmCooldownUntil = Date.now() + delay;
+            }
             window.clearTimeout(this.pushRetryTimer);
             this.pushRetryTimer = window.setTimeout(() => {
               if (!this.disposed)
@@ -6145,6 +6228,10 @@ class AniLink extends Plugin {
     s.status = status;
     s.localChangedAt = Date.now();
     s.cancelRemotePending = false;
+    if (Number(status) !== 5) {
+      s.cleanupPending = false;
+      delete s.cleanupRevision;
+    }
     C.queueJob(this.state, {
       key: `collection:${s.id}`,
       kind: "collection",
@@ -6160,7 +6247,7 @@ class AniLink extends Plugin {
   async changeStatus(show, status) {
     await lifecycleStatus.call(this, show, status);
     if (Number(status) === 5)
-      await this.cleanupShow(show, { allowStart: true });
+      await this.cleanupShow(show, { allowStart: true, deleteWholeFolder: false });
   }
   async pauseCompletedSubscription(s) {
     if (s.status === 2) {
@@ -6637,7 +6724,7 @@ class AniLink extends Plugin {
           continue;
         }
         if (group.some((file) => file.path)) {
-          const tasks = await qb.call("torrents/info?hashes=" + encodeURIComponent(hash));
+          const tasks = await qb.call("torrents/info?hashes=" + encodeURIComponent(String(hash)));
           const current = Array.isArray(tasks) && tasks.find((task) => task.hash === hash);
           if (!current?.save_path || actual.some((row) => {
             const file = group.find((known) => known.index === row.index);
@@ -6692,7 +6779,7 @@ class AniLink extends Plugin {
         await this.removeEmptyDownloadFolders(s, group);
       } catch (e) {
         if (/HTTP 404/.test(e.message)) {
-          const remaining = await qb.call("torrents/info?hashes=" + encodeURIComponent(hash));
+          const remaining = await qb.call("torrents/info?hashes=" + encodeURIComponent(String(hash)));
           if (Array.isArray(remaining) && remaining.length === 0) {
             const roots = this.libraryRoots();
             const removed = [];
@@ -6986,7 +7073,7 @@ class AniLink extends Plugin {
         env[prefix + "KNOWN_HOSTS_FILE"] = path.join(os.homedir(), ".ssh", "known_hosts");
     }
     if (settings.remotePassword) {
-      env[prefix + "PASS"] = (await execute(["obscure", "-"], env, settings.remotePassword)).trim();
+      env[prefix + "PASS"] = String(await execute(["obscure", "-"], env, settings.remotePassword)).trim();
     }
     return execute([...args, "--retries", "1", "--low-level-retries", "1", "--contimeout", "15s"], env, input);
   }
@@ -7038,21 +7125,44 @@ class AniLink extends Plugin {
         });
       }
     };
-    if (!await fs.access(file.path).then(() => true, () => false))
+    const directory = path.posix.dirname(file.remotePath);
+    const remoteName = path.posix.basename(file.remotePath);
+    const localExists = await fs.access(file.path).then(() => true, () => false);
+    let dirRows = null;
+    let remoteSignature = "";
+    try {
+      dirRows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+      const entry = Array.isArray(dirRows) ? dirRows.find((r) => r?.Name === remoteName) : null;
+      if (entry)
+        remoteSignature = `${entry.Size ?? ""}|${entry.ModTime ?? ""}|${entry.Hashes?.MD5 || entry.Hashes?.SHA1 || entry.ETag || ""}`;
+    } catch {
+      if (!localExists)
+        throw Error("\u8FDC\u7A0B\u89C6\u9891\u4E0D\u53EF\u8FBE\u4E14\u672C\u5730\u65E0\u6709\u6548\u7F13\u5B58");
+    }
+    const staleVideo = localExists && remoteSignature && file.remoteSignature && file.remoteSignature !== remoteSignature;
+    if (!localExists || staleVideo) {
       await copy(file.remotePath, file.path);
+      if (staleVideo) {
+        await fs.unlink(file.path + ".anilink.xml").catch(() => {
+        });
+        await fs.unlink(file.path.replace(/\.[^.]+$/, ".xml")).catch(() => {
+        });
+      }
+    }
+    if (remoteSignature)
+      file.remoteSignature = remoteSignature;
     const exactXml = file.path + ".anilink.xml";
     const legacyXml = file.path.replace(/\.[^.]+$/, ".xml");
-    const directory = path.posix.dirname(file.remotePath);
     try {
       const target = await this.localDanmakuTarget(file);
-      if (target === legacyXml && file.danmakuPath === legacyXml && file.danmakuMatchVersion === 3 && await fs.access(legacyXml).then(() => true, () => false))
+      if (!staleVideo && target === legacyXml && file.danmakuPath === legacyXml && file.danmakuMatchVersion === 3 && await fs.access(legacyXml).then(() => true, () => false))
         return;
       if (!await fs.access(exactXml).then(() => true, () => false)) {
         await fs.unlink(legacyXml).catch((error) => {
           if (error.code !== "ENOENT")
             throw error;
         });
-        const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+        const rows = dirRows || JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
         const [name] = remoteDanmakuNames(file.remotePath, rows);
         if (!name)
           return;
@@ -7066,7 +7176,9 @@ class AniLink extends Plugin {
   }
   async deleteRemoteMedia(file) {
     const settings = { ...this.state.settings };
-    if (file.remoteStore && file.remoteStore !== C.remoteMediaStore(settings))
+    if (!file.remoteStore)
+      throw Error("\u65E7\u7248\u8FDC\u7A0B\u8BB0\u5F55\u7F3A\u5C11\u5A92\u4F53\u5E93\u5F52\u5C5E\u6807\u8BC6\uFF0C\u5DF2\u62D2\u7EDD\u81EA\u52A8\u5220\u9664");
+    if (file.remoteStore !== C.remoteMediaStore(settings))
       throw Error("\u89C6\u9891\u7ED1\u5B9A\u5728\u53E6\u4E00\u8FDC\u7A0B\u5A92\u4F53\u5E93");
     const directory = path.posix.dirname(file.remotePath);
     const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
@@ -7113,7 +7225,7 @@ class AniLink extends Plugin {
     if (!options.some((item) => item.rank === 0)) {
       try {
         const ffprobe = await dandanMediaTool(exe, "ffprobe");
-        const result = JSON.parse(await subtitleTool(ffprobe, [
+        const result = JSON.parse(String(await subtitleTool(ffprobe, [
           "-v",
           "error",
           "-select_streams",
@@ -7123,7 +7235,7 @@ class AniLink extends Plugin {
           "-of",
           "json",
           video
-        ], 12e3));
+        ], 12e3)));
         for (const track of result.streams || []) {
           const extension = EMBEDDED_SUBTITLE[track.codec_name];
           if (extension && Number.isSafeInteger(track.index))
@@ -7481,17 +7593,35 @@ class AniLink extends Plugin {
     if (!exe)
       throw Error("\u8BF7\u5728\u8FDE\u63A5\u914D\u7F6E\u4E2D\u9009\u62E9qBittorrent\u7A0B\u5E8F\u8DEF\u5F84");
     await fs.access(exe);
-    const wasRunning = await this.qb().call("app/version").then(() => true, () => false);
+    const wasRunning = await this.qb().call("app/version").then(() => true, (err) => !/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(String(err?.message || "")));
     const args = this.state.settings.qbProfile ? ["--profile=" + this.state.settings.qbProfile, "--no-splash"] : ["--no-splash"];
-    await new Promise((resolve, reject) => {
+    const spawnedChild = await new Promise((resolve, reject) => {
       const macApplication = process.platform === "darwin" && exe.endsWith(".app");
       const child = execFile(macApplication ? "open" : exe, macApplication ? ["-a", exe, "--args", ...args] : args, { windowsHide: false }, () => {
       });
       child.once("error", reject);
-      child.once("spawn", resolve);
+      child.once("spawn", () => resolve(child));
     });
-    if (!wasRunning)
+    const qbHost = (() => {
+      try {
+        return new URL(this.state.settings.qbUrl || "").hostname;
+      } catch {
+        return "";
+      }
+    })();
+    const isLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(qbHost);
+    if (!wasRunning && (isLoopback || !this.state.settings.qbUrl)) {
       this.downloaderStartedByAniLink = true;
+      this.ownedQbProcess = {
+        pid: spawnedChild?.pid || 0,
+        startedAt: Date.now(),
+        url: String(this.state.settings.qbUrl || "").trim()
+      };
+      spawnedChild?.once?.("exit", () => {
+        if (this.ownedQbProcess?.pid === spawnedChild.pid)
+          this.revokeDownloaderOwnership?.();
+      });
+    }
     if (refreshSubscriptions) {
       await this.waitForDownloader();
       try {
@@ -7899,46 +8029,150 @@ class AniLink extends Plugin {
     });
     this.register(() => this.app.workspace.offref(event));
   }
-  async cleanupShow(show, { allowStart = false } = {}) {
-    show.subscription.enabled = false;
-    show.cleanupPending = true;
-    await this.persist();
-    const root = path.resolve(this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
-    const configured = show.subscription.savePath;
-    const folder = path.resolve(configured || await this.showFolder(show, root));
-    const relative = path.relative(root, folder);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
-      throw Error("\u6E05\u7406\u76EE\u5F55\u5FC5\u987B\u662F\u756A\u5267\u4E0B\u8F7D\u76EE\u5F55\u5185\u7684\u72EC\u7ACB\u6587\u4EF6\u5939");
-    const shared = this.state.shows.some((other) => other.id !== show.id && allFiles(other).some((file) => file.path && (file.path === folder || file.path.startsWith(folder + path.sep))));
-    if (shared)
-      throw Error("\u5176\u4ED6\u756A\u5267\u4ECD\u4F7F\u7528\u8BE5\u6587\u4EF6\u5939\uFF0C\u6E05\u7406\u5DF2\u4FDD\u7559");
-    const hashes = [
-      ...new Set(allFiles(show).filter((file) => file.hash && !file.localOnly).map((file) => file.hash))
-    ];
-    if (show.subscription.feed || hashes.length) {
-      await this.ensureDownloader({ allowStart });
-      if (show.subscription.feed)
-        await this.removeManagedSubscription(show);
-      for (const hash of hashes)
-        await this.qb().call("torrents/delete", { hashes: hash, deleteFiles: "false" });
+  async cleanupShow(show, { allowStart = false, deleteWholeFolder = false } = {}) {
+    if (Number(show.status) !== 5) {
+      show.cleanupPending = false;
+      delete show.cleanupRevision;
+      await this.persist();
+      return false;
     }
-    await fs.rm(folder, { recursive: true, force: true });
-    for (const episode of show.episodes)
-      episode.files = [];
-    show.unmatched = [];
-    show.subscription.feed = "";
-    show.cleanupPending = false;
-    C.record(this.state, show.title + "\uFF1A\u5DF2\u6E05\u7406\u756A\u5267\u76EE\u5F55\u4E0ERSS\u4EFB\u52A1");
-    await this.persist();
+    this.cleaningShows ??= /* @__PURE__ */ new Set();
+    if (this.cleaningShows.has(show.id))
+      return false;
+    this.cleaningShows.add(show.id);
+    const expectedRevision = show.localRevision || 0;
+    const stillValid = () => !this.disposed && Number(show.status) === 5 && show.cleanupPending === true && (show.localRevision || 0) === expectedRevision;
+    try {
+      show.subscription.enabled = false;
+      show.cleanupPending = true;
+      show.cleanupRevision = expectedRevision;
+      await this.persist();
+      if (!stillValid())
+        return false;
+      const root = path.resolve(this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
+      const configured = show.subscription.savePath;
+      const folder = path.resolve(configured || await this.showFolder(show, root));
+      if (!stillValid())
+        return false;
+      const relative = path.relative(root, folder);
+      if (!relative || relative.startsWith("..") || path.isAbsolute(relative))
+        throw Error("\u6E05\u7406\u76EE\u5F55\u5FC5\u987B\u662F\u756A\u5267\u4E0B\u8F7D\u76EE\u5F55\u5185\u7684\u72EC\u7ACB\u6587\u4EF6\u5939");
+      const normKey = (p) => C.mediaPathKey(path.resolve(p)).replace(/\\/g, "/");
+      const folderKey = normKey(folder);
+      const otherFileKeys = /* @__PURE__ */ new Set();
+      let folderShared = false;
+      for (const other of this.state.shows) {
+        if (other.id === show.id)
+          continue;
+        if (other.subscription?.savePath) {
+          const otherSave = normKey(other.subscription.savePath);
+          if (otherSave === folderKey || otherSave.startsWith(folderKey + "/") || folderKey.startsWith(otherSave + "/"))
+            folderShared = true;
+        }
+        for (const file of allFiles(other)) {
+          if (!file.path)
+            continue;
+          const fk = normKey(file.path);
+          otherFileKeys.add(fk);
+          if (fk === folderKey || fk.startsWith(folderKey + "/"))
+            folderShared = true;
+        }
+      }
+      if (folderShared && deleteWholeFolder)
+        throw Error("\u5176\u4ED6\u756A\u5267\u4ECD\u4F7F\u7528\u8BE5\u6587\u4EF6\u5939\uFF0C\u6574\u76EE\u5F55\u5220\u9664\u5DF2\u62D2\u7EDD");
+      const ownedFiles = allFiles(show).filter((file) => file.path && !file.remotePath && !otherFileKeys.has(normKey(file.path)));
+      const hashes = [
+        ...new Set(allFiles(show).filter((file) => file.hash && !file.localOnly).map((file) => file.hash))
+      ];
+      if (show.subscription.feed || hashes.length) {
+        await this.ensureDownloader({ allowStart });
+        if (!stillValid())
+          return false;
+        if (show.subscription.feed)
+          await this.removeManagedSubscription(show);
+        if (!stillValid())
+          return false;
+        for (const hash of hashes) {
+          if (!stillValid())
+            return false;
+          await this.qb().call("torrents/delete", { hashes: hash, deleteFiles: "false" });
+        }
+      }
+      if (!stillValid())
+        return false;
+      const unlinkGuarded = async (targetPath) => {
+        if (!stillValid())
+          return;
+        const exists = await fs.lstat(targetPath).then((st) => st.isFile() && !st.isSymbolicLink(), () => false);
+        if (!exists)
+          return;
+        if (this.mediaOperation)
+          await this.mediaOperation("unlink", targetPath);
+        else
+          await fs.unlink(targetPath);
+      };
+      for (const file of ownedFiles) {
+        if (!stillValid())
+          return false;
+        const resolvedFile = path.resolve(file.path);
+        const fileKey = normKey(resolvedFile);
+        if (!fileKey.startsWith(folderKey + "/") && fileKey !== folderKey)
+          continue;
+        await unlinkGuarded(resolvedFile);
+        for (const xmlPath of await pairedDanmakuPaths(resolvedFile))
+          await unlinkGuarded(xmlPath).catch(() => {
+          });
+      }
+      if (!stillValid())
+        return false;
+      if (deleteWholeFolder && !folderShared) {
+        const st = await fs.lstat(folder).catch(() => null);
+        if (st && st.isDirectory() && !st.isSymbolicLink())
+          await fs.rm(folder, { recursive: true, force: true });
+      } else if (!folderShared) {
+        if (this.mediaOperation)
+          await this.mediaOperation("rmdir", folder).catch((e) => {
+            if (e?.code !== "ENOTEMPTY" && e?.code !== "ENOENT")
+              throw e;
+          });
+        else
+          await fs.rmdir(folder).catch((e) => {
+            if (e?.code !== "ENOTEMPTY" && e?.code !== "ENOENT")
+              throw e;
+          });
+      }
+      if (!stillValid())
+        return false;
+      for (const episode of show.episodes)
+        episode.files = [];
+      show.unmatched = [];
+      show.subscription.feed = "";
+      show.cleanupPending = false;
+      delete show.cleanupRevision;
+      C.record(this.state, show.title + "\uFF1A\u5DF2\u6E05\u7406\u5F52\u5C5E\u6587\u4EF6\u4E0ERSS\u4EFB\u52A1");
+      await this.persist();
+      return true;
+    } finally {
+      this.cleaningShows.delete(show.id);
+    }
   }
   async retryPendingCleanup() {
+    let cleared = false;
     for (const show of this.state.shows.filter((s) => s.cleanupPending)) {
+      if (Number(show.status) !== 5) {
+        show.cleanupPending = false;
+        delete show.cleanupRevision;
+        cleared = true;
+        continue;
+      }
       try {
-        await this.cleanupShow(show);
+        await this.cleanupShow(show, { allowStart: false, deleteWholeFolder: false });
       } catch (error) {
         C.record(this.state, "\u756A\u5267\u6E05\u7406\u5F85\u91CD\u8BD5\uFF1A" + error.message);
       }
     }
+    if (cleared)
+      await this.persist();
   }
   buildConnectionsModal() {
     new Panel(this, "\u8FDE\u63A5\u914D\u7F6E", (el, modal) => {
@@ -8456,11 +8690,11 @@ class AniLink extends Plugin {
     await fs.writeFile(script, this.bundledFocusScript, "utf8");
     await new Promise((resolve, reject) => execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-File", script, "-Executable", this.state.settings.playerExe], { windowsHide: true }, (error) => error ? reject(error) : resolve()));
   }
-  queueAlignment(...args) {
+  queueAlignment(source, target, options) {
     const task = (this.alignmentTail || Promise.resolve()).then(() => {
       if (this.disposed)
         throw Error("\u63D2\u4EF6\u5DF2\u5378\u8F7D");
-      return this.alignSourceAudio(...args);
+      return this.alignSourceAudio(source, target, options);
     });
     this.alignmentTail = task.then(() => void 0, () => void 0);
     return task;
@@ -8652,13 +8886,11 @@ class AniLink extends Plugin {
   }
   async runRefresh(manual) {
     let message;
-    if (manual)
-      await this.refreshMedia();
     try {
       await this.retryFeedRemovals();
       message = await revisionRefresh.call(this, manual);
     } finally {
-      if (!this.disposed && (!manual || this.state.shows.some((show) => show.subscription?.enabled)))
+      if (!this.disposed)
         await this.refreshMedia();
     }
     await this.refreshMappedDanmaku();
@@ -8918,6 +9150,9 @@ class Connections extends PluginSettingTab {
     el.addClass("al-plugin-settings", "al-settings-v2");
     const heading = (name) => new Setting(el).setName(name).setHeading().settingEl.addClass("al-settings-section-header");
     const save = async (key, value) => {
+      if (key === "bgmToken" && value !== s.bgmToken) {
+        p.onBgmTokenChanged?.(s.bgmToken, value);
+      }
       if (["bgmToken", "bgmMirror", "bgmMirrorApi", "bgmMirrorData"].includes(key))
         p.queries?.clear();
       s[key] = value;
@@ -8926,6 +9161,14 @@ class Connections extends PluginSettingTab {
         p.background("\u66F4\u65B0\u756A\u5267\u6570\u636E\u6E90", () => p.refreshDisplayMetadata());
       if (key === "rssDefaultQuality" || key === "rssDefaultLanguage" || key === "rssDefaultExclude")
         await p.applyRssDefaults();
+      if (key === "idleMinutes")
+        await p.armIdleShutdown?.();
+      if (key === "downloadRoot")
+        await p.rebindMediaRoot?.().catch(() => {
+        });
+      if (["qbUrl", "qbExe", "qbProfile", "downloadRoot", "idleMinutes"].includes(key) && p.isLoginSchedulerEnabled?.())
+        await p.configureLoginScheduler?.(true, true).catch(() => {
+        });
     };
     const { text, choice, toggle } = settingsControls(el, s, save, (fn) => p.run(fn));
     const picker = (row, getInput, directory) => sideAction(row, "\u9009\u62E9\u8DEF\u5F84", () => p.run(async () => {
@@ -9039,9 +9282,9 @@ class Connections extends PluginSettingTab {
       picker(root.row, root.input, true);
       text("\u7A7A\u95F2\u540E\u9000\u51FA\uFF08\u5206\u949F\uFF09", "idleMinutes");
       const startupSetting = new Setting(el).setName("\u5F00\u673A\u81EA\u52A8\u542F\u52A8").addToggle((control) => {
-        const startup = path.join(process.env.APPDATA || "", "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "AniLink-downloads.lnk");
-        control.setValue(fsSync.existsSync(startup));
-        control.setDisabled(process.platform !== "win32");
+        const supported = ["win32", "darwin", "linux"].includes(process.platform);
+        control.setValue(supported && Boolean(p.isLoginSchedulerEnabled?.()));
+        control.setDisabled(!supported);
         control.onChange((enabled) => p.run(() => p.configureLoginScheduler(enabled)));
       });
       const connectionSetting = new Setting(el).setName("\u68C0\u67E5\u8FDE\u63A5").addButton((b) => b.setButtonText("\u68C0\u67E5\u8FDE\u63A5").onClick(() => p.run(async () => {
@@ -10111,22 +10354,43 @@ function redactSecrets(input, settings) {
   }
   return out;
 }
+const verifiedDeltaCache = /* @__PURE__ */ new WeakMap();
 async function exchange(adapter, folder, device, current, options) {
   if (!/^[a-f0-9]{32}$/.test(device)) throw Error("\u65E0\u6548\u8BBE\u5907\u6807\u8BC6");
   if (!await adapter.exists(folder)) await adapter.mkdir(folder);
   const files = (await adapter.list(folder)).files.filter(
     (path) => path.startsWith(folder + "/") && /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1))
   );
+  let cache = verifiedDeltaCache.get(adapter);
+  if (!cache) {
+    cache = /* @__PURE__ */ new Map();
+    verifiedDeltaCache.set(adapter, cache);
+  }
+  const activeSet = new Set(files);
+  for (const key of cache.keys()) {
+    if (!activeSet.has(key)) cache.delete(key);
+  }
   const remote = {};
-  const ownFiles = [];
+  const validOwnFiles = [];
+  let ownReadFailed = false;
   const skipped = [];
   for (const path of files) {
-    if (path.startsWith(folder + "/" + device + "-")) ownFiles.push(path);
+    const isOwn = path.startsWith(folder + "/" + device + "-");
+    const cachedRecords = cache.get(path);
+    if (cachedRecords) {
+      for (const [k, v] of Object.entries(cachedRecords)) {
+        const old = remote[k];
+        remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
+      }
+      if (isOwn) validOwnFiles.push(path);
+      continue;
+    }
     let doc;
     try {
       doc = JSON.parse(await adapter.read(path));
     } catch (e) {
       if (options?.resilient) {
+        if (isOwn) ownReadFailed = true;
         skipped.push(path);
         continue;
       }
@@ -10134,6 +10398,7 @@ async function exchange(adapter, folder, device, current, options) {
     }
     if (doc.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records)) {
       if (options?.resilient) {
+        if (isOwn) ownReadFailed = true;
         skipped.push(path);
         continue;
       }
@@ -10144,15 +10409,18 @@ async function exchange(adapter, folder, device, current, options) {
       (r) => !path.startsWith(folder + "/" + r.device + "-")
     )) {
       if (options?.resilient) {
+        if (isOwn) ownReadFailed = true;
         skipped.push(path);
         continue;
       }
       throw Error("\u589E\u91CF\u5305\u6821\u9A8C\u5931\u8D25");
     }
+    cache.set(path, validRecords);
     for (const [k, v] of Object.entries(validRecords)) {
       const old = remote[k];
       remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
     }
+    if (isOwn) validOwnFiles.push(path);
   }
   const union = merge(current, remote);
   const patch = {};
@@ -10164,7 +10432,7 @@ async function exchange(adapter, folder, device, current, options) {
     latest = Math.max(latest, r.n);
   }
   const threshold = options?.compactThreshold ?? 16;
-  const shouldCompact = Boolean(adapter.remove) && ownFiles.length >= threshold;
+  const shouldCompact = Boolean(adapter.remove) && !ownReadFailed && validOwnFiles.length >= threshold;
   if (shouldCompact) {
     const owned = {};
     let maxN = 0;
@@ -10180,7 +10448,7 @@ async function exchange(adapter, folder, device, current, options) {
       if (await adapter.read(checkpoint + ".tmp") !== data)
         throw Error("\u589E\u91CF\u68C0\u67E5\u70B9\u5199\u5165\u4E0D\u5B8C\u6574");
       await adapter.rename(checkpoint + ".tmp", checkpoint);
-      for (const oldFile of ownFiles) {
+      for (const oldFile of validOwnFiles) {
         if (oldFile !== checkpoint)
           await adapter.remove(oldFile).catch(() => {
           });
@@ -10333,9 +10601,18 @@ class MobileAniLink extends AniLink {
     this.notify("startup", "AniLink \u5DF2\u52A0\u8F7D");
     const synchronize = () => this.background("Bangumi \u81EA\u52A8\u540C\u6B65", () => this.syncMobile());
     this.lastMobileSync = Date.now();
+    this.lastMobileSyncAttempt = Date.now();
+    this.mobileSyncFailures = 0;
     this.registerInterval(window.setInterval(() => {
+      if (this.disposed || !this.state.settings.bgmToken)
+        return;
       const minutes = Number(this.state.settings.bgmSyncMinutes);
-      if (minutes > 0 && Date.now() - this.lastMobileSync >= Math.max(1, minutes) * 6e4)
+      if (!(minutes > 0))
+        return;
+      const intervalMs = Math.max(1, minutes) * 6e4;
+      const backoffMs = this.mobileSyncFailures > 0 ? Math.min(30 * 6e4, 6e4 * 2 ** Math.min(this.mobileSyncFailures - 1, 5)) : 0;
+      const now = Date.now();
+      if (now - this.lastMobileSync >= intervalMs && now - this.lastMobileSyncAttempt >= backoffMs)
         synchronize();
     }, 3e4));
     if (this.state.settings.bgmToken && this.state.settings.bgmSyncStartup !== false)
@@ -10437,14 +10714,23 @@ class MobileAniLink extends AniLink {
     C.applyMobileProgress(this.state, show, progress);
   }
   async syncMobile() {
+    if (!this.state.settings.bgmToken)
+      return;
     if (this.mobileSyncTask)
       return this.mobileSyncTask;
+    this.lastMobileSyncAttempt = Date.now();
     this.mobileSyncTask = (async () => {
-      await this.pullAccount();
-      await this.sync();
-      this.lastMobileSync = Date.now();
-      await this.persist();
-      this.redraw();
+      try {
+        await this.pullAccount();
+        await this.sync();
+        this.lastMobileSync = Date.now();
+        this.mobileSyncFailures = 0;
+        await this.persist();
+        this.redraw();
+      } catch (error) {
+        this.mobileSyncFailures = (this.mobileSyncFailures || 0) + 1;
+        throw error;
+      }
     })().finally(() => {
       this.mobileSyncTask = null;
     });

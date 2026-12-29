@@ -69,7 +69,7 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
                 xml(&json!({"op":"feed","xml":String::from_utf8(fetch(&client,url,origin)?)?}))
             })?;
             let mut seen = std::collections::HashSet::new();
-            for item in articles.as_array().ok_or("RSS articles")?.iter().take(500) {
+            for item in articles.as_array().ok_or("RSS articles")?.iter().take(5000) {
                 let Some(id) = episode(item) else { continue };
                 let Some(source) = item["url"].as_str().filter(|u| allowed(u, origin)) else {
                     continue;
