@@ -200,8 +200,10 @@ async function run() {
     process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine";
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "anilink-prod-smoke-"));
   const oldLocal = process.env.LOCALAPPDATA;
+  const oldXdg = process.env.XDG_DATA_HOME;
   const oldDataDir = process.env.ANILINK_DATA_DIR;
   process.env.LOCALAPPDATA = path.join(tmp, "localappdata");
+  process.env.XDG_DATA_HOME = path.join(tmp, "localappdata");
   delete process.env.ANILINK_DATA_DIR;
 
   try {
@@ -338,6 +340,8 @@ async function run() {
   } finally {
     if (oldLocal === undefined) delete process.env.LOCALAPPDATA;
     else process.env.LOCALAPPDATA = oldLocal;
+    if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
+    else process.env.XDG_DATA_HOME = oldXdg;
     if (oldDataDir === undefined) delete process.env.ANILINK_DATA_DIR;
     else process.env.ANILINK_DATA_DIR = oldDataDir;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });

@@ -1,7 +1,8 @@
 [package]
 name = "anilink-engine"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
+license = "AGPL-3.0-only"
 
 [dependencies]
 serde_json="1"

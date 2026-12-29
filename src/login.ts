@@ -1,4 +1,4 @@
-import { join, resolve, basename } from "node:path";
+import { join, resolve } from "node:path";
 import { existsSync, unlinkSync } from "node:fs";
 import { binaryDigest } from "./engine";
 declare const ANILINK_CHANNEL: string | undefined;
@@ -39,7 +39,7 @@ export function planLogin(
     throw Error("测试版仅支持端口 49187、独立 qb-profile 和 media 目录");
   if (
     !s.qbExe ||
-    basename(s.qbExe).toLowerCase() !== "qbittorrent.exe" ||
+    (s.qbExe.split(/[\\/]/).pop() || "").toLowerCase() !== "qbittorrent.exe" ||
     /["\r\n]/.test(s.qbExe)
   )
     throw Error("请先选择 qBittorrent 程序");
