@@ -23,6 +23,12 @@ async function assertNoAncestorSymlink(target: string) {
   let cursor = target;
   const root = parse(target).root;
   while (cursor && cursor !== root) {
+    if (
+      process.platform === "darwin" &&
+      (cursor === "/var" || cursor === "/tmp" || cursor === "/etc")
+    ) {
+      break;
+    }
     const info = await lstat(cursor);
     if (info.isSymbolicLink())
       throw Error("路径包含符号链接或目录联接，已拒绝操作");

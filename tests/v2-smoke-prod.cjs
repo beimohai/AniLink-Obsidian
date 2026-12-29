@@ -201,9 +201,17 @@ async function run() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "anilink-prod-smoke-"));
   const oldLocal = process.env.LOCALAPPDATA;
   const oldXdg = process.env.XDG_DATA_HOME;
+  const oldHome = process.env.HOME;
   const oldDataDir = process.env.ANILINK_DATA_DIR;
   process.env.LOCALAPPDATA = path.join(tmp, "localappdata");
   process.env.XDG_DATA_HOME = path.join(tmp, "localappdata");
+  if (process.platform === "darwin") {
+    const fakeHome = path.join(tmp, "home");
+    fs.mkdirSync(path.join(fakeHome, "Library", "Application Support"), {
+      recursive: true,
+    });
+    process.env.HOME = fakeHome;
+  }
   delete process.env.ANILINK_DATA_DIR;
 
   try {
@@ -342,6 +350,8 @@ async function run() {
     else process.env.LOCALAPPDATA = oldLocal;
     if (oldXdg === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = oldXdg;
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
     if (oldDataDir === undefined) delete process.env.ANILINK_DATA_DIR;
     else process.env.ANILINK_DATA_DIR = oldDataDir;
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
