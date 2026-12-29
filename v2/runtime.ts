@@ -1,4 +1,10 @@
-import { followPlan, resources, upgrade, feedKey } from "./mikan";
+import {
+  followPlan,
+  diagnoseFollowPlan,
+  resources,
+  upgrade,
+  feedKey,
+} from "./mikan";
 import { configureLogin } from "./login";
 import { ShelfStore, type VaultDocument } from "./store";
 import { QueryCache, ShelfUpdates } from "./interface";
@@ -11,17 +17,40 @@ import {
 } from "./bangumi";
 import { mediaOperation } from "./media";
 import { createHash } from "node:crypto";
-import { SettingsBrowser, SubjectView, webType } from "./browser";
+import {
+  SettingsBrowser,
+  SubjectView,
+  webType,
+  clearWebPartitionSession,
+} from "./browser";
+import { redactSecrets } from "./device";
 import { settingsPage, subjectUrl } from "./navigation";
 import Lab from "./main";
 import { Plugin, Modal, FileSystemAdapter } from "obsidian";
 import { join, relative, isAbsolute } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { bindingState, readBindings, mergeBindings } from "./bindings";
-import { Engine } from "./engine";
+import {
+  Engine,
+  expectedEngineHash,
+  installEngineFromRelease,
+} from "./engine";
 import type { Library } from "./domain";
 
 declare const ENGINE_HASH: string;
+declare const ENGINE_HASHES: Record<string, string> | undefined;
+declare const ANILINK_CHANNEL: string | undefined;
+declare const ANILINK_PLUGIN_ID: string | undefined;
+declare const ANILINK_VIEW_TYPE: string | undefined;
+declare const ANILINK_CSS_PREFIX: string | undefined;
+declare const ANILINK_APP_DIR: string | undefined;
+const CHANNEL = typeof ANILINK_CHANNEL === "string" ? ANILINK_CHANNEL : "lab";
+const PLUGIN_ID =
+  typeof ANILINK_PLUGIN_ID === "string" ? ANILINK_PLUGIN_ID : "anilink-lab";
+const CSS_PREFIX =
+  typeof ANILINK_CSS_PREFIX === "string" ? ANILINK_CSS_PREFIX : "al2-";
+const APP_DIR =
+  typeof ANILINK_APP_DIR === "string" ? ANILINK_APP_DIR : "AniLinkLab";
 const {
   Base,
   core,
@@ -95,7 +124,10 @@ type Meta = {
   date: string;
   episodes: Record<string, { title: string; airdate: string }>;
 };
-const view = "anilink-lab-dashboard";
+const view =
+  typeof ANILINK_VIEW_TYPE === "string"
+    ? ANILINK_VIEW_TYPE
+    : "anilink-lab-dashboard";
 
 function migrate(
   previous: Library | undefined,
@@ -167,6 +199,117 @@ class Desktop extends (Base as new (
   private pendingIndexSave = false;
   private joining?: Promise<void>;
   private primary?: ShelfStore;
+  private idleShutdownTimer?: number;
+  private downloaderIdleSince: number | null = null;
+  private downloaderLastActivity = 0;
+  private ownedQbUrl = "";
+  private isQbTaskActive(row: {
+    state?: string;
+    progress?: number;
+    dlspeed?: number;
+    amount_left?: number;
+  }) {
+    if (Number(row.dlspeed ?? 0) > 0) return true;
+    const state = String(row.state || "");
+    if (
+      /downloading|forceddl|metadl|queueddl|stalleddl|checking|moving|allocating|unknown/i.test(
+        state,
+      )
+    )
+      return true;
+    if (
+      (Number(row.progress ?? 0) < 1 || Number(row.amount_left ?? 0) > 0) &&
+      !/missing|error|paused|stopped/i.test(state)
+    )
+      return true;
+    return false;
+  }
+  noteDownloaderActivity() {
+    this.downloaderIdleSince = null;
+    this.downloaderLastActivity = Date.now();
+  }
+  private revokeDownloaderOwnership() {
+    (
+      this as unknown as { downloaderStartedByAniLink?: boolean }
+    ).downloaderStartedByAniLink = false;
+    this.ownedQbUrl = "";
+    this.downloaderIdleSince = null;
+    window.clearInterval(this.idleShutdownTimer);
+    this.idleShutdownTimer = undefined;
+  }
+  async armIdleShutdown() {
+    this.noteDownloaderActivity();
+    const rawMins = Number(this.state.settings.idleMinutes ?? 5);
+    const currentUrl = String(this.state.settings.qbUrl || "").trim();
+    if (
+      this.disposed ||
+      !(this as unknown as { downloaderStartedByAniLink?: boolean })
+        .downloaderStartedByAniLink ||
+      rawMins <= 0 ||
+      !currentUrl
+    ) {
+      window.clearInterval(this.idleShutdownTimer);
+      this.idleShutdownTimer = undefined;
+      return;
+    }
+    if (!this.ownedQbUrl) this.ownedQbUrl = currentUrl;
+    if (this.ownedQbUrl !== currentUrl) {
+      this.revokeDownloaderOwnership();
+      return;
+    }
+    if (this.idleShutdownTimer !== undefined) return;
+    const idleMs = Math.max(5, rawMins) * 60000;
+    const poll = async () => {
+      const activeUrl = String(this.state.settings.qbUrl || "").trim();
+      if (
+        this.disposed ||
+        !(this as unknown as { downloaderStartedByAniLink?: boolean })
+          .downloaderStartedByAniLink ||
+        !this.ownedQbUrl ||
+        activeUrl !== this.ownedQbUrl
+      ) {
+        this.revokeDownloaderOwnership();
+        return;
+      }
+      try {
+        const rows = (await this.qb().call("torrents/info", {})) as {
+          state?: string;
+          progress?: number;
+          dlspeed?: number;
+          amount_left?: number;
+        }[];
+        if (!Array.isArray(rows)) {
+          this.downloaderIdleSince = null;
+          return;
+        }
+        const active = rows.some((r) => this.isQbTaskActive(r));
+        if (active) {
+          this.downloaderIdleSince = null;
+          return;
+        }
+        const now = Date.now();
+        if (this.downloaderIdleSince === null) {
+          this.downloaderIdleSince = now;
+          return;
+        }
+        if (
+          now - this.downloaderIdleSince >= idleMs &&
+          now - this.downloaderLastActivity >= idleMs &&
+          String(this.state.settings.qbUrl || "").trim() === this.ownedQbUrl
+        ) {
+          await this.qb().call("app/shutdown", {});
+          this.revokeDownloaderOwnership();
+        }
+      } catch {
+        // Downloader disconnected or replaced; revoke ownership so a manually restarted instance is never closed.
+        this.revokeDownloaderOwnership();
+      }
+    };
+    this.idleShutdownTimer = window.setInterval(() => {
+      void poll();
+    }, 15000);
+    (this.idleShutdownTimer as unknown as NodeJS.Timeout).unref?.();
+  }
   async configureLoginScheduler(enabled: boolean, automatic = false) {
     if (automatic) return;
     configureLogin(
@@ -177,6 +320,7 @@ class Desktop extends (Base as new (
         .map((s) => s.subscription.feed),
       ENGINE_HASH,
       enabled,
+      CHANNEL,
     );
   }
   async readPrimary() {
@@ -191,6 +335,11 @@ class Desktop extends (Base as new (
   async loadData() {
     const raw = await super.loadData();
     if (raw?.storage === "vault" || raw?.version) return raw;
+    if (CHANNEL === "prod") {
+      if (!raw) return core.defaults();
+      if (Array.isArray(raw.shows) && raw.settings) return raw;
+      throw Error("无法识别原插件数据，已停止加载");
+    }
     if (raw && !Array.isArray(raw.shows)) throw Error("无法识别原测试数据");
     const meta = await readFile(join(this.dir, "metadata.json"), "utf8").catch(
       () => "{}",
@@ -202,7 +351,7 @@ class Desktop extends (Base as new (
   private shelfUpdates = new ShelfUpdates();
   private cancelFrame?: () => void;
   updateProgressView(target: Parameters<ShelfUpdates["update"]>[0]) {
-    if (!target.contentEl?.querySelector(".al2-cards")?.isConnected)
+    if (!target.contentEl?.querySelector(`.${CSS_PREFIX}cards`)?.isConnected)
       return false;
     this.shelfUpdates.update(target, this.state);
     return true;
@@ -268,6 +417,7 @@ class Desktop extends (Base as new (
   }
   private apiLane = new Lane(3);
   private upgradeDue = new Map<number, number>();
+  private upgradingShows = new Set<number>();
   mikanApi(path: string) {
     return this.apiLane.run(path, 0, () =>
       this.engine!.call("mikan", { path }),
@@ -301,81 +451,96 @@ class Desktop extends (Base as new (
           this.engine &&
           before.sourceGroup &&
           feedKey(before.feed)?.path.startsWith("search?") &&
+          !this.upgradingShows.has(show.id) &&
           (this.upgradeDue.get(show.id) || 0) < Date.now()
         ) {
+          this.upgradingShows.add(show.id);
           this.upgradeDue.set(show.id, Date.now() + 3600000);
-          const sources = await this.findSources(show, show.title).catch(
-            () => [],
-          );
-          if (this.disposed || !this.state.shows.includes(show)) return;
-          const trial = { ...show };
-          if (
-            (before.backend ||
-              this.state.settings.defaultBackend ||
-              "native") === "native" &&
-            show.subscription === before &&
-            upgrade(
-              trial,
-              before,
-              sources.flatMap((x) => x.groups),
-            )
-          ) {
-            const qb = this.qb();
-            try {
-              const items = (await qb.call("rss/items", {})) as Record<
-                string,
-                string | { url: string }
-              >;
-              const old = items[core.feedPath(show)];
-              if (
-                old &&
-                (typeof old === "string" ? old : old.url) !== before.feed
+          try {
+            const sources = await this.findSources(show, show.title).catch(
+              () => [],
+            );
+            if (this.disposed || !this.state.shows.includes(show)) return;
+            const trial = { ...show };
+            if (
+              (before.backend ||
+                this.state.settings.defaultBackend ||
+                "native") === "native" &&
+              show.subscription === before &&
+              upgrade(
+                trial,
+                before,
+                sources.flatMap((x) => x.groups),
               )
-                return;
-              if (
-                show.subscription !== before ||
-                !before.enabled ||
-                this.disposed
-              )
-                return;
-              if (old) await qb.removeSubscription(show);
+            ) {
+              const qb = this.qb();
               try {
+                const items = (await qb.call("rss/items", {})) as Record<
+                  string,
+                  string | { url: string }
+                >;
+                const old = items[core.feedPath(show)];
+                if (
+                  old &&
+                  (typeof old === "string" ? old : old.url) !== before.feed
+                )
+                  return;
                 if (
                   show.subscription !== before ||
                   !before.enabled ||
                   this.disposed
                 )
                   return;
-                await qb.install(show, trial.subscription);
-                if (
-                  show.subscription !== before ||
-                  !before.enabled ||
-                  this.disposed
-                )
-                  return;
-                show.subscription = trial.subscription;
-                await this.persist();
-                core.record(this.state, show.title + " · 已切换蜜柑官方分类源");
-              } catch (error) {
-                if (show.subscription === trial.subscription)
-                  show.subscription = before;
-                if (
-                  show.subscription === before &&
-                  before.enabled &&
-                  !this.disposed
-                ) {
-                  await qb.removeSubscription(show);
-                  await qb.install(show, before);
+                let removedOld = false;
+                let committed = false;
+                try {
+                  if (old) {
+                    await qb.removeSubscription(show);
+                    removedOld = true;
+                  }
+                  if (
+                    show.subscription !== before ||
+                    !before.enabled ||
+                    this.disposed
+                  )
+                    return;
+                  await qb.install(show, trial.subscription);
+                  if (
+                    show.subscription !== before ||
+                    !before.enabled ||
+                    this.disposed
+                  )
+                    return;
+                  show.subscription = trial.subscription;
+                  await this.persist();
+                  committed = true;
+                  core.record(this.state, show.title + " · 已切换蜜柑官方分类源");
+                } catch (error) {
+                  if (show.subscription === trial.subscription)
+                    show.subscription = before;
+                  throw error;
+                } finally {
+                  if (
+                    removedOld &&
+                    !committed &&
+                    show.subscription === before &&
+                    before.enabled &&
+                    !this.disposed
+                  ) {
+                    await qb.removeSubscription(show).catch(() => {});
+                    await qb.install(show, before).catch(() => {});
+                  }
                 }
-                throw error;
+              } catch (e) {
+                core.record(
+                  this.state,
+                  show.title + " · 分类切换失败 " + String(e),
+                );
+                errors++;
               }
-            } catch (e) {
-              core.record(
-                this.state,
-                show.title + " · 分类切换失败 " + String(e),
-              );
-              errors++;
             }
+          } finally {
+            this.upgradingShows.delete(show.id);
           }
         }
         const sub = show.subscription;
@@ -487,13 +652,13 @@ class Desktop extends (Base as new (
       (key.subject ? sub.verifiedSubject !== show.id : !sub.sourceGroup)
     )
       return;
-    const plan = followPlan(
-      show,
-      rows,
-      (t) => core.resolveEpisode(show, t)?.id,
-      (t) =>
-        !show.blockedTitles?.includes(t) && core.previewMatch(t, sub, false),
-    );
+    const resolve = (t: string) => core.resolveEpisode(show, t)?.id;
+    const accept = (t: string) =>
+      !show.blockedTitles?.includes(t) && core.previewMatch(t, sub, false);
+    const diag = diagnoseFollowPlan(show, rows, resolve, accept);
+    (show as Show & { followDiagnosis?: string }).followDiagnosis = diag.reason;
+    const plan = followPlan(show, rows, resolve, accept);
+    if (!plan.length) return;
     await this.engine.call("follow", {
       subject: show.id,
       feed: sub.feed,
@@ -565,6 +730,12 @@ class Desktop extends (Base as new (
     } catch (e) {
       console.warn("AniLink Lab 分集坐标", e);
     }
+  }
+  async cancelTaskReceipt(subject: number, hash: string) {
+    if (!this.engine || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash))
+      return false;
+    const res = await this.engine.call("cancelReceipt", { subject, hash });
+    return res.cancelled;
   }
   async reserveRelease(
     subject: number,
@@ -643,7 +814,10 @@ class Desktop extends (Base as new (
         episodeId,
         expected,
       );
-      if (result) this.submitted.set(resource, Date.now() + 10000);
+      if (result) {
+        this.submitted.set(resource, Date.now() + 10000);
+        this.noteDownloaderActivity();
+      }
       return result;
     });
     if (folder && manual && !this.disposed) await this.refresh(false);
@@ -713,15 +887,42 @@ class Desktop extends (Base as new (
   async onload() {
     if (
       !(this.app.vault.adapter instanceof FileSystemAdapter) ||
-      this.manifest.id !== "anilink-lab" ||
+      this.manifest.id !== PLUGIN_ID ||
       !this.manifest.dir
     )
-      throw Error("需要独立桌面插件目录");
-    this.dir = join(this.app.vault.adapter.getBasePath(), this.manifest.dir);
+      throw Error(`需要独立桌面插件目录 (${PLUGIN_ID})`);
+    const vaultBase = this.app.vault.adapter.getBasePath();
+    this.dir = join(vaultBase, this.manifest.dir);
+    const localBase =
+      process.env.LOCALAPPDATA ||
+      process.env.HOME ||
+      process.env.USERPROFILE ||
+      "";
+    const deviceFile = localBase
+      ? join(
+          localBase,
+          APP_DIR,
+          createHash("sha256").update(vaultBase).digest("hex").slice(0, 24) +
+            ".device.json",
+        )
+      : "";
+    const targetHash = expectedEngineHash(
+      typeof ENGINE_HASHES === "object" && ENGINE_HASHES
+        ? ENGINE_HASHES
+        : ENGINE_HASH,
+    );
     try {
-      this.engine = new Engine(this.dir, ENGINE_HASH, true);
+      this.engine = new Engine(this.dir, targetHash, true, 120000, {
+        ANILINK_APP_DIR: APP_DIR,
+        ANILINK_CHANNEL: CHANNEL,
+        ...(deviceFile ? { ANILINK_DEVICE_FILE: deviceFile } : {}),
+      });
       this.register(() => this.engine?.close());
     } catch (e) {
+      void this.openRecoveryModal(
+        "原生引擎启动失败，已保留原始数据并停止加载。",
+        String(e),
+      );
       throw Error("原生引擎不可用，保留原始数据并停止加载。" + String(e));
     }
     this.registerView(
@@ -742,9 +943,16 @@ class Desktop extends (Base as new (
       this.reads.close();
       this.apiLane.close();
       window.clearTimeout(this.retryTimer);
+      window.clearInterval(this.idleShutdownTimer);
+      this.idleShutdownTimer = undefined;
     });
-    await super.onload();
-    if (this.engine) {
+    try {
+      await super.onload();
+    } catch (e) {
+      this.openRecoveryModal("书架数据库打开或校验失败，已禁止用空库覆盖。", String(e));
+      throw e;
+    }
+    if (this.engine && CHANNEL === "lab") {
       const library = (this.state.labV1 ??= { settings: {}, shows: [] });
       const consoleView = new Lab(
         this,
@@ -762,9 +970,21 @@ class Desktop extends (Base as new (
       callback: () => this.diagnostics(),
     });
     this.addCommand({
-      id: "open-lab",
-      name: "打开独立测试书架",
-      callback: () => this.open(),
+      id: "recovery",
+      name: "打开数据库恢复信息（只读）",
+      callback: () => void this.openRecoveryModal("只读恢复检查"),
+    });
+    if (CHANNEL === "lab") {
+      this.addCommand({
+        id: "open-lab",
+        name: "打开独立测试书架",
+        callback: () => this.open(),
+      });
+    }
+    this.addCommand({
+      id: "clear-web-session",
+      name: "清除内置网页登录会话",
+      callback: () => void clearWebPartitionSession(),
     });
     if (this.engine) {
       const visiblePoll = () => {
@@ -775,10 +995,21 @@ class Desktop extends (Base as new (
         )
           return;
         void this.checkLocalMedia().catch((e) =>
-          console.warn("AniLink Lab 本地刷新", e),
+          console.warn(
+            "AniLink 本地刷新",
+            redactSecrets(String(e), this.state?.settings),
+          ),
         );
       };
-      this.app.workspace.onLayoutReady(visiblePoll);
+      this.app.workspace.onLayoutReady(() => {
+        visiblePoll();
+        const exchange = (
+          this as unknown as {
+            exchangeDeltas?: (silent?: boolean) => Promise<unknown>;
+          }
+        ).exchangeDeltas;
+        if (exchange) void exchange(true);
+      });
       this.registerEvent(
         this.app.workspace.on("active-leaf-change", visiblePoll),
       );
@@ -787,6 +1018,17 @@ class Desktop extends (Base as new (
         document.removeEventListener("visibilitychange", visiblePoll),
       );
       this.registerInterval(window.setInterval(visiblePoll, 5000));
+      this.registerInterval(
+        window.setInterval(() => {
+          if (this.disposed || document.hidden) return;
+          const exchange = (
+            this as unknown as {
+              exchangeDeltas?: (silent?: boolean) => Promise<unknown>;
+            }
+          ).exchangeDeltas;
+          if (exchange) void exchange(true);
+        }, 120000),
+      );
     }
   }
   private mediaPass?: Promise<void>;
@@ -808,7 +1050,10 @@ class Desktop extends (Base as new (
     if (this.disposed || this.mediaPass || this.state.settings.remoteEnabled)
       return;
     if (Date.now() < this.nextLocalCheck) return this.reconcile();
-    this.nextLocalCheck = Date.now() + 15000;
+    const hasActiveSub = this.state.shows.some(
+      (s) => s.subscription?.enabled && s.subscription.feed,
+    );
+    this.nextLocalCheck = Date.now() + (hasActiveSub ? 15000 : 45000);
     return this.startMediaPass(true);
   }
   async refreshMedia() {
@@ -916,13 +1161,131 @@ class Desktop extends (Base as new (
     }
     return super.alignSourceAudio(source, target, opts);
   }
+  async openRecoveryModal(reason: string, detail = "") {
+    const modal = new Modal(this.app);
+    modal.titleEl.setText("AniLink 2.0 · 只读恢复与健康状态");
+    const root = modal.contentEl;
+    root.createEl("p", { text: reason });
+    const pre = root.createEl("pre", { text: detail || "正在读取只读恢复信息…" });
+    modal.open();
+    if (this.engine) {
+      try {
+        const info = await this.engine.call("recoveryInfo", {});
+        pre.textContent = JSON.stringify(
+          { reason, detail: detail || undefined, ...info },
+          null,
+          2,
+        );
+      } catch (e) {
+        pre.textContent = JSON.stringify(
+          { reason, detail, error: String(e), pluginDir: this.dir },
+          null,
+          2,
+        );
+      }
+    } else {
+      let offlineHealth: unknown = null;
+      try {
+        const vid = (
+          await readFile(join(this.dir, ".anilink-vault-id"), "utf8")
+        ).trim();
+        const localBase =
+          process.platform === "win32"
+            ? join(process.env.LOCALAPPDATA || "", APP_DIR)
+            : process.platform === "darwin"
+              ? join(
+                  process.env.HOME || "",
+                  "Library",
+                  "Application Support",
+                  APP_DIR,
+                )
+              : join(
+                  process.env.XDG_DATA_HOME ||
+                    join(process.env.HOME || "", ".local", "share"),
+                  APP_DIR,
+                );
+        offlineHealth = JSON.parse(
+          await readFile(join(localBase, vid, "health.json"), "utf8"),
+        );
+      } catch {
+        // No offline health sidecar available yet.
+      }
+      const actions = root.createDiv(`${CSS_PREFIX}actions`);
+      const btn = actions.createEl("button", {
+        text: "自动下载并校验当前平台原生引擎",
+        cls: "mod-cta",
+      });
+      btn.onclick = async () => {
+        btn.disabled = true;
+        pre.textContent = "正在从 GitHub Release 下载并校验原生引擎，请稍候…";
+        try {
+          const targetHash = expectedEngineHash(
+            typeof ENGINE_HASHES === "object" && ENGINE_HASHES
+              ? ENGINE_HASHES
+              : ENGINE_HASH,
+          );
+          const installed = await installEngineFromRelease(
+            this.dir,
+            this.manifest.version,
+            targetHash,
+            PLUGIN_ID,
+          );
+          pre.textContent = JSON.stringify(
+            {
+              status: "ok",
+              message: "引擎已下载并通过 SHA-256 校验，请重启或重载 Obsidian 插件。",
+              ...installed,
+            },
+            null,
+            2,
+          );
+        } catch (err) {
+          pre.textContent = JSON.stringify(
+            {
+              status: "error",
+              error: String(err),
+              guidance:
+                "也可手动从 GitHub Releases 下载对应平台的 .tar.gz 压缩包并解压到插件目录。",
+            },
+            null,
+            2,
+          );
+        } finally {
+          btn.disabled = false;
+        }
+      };
+      const releaseBtn = actions.createEl("button", {
+        text: "打开 GitHub Releases 下载页",
+      });
+      releaseBtn.onclick = () => {
+        const tag = String(this.manifest.version || "").replace(/^v/, "");
+        void require("electron").shell.openExternal(
+          `https://github.com/beimohai/AniLink-Obsidian/releases/tag/${encodeURIComponent(tag)}`,
+        );
+      };
+      pre.textContent = JSON.stringify(
+        {
+          reason,
+          detail,
+          pluginDir: this.dir,
+          channel: CHANNEL,
+          appDir: APP_DIR,
+          offlineHealth,
+          guidance:
+            "不会用空库覆盖现有数据。可点击上方按钮自动下载并校验当前平台引擎，或从 Release 压缩包手动补齐后重载。",
+        },
+        null,
+        2,
+      );
+    }
+  }
   diagnostics() {
     const modal = new Modal(this.app);
     modal.titleEl.setText("AniLink 2.0 · 原生引擎");
     const root = modal.contentEl;
-    const actions = root.createDiv("al2-actions");
+    const actions = root.createDiv(`${CSS_PREFIX}actions`);
     const result = root.createEl("pre", {
-      text: "测试媒体目录 " + join(this.dir, "media"),
+      text: "媒体目录 " + join(this.dir, "media"),
     });
     const read = (f: string) => readFile(join(this.dir, "media", f), "utf8");
     const run = (name: string, fn: (engine: Engine) => Promise<unknown>) => {
@@ -940,6 +1303,8 @@ class Desktop extends (Base as new (
       };
     };
     run("数据库健康检查", (e) => e.call("health", {}));
+    run("只读恢复信息", (e) => e.call("recoveryInfo", {}));
+    run("创建数据库快照备份", (e) => e.call("backup", {}));
     run("任务绑定诊断", (e) => e.call("diagnostics", {}));
     run("刷新索引", async (e) => {
       await e.call("scan", {});

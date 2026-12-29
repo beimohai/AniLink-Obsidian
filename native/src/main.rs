@@ -371,7 +371,7 @@ fn plan(db: &mut Connection, root: &Path, task: &Value) -> R<bool> {
 }
 fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     match q["op"].as_str().unwrap_or("") {
-        "subjectReceipts" | "planFeed" | "receipt" | "coordinates" | "media" => {
+        "subjectReceipts" | "planFeed" | "receipt" | "cancelReceipt" | "coordinates" | "media" => {
             desktop::handle(db, root, &q)
         }
         "shelfRead" | "shelfCommit" => library::handle(db, &q),
@@ -379,6 +379,8 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
         "follow" => mikan::follow(db, &q),
         "diagnostics" => storage::diagnostics(db),
         "health" => storage::health(db),
+        "backup" => storage::backup(db),
+        "recoveryInfo" => storage::recovery_info(db),
         "bindingsSince" => {
             let rev: i64 =
                 db.query_row("SELECT rev FROM file_clock WHERE id=1", [], |r| r.get(0))?;
@@ -445,15 +447,14 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
     }
 }
 fn main() -> R<()> {
-    if std::env::args().nth(1).as_deref() == Some("--lab-login") {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--lab-login" | "--login")
+    ) {
         return login::launch();
     }
     let base = std::env::current_dir()?;
-    fs::create_dir_all("media")?;
-    let root = base.join("media").canonicalize()?;
-    if !root.starts_with(base.canonicalize()?) {
-        return Err("unsafe media root".into());
-    }
+    let root = storage::configured_media_root(&base)?;
     let mut db = storage::open()?;
     db.busy_timeout(Duration::from_secs(4))?;
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? > 2 {
@@ -518,13 +519,16 @@ fn main() -> R<()> {
     let mut next_feed = deadline;
     let mut next_full = deadline;
     let mut changes = std::collections::HashSet::new();
+    let mikan_pool = (!standalone).then(|| mikan::Pool::new(3, 32));
     loop {
         let now = Instant::now();
         if now >= deadline && !first_scan {
             if standalone
                 && now >= next_feed
-                && std::env::var_os("ANILINK_LAB_QB_PORT").is_some()
-                && let Ok(origin) = std::env::var("ANILINK_LAB_RSS_ORIGIN")
+                && (std::env::var_os("ANILINK_QB_URL").is_some()
+                    || std::env::var_os("ANILINK_LAB_QB_PORT").is_some())
+                && let Ok(origin) = std::env::var("ANILINK_RSS_ORIGINS")
+                    .or_else(|_| std::env::var("ANILINK_LAB_RSS_ORIGIN"))
             {
                 next_feed = now + Duration::from_secs(600);
                 if let Err(e) = rss::refresh(&mut db, &root, &origin) {
@@ -612,7 +616,9 @@ fn main() -> R<()> {
             next_full = deadline;
         }
         if req["op"] == "mikan" {
-            std::thread::spawn(move || mikan::run(req));
+            if let Some(ref pool) = mikan_pool {
+                pool.submit(req);
+            }
             continue;
         }
         let id = req["id"].clone();

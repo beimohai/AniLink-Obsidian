@@ -1,19 +1,25 @@
 use super::*;
 use sha1::{Digest, Sha1};
 
-fn allowed(url: &str, origin: &str) -> bool {
-    let Some(rest) = url.strip_prefix(origin) else {
-        return false;
-    };
-    rest.starts_with('/')
-        && !url.contains(['\\', '@', '#'])
-        && !url.chars().any(char::is_control)
-        && ((origin.starts_with("https://")
-            && !origin[8..].contains(['/', '?'])
-            && origin.len() > 8)
-            || origin
-                .strip_prefix("http://127.0.0.1:")
-                .is_some_and(|v| v.parse::<u16>().is_ok()))
+fn allowed(url: &str, origins: &str) -> bool {
+    origins
+        .split(',')
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .any(|origin| {
+            let Some(rest) = url.strip_prefix(origin) else {
+                return false;
+            };
+            rest.starts_with('/')
+                && !url.contains(['\\', '@', '#'])
+                && !url.chars().any(char::is_control)
+                && ((origin.starts_with("https://")
+                    && !origin[8..].contains(['/', '?'])
+                    && origin.len() > 8)
+                    || origin
+                        .strip_prefix("http://127.0.0.1:")
+                        .is_some_and(|v| v.parse::<u16>().is_ok()))
+        })
 }
 fn fetch(client: &ureq::Agent, url: &str, origin: &str) -> R<Vec<u8>> {
     if !allowed(url, origin) {
@@ -68,7 +74,7 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
                 let Some(source) = item["url"].as_str().filter(|u| allowed(u, origin)) else {
                     continue;
                 };
-                if !seen.insert(id) {
+                if seen.contains(&id) {
                     continue;
                 }
                 let jobs = [json!({"episode":id})];
@@ -84,13 +90,13 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
                 let key = format!("{:x}", Sha1::digest(format!("{subject}:{id}:{source}")));
                 let name = format!("rss-{key}.torrent");
                 if root.join(&name).try_exists()? {
+                    seen.insert(id);
                     continue;
                 }
                 let bytes = match fetch(&client, source, origin) {
                     Ok(bytes) => bytes,
                     Err(_) => {
                         failures += 1;
-                        seen.remove(&id);
                         continue;
                     }
                 };
@@ -100,12 +106,12 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
                     .create_new(true)
                     .write(true)
                     .open(&path)?;
-                let staged = (|| -> R<()> {
+                let staged = (|| -> R<bool> {
                     file.write_all(&bytes)?;
                     file.sync_all()?;
                     drop(file);
                     let Some(hash) = torrent::single(root, &json!({"torrent":temp}))? else {
-                        return Err("RSS pack needs coordinates".into());
+                        return Ok(false);
                     };
                     if !item["hash"].is_null() && item["hash"] != hash {
                         return Err("Mikan hash mismatch".into());
@@ -125,12 +131,20 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
                     )?;
                     tx.commit()?;
                     fs::rename(&path, root.join(name))?;
-                    Ok(())
+                    Ok(true)
                 })();
-                if let Err(e) = staged {
-                    let _ = fs::remove_file(path);
-                    eprintln!("RSS episode {id}: {e}");
-                    failures += 1
+                match staged {
+                    Ok(true) => {
+                        seen.insert(id);
+                    }
+                    Ok(false) => {
+                        let _ = fs::remove_file(path);
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(path);
+                        eprintln!("RSS episode {id}: {e}");
+                        failures += 1;
+                    }
                 }
             }
             Ok(())
@@ -147,6 +161,10 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
 #[test]
 fn origin_and_identity() {
     assert!(allowed("https://rss.example/a", "https://rss.example"));
+    assert!(allowed(
+        "https://mikanani.me/RSS/Bangumi?bangumiId=1&subgroupid=2",
+        "https://rss.example,https://mikanani.me"
+    ));
     assert!(!allowed(
         "https://rss.example.evil/a",
         "https://rss.example"

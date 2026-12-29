@@ -42,6 +42,9 @@ type View = {
   renderCards(cards: HTMLElement): void;
   renderDetail(el: HTMLElement, s: AniLinkData.Show): void;
 };
+declare const ANILINK_CSS_PREFIX: string | undefined;
+const CSS_PREFIX =
+  typeof ANILINK_CSS_PREFIX === "string" ? ANILINK_CSS_PREFIX : "al2-";
 export class ShelfUpdates {
   private snapshots = new WeakMap<
     HTMLElement,
@@ -50,7 +53,7 @@ export class ShelfUpdates {
   private deferred = new WeakSet<Element>();
   update(view: View, state: AniLinkData.State) {
     const root = view.contentEl;
-    const cards = root?.querySelector<HTMLElement>(".al2-cards");
+    const cards = root?.querySelector<HTMLElement>(`.${CSS_PREFIX}cards`);
     if (!cards?.isConnected) return;
     const show = state.shows.find((s) => s.id === view.selected);
     const list = JSON.stringify([
@@ -91,6 +94,7 @@ export class ShelfUpdates {
     ]);
     const previous = this.snapshots.get(cards);
     if (previous?.list !== list) {
+      const listScroll = cards.scrollTop;
       const old = new Map(
         Array.from(
           cards.querySelectorAll<HTMLElement>("[data-show-id]"),
@@ -104,6 +108,7 @@ export class ShelfUpdates {
         const prior = old.get(fresh.dataset.showId);
         if (prior?.isEqualNode(fresh)) fresh.replaceWith(prior);
       }
+      cards.scrollTop = listScroll;
     }
     const detail = JSON.stringify([
       view.episodeFocus,
@@ -126,7 +131,7 @@ export class ShelfUpdates {
       show?.ruleError,
       show?.unmatched,
     ]);
-    const pane = root.querySelector<HTMLElement>(".al2-detail");
+    const pane = root.querySelector<HTMLElement>(`.${CSS_PREFIX}detail`);
     const active = root.ownerDocument.activeElement;
     const editing =
       active &&

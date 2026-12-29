@@ -99,18 +99,24 @@ pub fn get(db: &mut Connection, path: &str) -> R<Value> {
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();
-    let raw = client
-        .get(format!("{BASE}{path}"))
-        .call()?
-        .body_mut()
-        .with_config()
-        .limit(8388608)
-        .read_to_vec()?;
-    store(db, path, std::str::from_utf8(&raw)?)
+    let mut last_err = None;
+    for attempt in 0..2 {
+        match client.get(format!("{BASE}{path}")).call() {
+            Ok(mut resp) => {
+                let raw = resp.body_mut().with_config().limit(8388608).read_to_vec()?;
+                return store(db, path, std::str::from_utf8(&raw)?);
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt == 0 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap().into())
 }
-fn request(req: &Value) -> R<Value> {
-    let mut db = storage::open()?;
-    db.busy_timeout(Duration::from_secs(4))?;
+fn request_with(db: &mut Connection, req: &Value) -> R<Value> {
     if let (Some(id), Some(group)) = (req["subject"].as_i64(), req["group"].as_i64()) {
         let mut query=db.prepare("SELECT body FROM mikan_release WHERE subject=? AND grp=? ORDER BY updated DESC LIMIT 1000")?;
         let mut rows = query.query(params![id, group])?;
@@ -120,15 +126,72 @@ fn request(req: &Value) -> R<Value> {
         }
         return Ok(json!({"items":items}));
     }
-    get(&mut db, req["path"].as_str().ok_or("missing Mikan path")?)
+    get(db, req["path"].as_str().ok_or("missing Mikan path")?)
 }
-pub fn run(req: Value) {
-    let id = &req["id"];
-    let msg = match request(&req) {
-        Ok(value) => json!({"id":id,"value":value}),
-        Err(e) => json!({"id":id,"error":e.to_string()}),
-    };
-    let _ = writeln!(io::stdout(), "{}", msg);
+
+pub struct Pool {
+    tx: Option<std::sync::mpsc::SyncSender<Value>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Pool {
+    pub fn new(size: usize, queue_cap: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(queue_cap.max(1));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let mut workers = Vec::with_capacity(size.max(1));
+        for _ in 0..size.max(1) {
+            let rx = std::sync::Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let mut conn: Option<Connection> = None;
+                loop {
+                    let req = {
+                        let Ok(guard) = rx.lock() else { return };
+                        guard.recv()
+                    };
+                    let Ok(req) = req else { return };
+                    let id = req["id"].clone();
+                    let result = (|| -> R<Value> {
+                        if conn.is_none() {
+                            let db = storage::open()?;
+                            db.busy_timeout(Duration::from_secs(4))?;
+                            conn = Some(db);
+                        }
+                        request_with(conn.as_mut().unwrap(), &req)
+                    })();
+                    if result.is_err() {
+                        conn = None;
+                    }
+                    let msg = match result {
+                        Ok(value) => json!({"id":id,"value":value}),
+                        Err(e) => json!({"id":id,"error":e.to_string()}),
+                    };
+                    let _ = writeln!(io::stdout(), "{}", msg);
+                }
+            }));
+        }
+        Self {
+            tx: Some(tx),
+            workers,
+        }
+    }
+
+    pub fn submit(&self, req: Value) {
+        if let Some(ref tx) = self.tx
+            && tx.try_send(req.clone()).is_err()
+        {
+            let msg = json!({"id":req["id"],"error":"Mikan request queue busy"});
+            let _ = writeln!(io::stdout(), "{}", msg);
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.tx.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
 }
 #[test]
 fn cache_and_scope() -> R<()> {
@@ -203,9 +266,52 @@ pub fn releases(db: &mut Connection, show: &Value, url: &str) -> R<Value> {
         |r| r.get(0),
     )?;
     let entries: Value = serde_json::from_str(&raw)?;
-    let page = get(db, &path)?;
+    let mut collected = Vec::<Value>::new();
+    let mut seen_hashes = std::collections::HashSet::<String>::new();
+    let mut fetched_any = false;
+    for page_num in 1..=100u16 {
+        let page_path = if page_num == 1 {
+            path.clone()
+        } else if id > 0 {
+            format!("{path}?page={page_num}")
+        } else {
+            format!("{path}&page={page_num}")
+        };
+        let page = match get(db, &page_path) {
+            Ok(p) => {
+                fetched_any = true;
+                p
+            }
+            Err(_) if fetched_any => break,
+            Err(e) => {
+                if id > 0 {
+                    let mut query = db.prepare(
+                        "SELECT body FROM mikan_release WHERE subject=? AND grp=? ORDER BY updated DESC LIMIT 1000",
+                    )?;
+                    let mut rows = query.query(params![id, group])?;
+                    while let Some(r) = rows.next()? {
+                        if let Ok(item) = serde_json::from_str::<Value>(&r.get::<_, String>(0)?) {
+                            collected.push(item);
+                        }
+                    }
+                    if !collected.is_empty() {
+                        break;
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let Some(items) = page["items"].as_array() else {
+            break;
+        };
+        let before = collected.len();
+        collected.extend(items.iter().cloned());
+        if page["hasMore"] != true || (page_num > 1 && collected.len() == before) {
+            break;
+        }
+    }
     let mut out = vec![];
-    for row in page["items"].as_array().ok_or("empty")? {
+    for row in &collected {
         if id > 0 && (row["bangumiId"] != id || row["subtitleGroupId"] != group) {
             continue;
         }
@@ -221,10 +327,14 @@ pub fn releases(db: &mut Connection, show: &Value, url: &str) -> R<Value> {
         {
             continue;
         }
-        if !row["hash"]
+        let Some(hash) = row["hash"]
             .as_str()
-            .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+            .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let hash_lower = hash.to_ascii_lowercase();
+        if !seen_hashes.insert(hash_lower) {
             continue;
         }
         let Some(path) = row["torrentUrl"].as_str() else {
@@ -270,5 +380,37 @@ fn background_plan_matches_only_selected_group() -> R<()> {
     let mut disabled = show;
     disabled["subscription"]["enabled"] = json!(false);
     assert!(releases(&mut db, &disabled, url).is_err());
+    Ok(())
+}
+
+#[test]
+fn releases_paginates_and_deduplicates_across_pages() -> R<()> {
+    let mut db = Connection::open_in_memory()?;
+    init(&db)?;
+    library::init(&db)?;
+    let url = "https://mikanani.me/RSS/Bangumi?bangumiId=4102&subgroupid=370";
+    let show = json!({"id":12,"subscription":{"feed":url,"verifiedSubject":12,"enabled":true}});
+    db.execute(
+        "INSERT INTO shelf_rows VALUES('show:12',?)",
+        [show.to_string()],
+    )?;
+    follow(
+        &db,
+        &json!({"subject":12,"feed":url,"rows":[{"title":"ep1","episode":101},{"title":"ep2","episode":102}]}),
+    )?;
+    let item1 = json!({"hash":"a".repeat(40),"title":"ep1","torrentUrl":"http://mikanani.me/Download/1","bangumiId":4102,"subtitleGroupId":370});
+    let item2 = json!({"hash":"b".repeat(40),"title":"ep2","torrentUrl":"http://mikanani.me/Download/2","bangumiId":4102,"subtitleGroupId":370});
+    store(
+        &mut db,
+        "bangumi/4102/episodes",
+        &json!({"hasMore":true,"page":1,"items":[item1]}).to_string(),
+    )?;
+    store(
+        &mut db,
+        "bangumi/4102/episodes?page=2",
+        &json!({"hasMore":false,"page":2,"items":[item1,item2]}).to_string(),
+    )?;
+    let data = releases(&mut db, &show, url)?;
+    assert_eq!(data.as_array().unwrap().len(), 2);
     Ok(())
 }

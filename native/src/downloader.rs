@@ -1,13 +1,69 @@
 use super::*;
-/// A separate, explicitly configured loopback Web UI. Never inherit desktop credentials.
+fn qb_base_url(settings: &Value) -> Option<String> {
+    if let Ok(raw) = std::env::var("ANILINK_QB_URL") {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://localhost:")
+            || trimmed.starts_with("https://")
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(port) = std::env::var("ANILINK_LAB_QB_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+    {
+        return Some(format!("http://127.0.0.1:{port}"));
+    }
+    settings["qbUrl"]
+        .as_str()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| {
+            s.starts_with("http://127.0.0.1:")
+                || s.starts_with("http://localhost:")
+                || s.starts_with("https://")
+        })
+}
+
+fn qb_auth_cookie(client: &ureq::Agent, base: &str, settings: &Value) -> R<Option<String>> {
+    let user = std::env::var("ANILINK_QB_USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| settings["qbUser"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let pass = std::env::var("ANILINK_QB_PASS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| settings["qbPassword"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if user.is_empty() && pass.is_empty() {
+        return Ok(None);
+    }
+    let resp = client
+        .post(format!("{base}/api/v2/auth/login"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send_form([("username", user.as_str()), ("password", pass.as_str())])?;
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::to_owned);
+    Ok(cookie)
+}
+
+/// Configured Web UI client. Uses device-local credentials only; never inherit vault secrets.
 pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
     if !std::env::args().any(|s| s == "--daemon") {
         return Ok(true);
     }
-    let Some(port) = std::env::var("ANILINK_LAB_QB_PORT")
-        .ok()
-        .and_then(|s| s.parse::<u16>().ok())
-    else {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let settings = if std::env::var("ANILINK_CHANNEL").is_ok_and(|v| v == "prod") {
+        storage::load_device_settings(&cwd)
+    } else {
+        Value::Null
+    };
+    let Some(base) = qb_base_url(&settings) else {
         return Ok(true);
     };
     let jobs = task["jobs"].as_array().ok_or("jobs")?;
@@ -24,15 +80,20 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
     }) {
         return Err("mixed task hashes".into());
     }
-    let api = format!("http://127.0.0.1:{port}/api/v2/torrents");
+    let api = format!("{base}/api/v2/torrents");
     let client: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(6)))
         .build()
         .into();
+    let cookie = qb_auth_cookie(&client, &base, &settings)?;
     let get = |url: String| -> R<Value> {
-        let mut r = client.get(url).call()?;
+        let mut req = client.get(url);
+        if let Some(ref c) = cookie {
+            req = req.header("Cookie", c);
+        }
+        let mut r = req.call()?;
         Ok(serde_json::from_str(&r.body_mut().read_to_string()?)?)
     };
     let torrents = get(format!("{api}/info?hashes={hash}"))?;
@@ -49,11 +110,17 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
             return Err("task hash mismatch".into());
         }
         let bytes = fs::read(local(root, task["torrent"].as_str().ok_or("torrent")?)?)?;
-        let mut tag = format!("AniLinkLab-{hash}");
+        let is_prod = std::env::var("ANILINK_CHANNEL").is_ok_and(|v| v == "prod");
+        let mut tag = if is_prod {
+            format!("AniLink-{hash}")
+        } else {
+            format!("AniLinkLab-{hash}")
+        };
         if let Some(id) = show["id"].as_u64().filter(|id| *id > 0)
             && jobs.len() == 1
         {
-            tag.push_str(&format!(",LabAniLink-{id}-Episode-{}", jobs[0]["episode"]));
+            let prefix = if is_prod { "AniLink" } else { "LabAniLink" };
+            tag.push_str(&format!(",{prefix}-{id}-Episode-{}", jobs[0]["episode"]));
         }
         let boundary = format!("lab{hash}");
         let mut data = Vec::new();
@@ -79,13 +146,14 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
         write!(data, "\r\n--{boundary}--\r\n")?;
         // Claim before submission. Never blindly retry an uncertain POST.
         if reserve(db, hash)? {
-            let mut response = client
-                .post(format!("{api}/add"))
-                .header(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .send(data.as_slice())?;
+            let mut post = client.post(format!("{api}/add")).header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            );
+            if let Some(ref c) = cookie {
+                post = post.header("Cookie", c);
+            }
+            let mut response = post.send(data.as_slice())?;
             let body = response.body_mut().read_to_string()?;
             if body.trim() != "Ok."
                 && !serde_json::from_str::<Value>(&body).is_ok_and(|result| {

@@ -22,17 +22,53 @@ const fieldsOf = (s) => ({
   comment: s.comment || "",
   private: !!s.private,
 });
+function bgmAccountTag(token) {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return "acct:" + (hash >>> 0).toString(16).padStart(8, "0");
+}
+function bgmHttpStatus(error) {
+  if (typeof error?.status === "number") return error.status;
+  const m = String(error?.message ?? error).match(/\b(401|403|429)\b/);
+  return m ? Number(m[1]) : 0;
+}
+function bgmRetryAfterMs(error) {
+  if (typeof error?.retryAfter === "number" && error.retryAfter > 0)
+    return Math.min(600000, error.retryAfter * 1000);
+  const raw = error?.headers?.["retry-after"] || error?.headers?.["Retry-After"];
+  const sec = Number(raw);
+  return Number.isFinite(sec) && sec > 0 ? Math.min(600000, sec * 1000) : 60000;
+}
 AniLink.prototype.sync = function () {
   if (this.syncPromise) return this.syncPromise;
   this.syncPromise = (async () => {
-    if (!this.state.settings.bgmToken) return;
+    const token = this.state.settings.bgmToken;
+    if (!token) return;
+    const cooldown = Number(this.state.bgmCooldownUntil || 0);
+    if (cooldown > Date.now()) {
+      window.clearTimeout(this.pushRetryTimer);
+      this.pushRetryTimer = window.setTimeout(() => {
+        if (!this.disposed) this.background("重试推送", () => this.sync());
+      }, Math.max(1000, cooldown - Date.now()));
+      this.pushRetryTimer.unref?.();
+      this.register(() => window.clearTimeout(this.pushRetryTimer));
+      return;
+    }
+    const currentAccount = this.state.bgmAccountId || bgmAccountTag(token);
     const failed = new Set();
     let failure = "";
     for (let pass = 0; pass < 5; pass++) {
-      const jobs = this.state.queue.filter(job => !failed.has(job.showId));
+      const jobs = this.state.queue.filter(
+        (job) =>
+          !failed.has(job.showId) &&
+          (!job.account || job.account === currentAccount),
+      );
       if (!jobs.length) break;
       for (const job of jobs) {
-        if (this.disposed && !this.exitSyncRunning) return;
+        if ((this.disposed && !this.exitSyncRunning) || this.state.settings.bgmToken !== token) return;
         if (failed.has(job.showId) || !this.state.queue.includes(job)) continue;
         const version = job.revision,
           snapshot = JSON.parse(JSON.stringify(job));
@@ -47,6 +83,7 @@ AniLink.prototype.sync = function () {
           };
         try {
           await this.bgm().send(snapshot);
+          if (this.state.settings.bgmToken !== token) return;
           const s = this.state.shows.find((s) => s.id === job.showId);
           if (job.revision === version)
             this.state.queue = this.state.queue.filter((x) => x !== job);
@@ -65,23 +102,38 @@ AniLink.prototype.sync = function () {
           this.state.lastPush = Date.now();
           this.state.syncError = failure;
         } catch (e) {
+          if (this.state.settings.bgmToken !== token) return;
           if (job.revision !== version) continue;
+          job.account ||= currentAccount;
+          const status = bgmHttpStatus(e);
           failed.add(job.showId);
-          failure = e.message;
           job.attempts++;
-          job.error = e.message;
+          const msg =
+            status === 401
+              ? "Bangumi 授权已过期或 Token 无效 (401)，请重新登录"
+              : status === 429
+                ? "Bangumi 请求过于频繁 (429)，已暂停本轮推送并延后重试"
+                : e.message;
+          failure = msg;
+          job.error = msg;
+          this.state.syncError = msg;
+          if (status === 401) {
+            await this.persist();
+            return;
+          }
+          const delay =
+            status === 429
+              ? bgmRetryAfterMs(e)
+              : Math.min(300000, 15000 * 2 ** Math.min(job.attempts - 1, 5));
+          if (status === 429) this.state.bgmCooldownUntil = Date.now() + delay;
           window.clearTimeout(this.pushRetryTimer);
-          this.pushRetryTimer = window.setTimeout(
-            () => {
-              if (!this.disposed)
-                this.background("重试推送", () => this.sync());
-            },
-            Math.min(300000, 15000 * 2 ** Math.min(job.attempts - 1, 5)),
-          );
+          this.pushRetryTimer = window.setTimeout(() => {
+            if (!this.disposed) this.background("重试推送", () => this.sync());
+          }, delay);
           this.pushRetryTimer.unref?.();
           this.register(() => window.clearTimeout(this.pushRetryTimer));
-          this.state.syncError = e.message;
           await this.persist();
+          if (status === 429) return;
           continue;
         }
         await this.persist();
@@ -191,10 +243,11 @@ AniLink.prototype.pullAccount = async function () {
   if (!this.state.settings.bgmToken) throw Error("请先填写 Bangumi Token");
   if (this.state.settings.bgmConflictPolicy !== "remote") await this.sync();
   const bgm = this.bgm(),
-    me = await bgm.call("/v0/me"),
-    rows = await bgm.pages(
-      `/v0/users/${encodeURIComponent(me.username)}/collections?subject_type=2`,
-    );
+    me = await bgm.call("/v0/me");
+  if (me?.username) this.state.bgmAccountId = "bgm:" + me.username;
+  const rows = await bgm.pages(
+    `/v0/users/${encodeURIComponent(me.username)}/collections?subject_type=2`,
+  );
   let added = 0;
   const conflicts = [];
   const hidden = new Set(this.state.hiddenShows || []);

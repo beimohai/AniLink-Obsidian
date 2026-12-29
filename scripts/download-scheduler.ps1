@@ -92,8 +92,9 @@ try {
     # Only the plugin can verify bindings and safely retire its own completed tasks.
     # Missing, errored and stopped tasks cannot make download progress.
     $pending = @($tasks | Where-Object {
-     $_.state -match 'checking|moving|allocating' -or
-     ($_.progress -lt 1 -and $_.state -notmatch 'missing|error|paused|stopped')
+     ([int64]$_.dlspeed -gt 0) -or
+     ($_.state -match 'downloading|forcedDL|metaDL|queuedDL|stalledDL|checking|moving|allocating|unknown') -or
+     (([double]$_.progress -lt 1 -or [int64]$_.amount_left -gt 0) -and $_.state -notmatch 'missing|error|paused|stopped')
     })
     if ($pending.Count) { $idleSince = $null }
     elseif (-not $idleSince) { $idleSince = Get-Date }

@@ -1,7 +1,17 @@
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
-import { openSync, readSync, closeSync } from "node:fs";
+import {
+  openSync,
+  readSync,
+  closeSync,
+  existsSync,
+  statSync,
+  chmodSync,
+  writeFileSync,
+  renameSync,
+  unlinkSync,
+} from "node:fs";
 import { join } from "node:path";
 export type Job = { episode: number; hash: string; index: number };
 export type Binding = Job & { path: string; size: number; stamp: string };
@@ -63,6 +73,10 @@ type Operations = {
     },
     { episode: number; single: boolean } | null,
   ];
+  cancelReceipt: [
+    { subject: number; hash: string },
+    { cancelled: boolean },
+  ];
   media: [
     {
       action: "entries" | "move" | "unlink" | "rmdir";
@@ -79,7 +93,27 @@ type Operations = {
   diagnostics: [{}, { tasks: unknown[]; errors: unknown[] }];
   health: [
     {},
-    { integrity: string; path: string; schema: number; checkpoint: number[] },
+    {
+      integrity: string;
+      path: string;
+      schema: number;
+      checkpoint: number[];
+      revision?: number;
+    },
+  ];
+  backup: [{}, { backupPath: string; revision: number; integrity: string }];
+  recoveryInfo: [
+    {},
+    {
+      path: string | null;
+      integrity: string;
+      schema: number;
+      revision: number;
+      hasBackup: boolean;
+      backupPath: string | null;
+      lastHealthy: unknown;
+      scope: string;
+    },
   ];
   bindingsSince: [
     { revision: number },
@@ -109,6 +143,21 @@ type Operations = {
     { offsetSeconds: number; verified: boolean },
   ];
 };
+export function expectedEngineHash(
+  hashes: Record<string, string> | string,
+  platform = process.platform,
+  arch = process.arch,
+) {
+  if (typeof hashes === "string") return hashes;
+  const key = `${platform}-${arch}`;
+  const found = hashes[key];
+  if (!found)
+    throw Error(
+      `当前平台 (${key}) 不在本次发布支持的原生引擎列表中（支持：${Object.keys(hashes).join(", ") || "无"}）`,
+    );
+  return found;
+}
+
 export function binaryDigest(exe: string) {
   const digest = createHash("sha256");
   const chunk = Buffer.allocUnsafe(128 * 1024);
@@ -123,6 +172,85 @@ export function binaryDigest(exe: string) {
     closeSync(fd);
   }
 }
+
+let engineInstallTask: Promise<{ path: string; sha256: string }> | null = null;
+export async function installEngineFromRelease(
+  dir: string,
+  version: string,
+  expectedHash: string,
+  pluginId = "anilink",
+) {
+  if (engineInstallTask) return engineInstallTask;
+  engineInstallTask = (async () => {
+    const engineName =
+      process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine";
+    const archiveName = `${pluginId}-${version}-${process.platform}-${process.arch}.tar.gz`;
+    const tag = version.replace(/^v/, "");
+    const url = `https://github.com/beimohai/AniLink-Obsidian/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(archiveName)}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    if (!res.ok)
+      throw Error(`下载引擎包失败 (HTTP ${res.status}): ${archiveName}`);
+    const contentLength = Number(res.headers.get("content-length") || 0);
+    if (contentLength > 64 * 1024 * 1024)
+      throw Error("引擎压缩包体积异常，已中止下载");
+    const archiveBytes = Buffer.from(await res.arrayBuffer());
+    if (archiveBytes.length > 64 * 1024 * 1024)
+      throw Error("引擎压缩包体积超出上限，已中止安装");
+    const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const tmpArchive = join(dir, `.${archiveName}.${nonce}.tmp`);
+    const tmpEngine = join(dir, `.${engineName}.${nonce}.tmp`);
+    const destEngine = join(dir, engineName);
+    try {
+      writeFileSync(tmpArchive, archiveBytes);
+      const extracted = await new Promise<Buffer>((resolve, reject) => {
+        const proc = spawn("tar", ["-xOzf", tmpArchive, engineName], {
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let errText = "";
+        proc.stdout.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > 64 * 1024 * 1024) {
+            proc.kill();
+            reject(Error("解压引擎超出体积限制"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        proc.stderr.on("data", (chunk: Buffer) => {
+          errText += chunk.toString();
+        });
+        proc.once("error", reject);
+        proc.once("close", (code) => {
+          if (code === 0) resolve(Buffer.concat(chunks));
+          else reject(Error(`解压引擎失败 (${code}): ${errText.trim()}`));
+        });
+      });
+      writeFileSync(tmpEngine, extracted);
+      const actualHash = binaryDigest(tmpEngine);
+      if (actualHash !== expectedHash)
+        throw Error(
+          `引擎 SHA-256 校验失败（期望 ${expectedHash.slice(0, 12)}，实际 ${actualHash.slice(0, 12)}）`,
+        );
+      if (process.platform !== "win32") chmodSync(tmpEngine, 0o755);
+      renameSync(tmpEngine, destEngine);
+      return { path: destEngine, sha256: actualHash };
+    } finally {
+      for (const f of [tmpArchive, tmpEngine]) {
+        try {
+          if (existsSync(f)) unlinkSync(f);
+        } catch {
+          // Ignore temp cleanup failure.
+        }
+      }
+    }
+  })().finally(() => {
+    engineInstallTask = null;
+  });
+  return engineInstallTask;
+}
 class Worker {
   private sequence = 0;
   private pending = new Map<
@@ -136,14 +264,31 @@ class Worker {
     hash: string,
     private crashed: (e: Error) => void,
     shelfFirst: boolean,
+    env?: Record<string, string>,
   ) {
     const exe = join(
       dir,
       process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine",
     );
-    if (binaryDigest(exe) !== hash) throw Error("引擎与插件版本不匹配");
+    if (!existsSync(exe))
+      throw Error(
+        `缺少当前平台 (${process.platform}-${process.arch}) 的原生引擎文件: ${exe}`,
+      );
+    if (process.platform !== "win32") {
+      try {
+        const mode = statSync(exe).mode;
+        if ((mode & 0o111) === 0) chmodSync(exe, 0o755);
+      } catch (e) {
+        throw Error("原生引擎缺少可执行权限且无法修复: " + String(e));
+      }
+    }
+    if (binaryDigest(exe) !== hash)
+      throw Error(
+        `引擎与插件版本不匹配 (${process.platform}-${process.arch})，请重新安装对应平台的完整包`,
+      );
     this.child = spawn(exe, shelfFirst ? ["--shelf-first"] : [], {
       cwd: dir,
+      env: env ? { ...process.env, ...env } : process.env,
       windowsHide: true,
       stdio: "pipe",
     });
@@ -245,6 +390,7 @@ export class Engine {
     private hash: string,
     private shelfFirst = false,
     private idleMs = 120000,
+    private env?: Record<string, string>,
   ) {
     this.start();
   }
@@ -255,9 +401,10 @@ export class Engine {
       () => {
         if (worker !== this.worker || this.stopped) return;
         this.worker = undefined;
-        this.recover().catch((e) => console.warn("AniLink Lab", e));
+        this.recover().catch((e) => console.warn("AniLink", e));
       },
       this.shelfFirst,
+      this.env,
     );
     this.worker = worker;
     this.sleeping = false;

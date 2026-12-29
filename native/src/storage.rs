@@ -9,19 +9,219 @@ fn checked(db: &Connection) -> R<()> {
     Ok(())
 }
 
+fn local_data_root(app_dir: &str) -> R<PathBuf> {
+    if let Some(custom) = std::env::var_os("ANILINK_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(custom));
+    }
+    #[cfg(windows)]
+    {
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("missing local profile")?);
+        Ok(base.join(app_dir))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("missing HOME")?);
+        Ok(home
+            .join("Library")
+            .join("Application Support")
+            .join(app_dir))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join(app_dir));
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("missing HOME")?);
+        Ok(home.join(".local").join("share").join(app_dir))
+    }
+}
+
+fn should_use_local_store(cwd: &Path) -> bool {
+    if std::env::var_os("ANILINK_DATA_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var("ANILINK_STORAGE_MODE").is_ok_and(|v| v == "local")
+    {
+        return true;
+    }
+    if cwd.ends_with(".obsidian/plugins/anilink-lab") || cwd.ends_with(".obsidian/plugins/anilink")
+    {
+        return true;
+    }
+    let in_plugins = cwd
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("plugins"));
+    in_plugins && cwd.join("manifest.json").is_file()
+}
+
+fn app_dir_name(cwd: &Path) -> String {
+    if let Ok(val) = std::env::var("ANILINK_APP_DIR")
+        && !val.trim().is_empty()
+    {
+        return val.trim().to_owned();
+    }
+    if cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("anilink-lab"))
+    {
+        "AniLinkLab".to_owned()
+    } else {
+        "AniLink".to_owned()
+    }
+}
+
+fn path_key(cwd: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha1::digest(cwd.to_string_lossy().to_lowercase().as_bytes())
+    )
+}
+
+fn resolve_vault_dir(base: &Path, cwd: &Path) -> R<PathBuf> {
+    let legacy_key = path_key(cwd);
+    let legacy_dir = base.join(&legacy_key);
+    let id_file = cwd.join(".anilink-vault-id");
+    let vault_id = if id_file.is_file() {
+        let raw = fs::read_to_string(&id_file)?.trim().to_owned();
+        if raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            raw
+        } else {
+            legacy_key.clone()
+        }
+    } else {
+        let chosen = if legacy_dir.join("library.sqlite").try_exists()?
+            || legacy_dir.join("installed").try_exists()?
+        {
+            legacy_key.clone()
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!(
+                "{:x}",
+                Sha1::digest(
+                    format!("{}|{}|{now}", cwd.to_string_lossy(), std::process::id()).as_bytes()
+                )
+            )
+        };
+        fs::write(&id_file, format!("{chosen}\n"))
+            .map_err(|e| format!("cannot persist vault id in {}: {e}", id_file.display()))?;
+        chosen
+    };
+    let primary = base.join(&vault_id);
+    let owner_file = primary.join("owner.txt");
+    if owner_file.is_file() {
+        let owner = fs::read_to_string(&owner_file).unwrap_or_default();
+        let owner = owner.trim();
+        let current = cwd.to_string_lossy();
+        if !owner.is_empty() && !owner.eq_ignore_ascii_case(&current) {
+            // If the previous vault path still exists on disk, this is a clone:
+            // mint and persist an independent vault id so moving the original later never reconnects.
+            if Path::new(owner).exists() {
+                let clone_id = format!("{vault_id}-{}", &legacy_key[..12]);
+                let clone_dir = base.join(&clone_id);
+                fs::create_dir_all(&clone_dir)?;
+                fs::write(&id_file, format!("{clone_id}\n"))
+                    .map_err(|e| format!("cannot persist clone vault id: {e}"))?;
+                fs::write(clone_dir.join("owner.txt"), format!("{current}\n"))
+                    .map_err(|e| format!("cannot persist clone owner: {e}"))?;
+                return Ok(clone_dir);
+            }
+        }
+    }
+    fs::create_dir_all(&primary)?;
+    fs::write(&owner_file, format!("{}\n", cwd.to_string_lossy()))
+        .map_err(|e| format!("cannot persist vault owner: {e}"))?;
+    if let Some(dev) = std::env::var_os("ANILINK_DEVICE_FILE").filter(|v| !v.is_empty()) {
+        let _ = fs::write(
+            primary.join("device-file.txt"),
+            format!("{}\n", PathBuf::from(dev).display()),
+        );
+    }
+    Ok(primary)
+}
+
+pub fn load_device_settings(cwd: &Path) -> Value {
+    let read_file = |p: &Path| -> Option<Value> {
+        let raw = fs::read_to_string(p).ok()?;
+        let doc = serde_json::from_str::<Value>(&raw).ok()?;
+        Some(doc["settings"].clone())
+    };
+    if let Some(explicit) = std::env::var_os("ANILINK_DEVICE_FILE").filter(|v| !v.is_empty())
+        && let Some(val) = read_file(Path::new(&explicit))
+    {
+        return val;
+    }
+    let app = app_dir_name(cwd);
+    let Ok(base) = local_data_root(&app) else {
+        return Value::Null;
+    };
+    if let Ok(vid) = fs::read_to_string(cwd.join(".anilink-vault-id"))
+        && let Ok(ptr) = fs::read_to_string(base.join(vid.trim()).join("device-file.txt"))
+        && let Some(val) = read_file(Path::new(ptr.trim()))
+    {
+        return val;
+    }
+    let Ok(entries) = fs::read_dir(&base) else {
+        return Value::Null;
+    };
+    let mut best: Option<(std::time::SystemTime, Value)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".device.json"))
+            && let Ok(meta) = entry.metadata()
+            && let Ok(modified) = meta.modified()
+            && let Some(val) = read_file(&p)
+            && best.as_ref().is_none_or(|(t, _)| modified > *t)
+        {
+            best = Some((modified, val));
+        }
+    }
+    best.map_or(Value::Null, |(_, v)| v)
+}
+
+pub fn configured_media_root(cwd: &Path) -> R<PathBuf> {
+    if let Some(custom) = std::env::var_os("ANILINK_MEDIA_ROOT").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(custom);
+        if p.is_absolute() && p.is_dir() {
+            return Ok(p.canonicalize()?);
+        }
+    }
+    if std::env::var("ANILINK_CHANNEL").is_ok_and(|v| v == "prod") {
+        let settings = load_device_settings(cwd);
+        if let Some(root_str) = settings["downloadRoot"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let p = PathBuf::from(root_str);
+            if p.is_absolute() && p.is_dir() {
+                return Ok(p.canonicalize()?);
+            }
+        }
+    }
+    fs::create_dir_all(cwd.join("media"))?;
+    let root = cwd.join("media").canonicalize()?;
+    if !root.starts_with(cwd.canonicalize()?) {
+        return Err("unsafe media root".into());
+    }
+    Ok(root)
+}
+
 pub fn open() -> R<Connection> {
     let cwd = std::env::current_dir()?.canonicalize()?;
     let legacy = cwd.join("library.sqlite");
-    if !cwd.ends_with(".obsidian/plugins/anilink-lab") || !cfg!(windows) {
-        return Ok(Connection::open(legacy)?);
+    if !should_use_local_store(&cwd) {
+        let db = Connection::open(legacy)?;
+        db.busy_timeout(Duration::from_secs(4))?;
+        checked(&db)?;
+        return Ok(db);
     }
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("missing local profile")?);
-    let key = format!(
-        "{:x}",
-        Sha1::digest(cwd.to_string_lossy().to_lowercase().as_bytes())
-    );
-    let dir = base.join("AniLinkLab").join(key);
-    fs::create_dir_all(&dir)?;
+    let base = local_data_root(&app_dir_name(&cwd))?;
+    let dir = resolve_vault_dir(&base, &cwd)?;
     install(&dir, &legacy)
 }
 
@@ -37,7 +237,11 @@ fn install(dir: &Path, legacy: &Path) -> R<Connection> {
     let marker = dir.join("installed");
     if !dest.try_exists()? {
         if marker.try_exists()? {
-            return Err("local SQLite missing, restore before reopening".into());
+            return Err(format!(
+                "local SQLite missing at {}, restore before reopening",
+                dest.display()
+            )
+            .into());
         }
         if legacy.try_exists()? {
             let tmp = dir.join("import.tmp");
@@ -54,7 +258,7 @@ fn install(dir: &Path, legacy: &Path) -> R<Connection> {
             fs::rename(tmp, &dest)?;
         }
     }
-    let db = Connection::open(dest)?;
+    let db = Connection::open(&dest)?;
     db.busy_timeout(Duration::from_secs(4))?;
     checked(&db)?;
     if !marker.try_exists()? {
@@ -85,12 +289,122 @@ pub fn init(db: &mut Connection) -> R<()> {
     tx.commit()?;
     Ok(())
 }
+fn shelf_revision(db: &Connection) -> i64 {
+    db.query_row("SELECT revision FROM shelf_meta WHERE id=1", [], |r| {
+        r.get(0)
+    })
+    .unwrap_or(0)
+}
+
+fn write_health_sidecar(db: &Connection, backup_path: Option<&Path>) {
+    let Some(db_path) = db.path().map(PathBuf::from) else {
+        return;
+    };
+    let Some(dir) = db_path.parent() else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let existing_bak = dir.join("library.sqlite.bak");
+    let resolved_bak =
+        backup_path.or_else(|| existing_bak.is_file().then_some(existing_bak.as_path()));
+    let info = json!({
+        "path": db_path,
+        "schema": 2,
+        "revision": shelf_revision(db),
+        "updatedAt": now,
+        "backupPath": resolved_bak
+    });
+    let tmp = dir.join("health.json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&info)
+        && fs::write(&tmp, bytes).is_ok()
+    {
+        let _ = fs::rename(&tmp, dir.join("health.json"));
+    }
+}
+
+pub fn backup(db: &Connection) -> R<Value> {
+    checked(db)?;
+    let db_path = db
+        .path()
+        .map(PathBuf::from)
+        .ok_or("in-memory database cannot be backed up")?;
+    let dir = db_path.parent().ok_or("invalid database directory")?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("backup.lock"))?;
+    lock.lock()?;
+    let tmp = dir.join("library.sqlite.bak.tmp");
+    let bak = dir.join("library.sqlite.bak");
+    let prev = dir.join("library.sqlite.bak.prev");
+    if tmp.try_exists()? {
+        fs::remove_file(&tmp)?;
+    }
+    db.execute(
+        "VACUUM INTO ?1",
+        [tmp.to_str().ok_or("invalid backup path")?],
+    )?;
+    checked(&Connection::open(&tmp)?)?;
+    // Two-generation rotation: keep previous valid backup in .bak.prev before replacing .bak.
+    if bak.try_exists()? {
+        if prev.try_exists()? {
+            let _ = fs::remove_file(&prev);
+        }
+        fs::rename(&bak, &prev)?;
+    }
+    if let Err(e) = fs::rename(&tmp, &bak) {
+        if !bak.try_exists().unwrap_or(false) && prev.try_exists().unwrap_or(false) {
+            let _ = fs::rename(&prev, &bak);
+        }
+        return Err(e.into());
+    }
+    write_health_sidecar(db, Some(&bak));
+    Ok(json!({
+        "backupPath": bak,
+        "previousBackupPath": prev.is_file().then_some(prev),
+        "revision": shelf_revision(db),
+        "integrity": "ok"
+    }))
+}
+
+pub fn recovery_info(db: &Connection) -> R<Value> {
+    let integrity = match checked(db) {
+        Ok(()) => "ok".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    let db_path = db.path().map(PathBuf::from);
+    let dir = db_path.as_deref().and_then(Path::parent);
+    let backup_path = dir.map(|d| d.join("library.sqlite.bak"));
+    let has_backup = backup_path.as_ref().is_some_and(|p| p.is_file());
+    let last_healthy = dir
+        .and_then(|d| fs::read_to_string(d.join("health.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok(json!({
+        "path": db_path,
+        "integrity": integrity,
+        "schema": 2,
+        "revision": shelf_revision(db),
+        "hasBackup": has_backup,
+        "backupPath": if has_backup { backup_path } else { None },
+        "lastHealthy": last_healthy,
+        "scope": "shelf_meta, shelf_rows, files, jobs, releases, coordinates, receipts, mikan_cache"
+    }))
+}
+
 pub fn health(db: &Connection) -> R<Value> {
     checked(db)?;
     let stats: (i64, i64, i64) = db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })?;
-    Ok(json!({"integrity":"ok","path":db.path(),"checkpoint":stats,"schema":2}))
+    write_health_sidecar(db, None);
+    Ok(
+        json!({"integrity":"ok","path":db.path(),"checkpoint":stats,"schema":2,"revision":shelf_revision(db)}),
+    )
 }
 
 pub fn diagnostics(db: &Connection) -> R<Value> {
@@ -127,5 +441,50 @@ fn migrate_and_reopen() -> R<()> {
     fs::remove_file(dir.join("library.sqlite"))?;
     assert!(install(&dir, &old).is_err());
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn vault_rename_reuses_db_and_clone_isolates() -> R<()> {
+    let root = std::env::temp_dir().join(format!(
+        "anilink-vault-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    let base = root.join("local-data");
+    let v1 = root.join("vault-a").join("plugins").join("anilink");
+    let v2 = root.join("vault-renamed").join("plugins").join("anilink");
+    let v3 = root.join("vault-clone").join("plugins").join("anilink");
+    fs::create_dir_all(&v1)?;
+    let d1 = resolve_vault_dir(&base, &v1)?;
+    let db = install(&d1, &v1.join("library.sqlite"))?;
+    db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(42);")?;
+    let bak = backup(&db)?;
+    assert_eq!(bak["integrity"], "ok");
+    let info = recovery_info(&db)?;
+    assert_eq!(info["hasBackup"], true);
+    drop(db);
+    // Simulate vault rename: move v1 -> v2 (v1 no longer exists).
+    fs::create_dir_all(v2.parent().unwrap())?;
+    fs::rename(&v1, &v2)?;
+    let d2 = resolve_vault_dir(&base, &v2)?;
+    assert_eq!(d1, d2);
+    // Simulate vault clone: copy .anilink-vault-id to v3 while v2 still exists.
+    fs::create_dir_all(&v3)?;
+    fs::copy(v2.join(".anilink-vault-id"), v3.join(".anilink-vault-id"))?;
+    let d3 = resolve_vault_dir(&base, &v3)?;
+    assert_ne!(d2, d3);
+    // Corrupted SQLite must fail open without overwriting.
+    let corrupt_dir = root.join("corrupt");
+    fs::create_dir_all(&corrupt_dir)?;
+    fs::write(corrupt_dir.join("library.sqlite"), b"not a sqlite file")?;
+    assert!(install(&corrupt_dir, &corrupt_dir.join("legacy.sqlite")).is_err());
+    assert_eq!(
+        fs::read(corrupt_dir.join("library.sqlite"))?,
+        b"not a sqlite file"
+    );
+    fs::remove_dir_all(root)?;
     Ok(())
 }

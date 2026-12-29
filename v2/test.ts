@@ -1,6 +1,7 @@
-import { resources, upgrade, followPlan } from "./mikan";
+import { resources, upgrade, followPlan, diagnoseFollowPlan } from "./mikan";
 import { planLogin } from "./login";
-import { exchange, merge as mergeDevices } from "./device";
+import { exchange, merge as mergeDevices, redactSecrets } from "./device";
+import { validateSetting } from "./controls";
 import { ShelfStore, type VaultDocument } from "./store";
 import { Lane } from "./scheduler";
 import { mediaOperation } from "./media";
@@ -821,6 +822,63 @@ async function test() {
     [1, 2],
   );
   console.log("Standalone daemon + loopback qBittorrent fixture OK");
+  // Batch 1-4 regression checks: recoveryInfo/backup, prod multi-origin login, follow diagnosis, redaction, external media guard, setting validation.
+  const bak = await engine.call("backup", {});
+  assert.equal(bak.integrity, "ok");
+  const rec = await engine.call("recoveryInfo", {});
+  assert.equal(rec.integrity, "ok");
+  assert.equal(rec.hasBackup, true);
+  const prodPlan = planLogin(
+    root,
+    {
+      qbUrl: "http://127.0.0.1:8080",
+      qbProfile: join(root, "custom-profile"),
+      qbExe: "C:\\Program Files\\qBittorrent\\qbittorrent.exe",
+      downloadRoot: join(root, "downloads"),
+    },
+    [
+      "https://mikanani.me/RSS/Bangumi?bangumiId=1&subgroupid=2",
+      "https://acg.rip/.xml",
+    ],
+    "prod",
+  );
+  assert.ok(prodPlan.args.includes("--login"));
+  assert.ok(prodPlan.args.includes("https://mikanani.me,https://acg.rip"));
+  const diag = diagnoseFollowPlan(
+    {
+      id: 99,
+      title: "Diag",
+      episodes: [],
+      subscription: { enabled: false, feed: "" },
+    } as unknown as AniLinkData.Show,
+    [],
+    () => undefined,
+    () => true,
+  );
+  assert.equal(diag.ready, false);
+  assert.ok(diag.reason.includes("未启用"));
+  const scrubbed = redactSecrets(
+    "https://u:secretpass@host/api?token=abc123&ok=1 Bearer mysecretvalue99",
+    { bgmToken: "mysecretvalue99" },
+  );
+  assert.ok(!scrubbed.includes("secretpass"));
+  assert.ok(!scrubbed.includes("abc123"));
+  assert.ok(!scrubbed.includes("mysecretvalue99"));
+  assert.ok(validateSetting("aniUrl", "https://u:p@ani.local").length > 0);
+  assert.equal(validateSetting("aniUrl", "https://ani.local:7789"), "");
+  const extDir = join(root, "external-guard");
+  mkdirSync(extDir, { recursive: true });
+  writeFileSync(join(extDir, "a.mkv"), "1");
+  writeFileSync(join(extDir, "b.mkv"), "2");
+  await assert.rejects(
+    mediaOperation(undefined, root, "move", join(extDir, "a.mkv"), join(extDir, "b.mkv")),
+    /已存在/,
+  );
+  await assert.rejects(
+    mediaOperation(undefined, root, "rmdir", extDir),
+    /非空/,
+  );
+  console.log("Batch 1-4 recovery / login / redaction / media guard OK");
   console.log(
     "RSS / conflict / verification / watcher / restart / isolation / SP / XML / audio OK",
   );

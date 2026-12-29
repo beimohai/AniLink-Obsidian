@@ -1,7 +1,25 @@
 import { Modal, App, ItemView, WorkspaceLeaf, Notice } from "obsidian";
 import { settingsPage, subjectUrl, retryUrl } from "./navigation";
 
-export const webType = "anilink-lab-web";
+declare const ANILINK_WEB_TYPE: string | undefined;
+declare const ANILINK_WEB_PARTITION: string | undefined;
+
+export const webType =
+  typeof ANILINK_WEB_TYPE === "string" ? ANILINK_WEB_TYPE : "anilink-lab-web";
+export const webPartition =
+  typeof ANILINK_WEB_PARTITION === "string"
+    ? ANILINK_WEB_PARTITION
+    : "persist:anilink-lab-login";
+
+export async function clearWebPartitionSession() {
+  try {
+    const electron = require("electron");
+    const session = electron?.remote?.session?.fromPartition?.(webPartition);
+    if (session?.clearStorageData) await session.clearStorageData();
+  } catch {
+    // Non-Electron or already closed.
+  }
+}
 type Guest = HTMLElement & {
   executeJavaScript(code: string): Promise<boolean>;
   getURL(): string;
@@ -60,6 +78,7 @@ export class SubjectView extends ItemView {
 }
 export class SettingsBrowser extends Modal {
   private page?: WebPage;
+  private previousFocus?: HTMLElement | null;
   constructor(
     app: App,
     private url: URL,
@@ -68,6 +87,8 @@ export class SettingsBrowser extends Modal {
     super(app);
   }
   onOpen() {
+    this.previousFocus = this.contentEl.ownerDocument
+      .activeElement as HTMLElement | null;
     this.modalEl.addClass("anilab-settings-web");
     this.titleEl.setText(settingsPage(this.url) || "网页");
     this.page = new WebPage(this.contentEl, this.url.href, async (url) =>
@@ -78,6 +99,7 @@ export class SettingsBrowser extends Modal {
     this.page?.close();
     this.contentEl.empty();
     this.done();
+    if (this.previousFocus?.isConnected) this.previousFocus.focus();
   }
 }
 class WebPage {
@@ -112,13 +134,15 @@ class WebPage {
     root.addClass("anilab-web");
     const bar = root.createDiv("anilab-web-tools");
     const guest = root.ownerDocument.createElement("webview") as Guest;
-    guest.setAttribute("partition", "persist:anilink-lab-login");
+    guest.setAttribute("partition", webPartition);
     guest.setAttribute(
       "useragent",
       navigator.userAgent.replace(/\s(?:obsidian|Electron)\/[^\s]+/gi, ""),
     );
     const action = (text: string, fn: () => void) => {
-      bar.createEl("button", { text }).onclick = fn;
+      const btn = bar.createEl("button", { text });
+      btn.setAttribute("aria-label", text);
+      btn.onclick = fn;
     };
     action("后退", () => {
       if (ready && guest.canGoBack()) guest.goBack();

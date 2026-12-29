@@ -47,6 +47,49 @@ function encodeRevision(input: unknown) {
   revisions.set(input, { n, device, value, encoded });
   return encoded;
 }
+const episodesCache = new WeakMap<
+  AniLinkData.Episode,
+  {
+    id: number;
+    watched: boolean;
+    skipBackfill: unknown;
+    filesLen: number;
+    danmakuRef: unknown;
+    title: unknown;
+    airdate: unknown;
+    encoded: string;
+  }
+>();
+function encodeEpisode(ep: AniLinkData.Episode) {
+  const filesLen = Array.isArray(ep.files) ? ep.files.length : -1;
+  const cached = episodesCache.get(ep);
+  if (
+    cached &&
+    cached.id === ep.id &&
+    cached.watched === !!ep.watched &&
+    cached.skipBackfill === ep.skipBackfill &&
+    cached.filesLen === filesLen &&
+    cached.danmakuRef === ep.danmaku &&
+    cached.title === ep.title &&
+    cached.airdate === ep.airdate &&
+    filesLen === 0
+  )
+    return cached.encoded;
+  const encoded = JSON.stringify(ep);
+  if (filesLen === 0) {
+    episodesCache.set(ep, {
+      id: ep.id,
+      watched: !!ep.watched,
+      skipBackfill: ep.skipBackfill,
+      filesLen,
+      danmakuRef: ep.danmaku,
+      title: ep.title,
+      airdate: ep.airdate,
+      encoded,
+    });
+  }
+  return encoded;
+}
 function encode(doc: VaultDocument) {
   const rows: RowMap = new Map();
   const { shows, queue, ...rest } = doc.state;
@@ -65,7 +108,7 @@ function encode(doc: VaultDocument) {
     rows.set("show:" + show.id, JSON.stringify(show));
     rows.set("order:" + show.id, JSON.stringify(ids(episodes)));
     for (const ep of episodes)
-      rows.set("ep:" + show.id + ":" + ep.id, JSON.stringify(ep));
+      rows.set("ep:" + show.id + ":" + ep.id, encodeEpisode(ep));
   }
   for (const [key, value] of Object.entries(doc.records))
     rows.set("sync:" + key, encodeRevision(value));

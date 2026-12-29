@@ -17,13 +17,14 @@ AniLink is an anime management plugin for [Obsidian](https://obsidian.md/). It b
 - Update watched progress manually, save ratings and reviews, and push changes through the Bangumi task queue.
 - Preview Bangumi, Fanku and rating trends, or open their websites.
 
-Current release **1.0.18**, updated **2026-12-26**.
+Current release **2.0.0**, updated **2026-12-29**.
 
-### Changes in 1.0.18
+### Changes in 2.0.0
 
-- Marking a title as watched now ends its subscription even if specials remain unwatched. Episode history stays intact.
-- When qBittorrent is offline, AniLink unsubscribes locally and retries RSS rule and feed removal after reconnection. Subscription errors no longer appear in the Bangumi review panel.
-- Reduced bottom padding in long desktop lists so more titles fit on screen in All and Watched.
+- Added the desktop Rust native engine (`anilink-engine`) for SQLite primary storage, vault-safe local paths and backups, file watching, torrent piece verification, Mikan Public API v1 pagination, and pre-submission hash binding.
+- Replaced the legacy PowerShell idle shutdown path on desktop with continuous polling that only closes a plugin-launched qBittorrent after all downloads finish and remain idle for at least 5 minutes.
+- Retried empty show folder cleanup after last-episode completion and unified external symlink/overwrite guards.
+- Enabled automatic incremental cross-device sync with checkpoint compaction, per-account Bangumi failure queue isolation, secret redaction, and one-click SHA-256-verified engine download if missing after a community update.
 
 Mobile WebDAV playback depends on supported device formats. Authenticated media opens in a browser for login and playback. Mobile information tabs open websites directly because sites such as Fanku restrict iframe embedding. Physical iOS and Android testing remains necessary.
 

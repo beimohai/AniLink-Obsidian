@@ -103,11 +103,17 @@ export async function resources(
   };
   let failed = false;
   try {
-    for (let page = 1; page <= 20; page++) {
-      const data = await get(
+    for (let page = 1; page <= 100; page++) {
+      const endpoint =
         key.path +
-          (page === 1 ? "" : (key.subject ? "?" : "&") + "page=" + page),
-      );
+        (page === 1 ? "" : (key.subject ? "?" : "&") + "page=" + page);
+      let data: Page;
+      try {
+        data = await get(endpoint);
+      } catch {
+        await new Promise((r) => setTimeout(r, 200));
+        data = await get(endpoint);
+      }
       if (!data.items || (page > 1 && data.page !== page))
         throw Error("蜜柑分页异常");
       const before = rows.size;
@@ -232,4 +238,25 @@ export function followPlan(
     }
   }
   return [...entries].map(([title, episode]) => ({ title, episode }));
+}
+
+export function diagnoseFollowPlan(
+  show: AniLinkData.Show,
+  rows: Row[],
+  resolve: (title: string) => number | undefined,
+  accept: (title: string) => boolean,
+) {
+  const sub = show.subscription;
+  if (!sub.enabled) return { ready: false, count: 0, reason: "订阅未启用" };
+  if (sub.addPaused) return { ready: false, count: 0, reason: "已启用暂停添加，独立后台不会自动下载" };
+  if (sub.singleTitles?.length)
+    return { ready: false, count: 0, reason: "单集/单篇标题模式仅由桌面端处理" };
+  const entries = followPlan(show, rows, resolve, accept);
+  if (entries.length > 0)
+    return { ready: true, count: entries.length, reason: `已建立 ${entries.length} 条可信分集计划` };
+  return {
+    ready: false,
+    count: 0,
+    reason: "缺少至少两集一致命名模板或可靠分集映射，请先在桌面端确认分集",
+  };
 }

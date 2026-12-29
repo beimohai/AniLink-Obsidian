@@ -52,7 +52,17 @@ class MobileAniLink extends AniLink {
     this.addCommand({ id: "open", name: "打开", callback: () => this.open() });
     this.addCommand({ id: "open-settings", name: "打开插件设置", callback: () => this.settingsModal() });
     this.addSettingTab(new Connections(this.app, this));
-    if (typeof registerDeltaExchange === "function") registerDeltaExchange(this, true);
+    if (typeof registerDeltaExchange === "function") {
+      registerDeltaExchange(this, true);
+      if (this.app.workspace?.onLayoutReady) {
+        this.app.workspace.onLayoutReady(() => {
+          if (!this.disposed) void this.exchangeDeltas?.(true);
+        });
+      }
+      this.registerInterval(window.setInterval(() => {
+        if (!this.disposed && !document.hidden) void this.exchangeDeltas?.(true);
+      }, 120000));
+    }
     this.notify("startup", "AniLink 已加载");
     const synchronize = () => this.background("Bangumi 自动同步", () => this.syncMobile());
     this.lastMobileSync = Date.now();
@@ -127,7 +137,10 @@ class MobileAniLink extends AniLink {
     for (let i = 0; i < shows.length && !this.disposed; i += 4) {
       await Promise.all(shows.slice(i, i + 4).map(async (show) => {
         try { await this.loadMobileEpisodes(show); }
-        catch (error) { C.record(this.state, `${show.title} · 分集同步失败：${error.message}`); }
+        catch (error) {
+          const msg = DeviceModel.redactSecrets ? DeviceModel.redactSecrets(error.message, this.state.settings) : error.message;
+          C.record(this.state, `${show.title} · 分集同步失败：${msg}`);
+        }
       }));
     }
     await this.persist();

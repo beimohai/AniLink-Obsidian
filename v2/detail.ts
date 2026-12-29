@@ -157,29 +157,30 @@ export function detailGrid(
         (e.watched ? " is-watched" : "") +
         (e.id === selected?.id ? " is-current" : ""),
     );
+    const statusText = e.watched
+      ? "已看"
+      : downloaded
+        ? "待看"
+        : e.files?.length
+          ? e.files.every((f) => f.localExists === false)
+            ? e.files.some((f) => f.unavailable)
+              ? "目录离线"
+              : "文件缺失"
+            : e.files.every((f) => f.downloadState === "stalledDL")
+              ? "下载停滞"
+              : "下载中"
+          : unbroadcast
+            ? "未播"
+            : airState === "unknown"
+              ? "播期待定"
+              : "未下载";
     tile.title = `${e.type === 0 ? "正篇" : "特别篇"} ${e.ep || e.sort} · ${e.title || "标题未公布"}`;
+    tile.setAttribute?.("aria-label", `${tile.title}（${statusText}）`);
+    tile.setAttribute?.("aria-pressed", String(e.id === selected?.id));
     tile.createEl("strong", {
       text: e.type === 0 ? String(e.ep || e.sort) : "SP " + e.sort,
     });
-    tile.createSpan({
-      text: e.watched
-        ? "已看"
-        : downloaded
-          ? "待看"
-          : e.files?.length
-            ? e.files.every((f) => f.localExists === false)
-              ? e.files.some((f) => f.unavailable)
-                ? "目录离线"
-                : "文件缺失"
-              : e.files.every((f) => f.downloadState === "stalledDL")
-                ? "下载停滞"
-                : "下载中"
-            : unbroadcast
-              ? "未播"
-              : airState === "unknown"
-                ? "播期待定"
-                : "未下载",
-    });
+    tile.createSpan({ text: statusText });
   }
   return selected;
 }

@@ -142,7 +142,12 @@ export function validateSetting(key: string, value: string) {
         ? "请输入正整数分钟"
         : "请输入非负整数分钟";
   }
-  if (key === "qbUrl" && value) {
+  if (
+    ["qbUrl", "aniUrl", "abUrl", "playerUrl", "networkPlayerUrl"].includes(
+      key,
+    ) &&
+    value
+  ) {
     try {
       const url = new URL(value);
       if (

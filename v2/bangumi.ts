@@ -55,17 +55,64 @@ function queueCollection(host: SyncHost, s: Show, rules: Rules) {
     payload: payload(s),
   });
 }
+function accountTag(token: string) {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return "acct:" + (hash >>> 0).toString(16).padStart(8, "0");
+}
+function httpStatus(error: unknown) {
+  const err = error as { status?: number; message?: string };
+  if (typeof err?.status === "number") return err.status;
+  const m = String(err?.message ?? error).match(/\b(401|403|429)\b/);
+  return m ? Number(m[1]) : 0;
+}
+function retryAfterMs(error: unknown) {
+  const err = error as { headers?: Record<string, string>; retryAfter?: number };
+  if (typeof err?.retryAfter === "number" && err.retryAfter > 0)
+    return Math.min(600000, err.retryAfter * 1000);
+  const raw = err?.headers?.["retry-after"] || err?.headers?.["Retry-After"];
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec > 0) return Math.min(600000, sec * 1000);
+  return 60000;
+}
 export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
   const state = host.state;
   const token = state.settings.bgmToken;
   if (!token) return;
+  const cooldown = Number(
+    (state as AniLinkData.State & { bgmCooldownUntil?: number })
+      .bgmCooldownUntil || 0,
+  );
+  if (cooldown > Date.now()) {
+    if (!stopped(host)) retry(Math.max(1000, cooldown - Date.now()));
+    return;
+  }
+  const currentAccount =
+    (state as AniLinkData.State & { bgmAccountId?: string }).bgmAccountId ||
+    accountTag(token);
   const failed = new Set<number>();
+  let authFailed = false;
+  let rateLimited = false;
   let delay = Infinity;
   for (let pass = 0; pass < 5; pass++) {
-    const jobs = state.queue.filter((j) => !failed.has(j.showId));
+    const jobs = state.queue.filter(
+      (j) =>
+        !failed.has(j.showId) &&
+        (!(j as Job & { account?: string }).account ||
+          (j as Job & { account?: string }).account === currentAccount),
+    );
     if (!jobs.length) break;
     for (const job of jobs) {
-      if (stopped(host) || state.settings.bgmToken !== token) return;
+      if (
+        stopped(host) ||
+        state.settings.bgmToken !== token ||
+        authFailed ||
+        rateLimited
+      )
+        return;
       if (failed.has(job.showId) || !state.queue.includes(job)) continue;
       const version = job.revision;
       const subject = state.shows.find((s) => s.id === job.showId);
@@ -78,15 +125,39 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
       } catch (e) {
         if (state.settings.bgmToken !== token || stopped(host)) return;
         if (!current()) continue;
+        (job as Job & { account?: string }).account ||= currentAccount;
+        const status = httpStatus(e);
         failed.add(job.showId);
         job.attempts = (job.attempts ?? 0) + 1;
-        job.error = e instanceof Error ? e.message : String(e);
+        job.error =
+          status === 401
+            ? "Bangumi 授权已过期或 Token 无效 (401)，请重新登录"
+            : status === 429
+              ? "Bangumi 请求过于频繁 (429)，已暂停本轮推送并延后重试"
+              : e instanceof Error
+                ? e.message
+                : String(e);
         state.syncError = job.error;
-        delay = Math.min(
-          delay,
+        if (status === 401) {
+          authFailed = true;
+          await host.persist();
+          return;
+        }
+        if (status === 429) {
+          rateLimited = true;
+          const wait = retryAfterMs(e);
+          (
+            state as AniLinkData.State & { bgmCooldownUntil?: number }
+          ).bgmCooldownUntil = Date.now() + wait;
+          await host.persist();
+          if (!stopped(host)) retry(wait);
+          return;
+        }
+        const backoff = Math.min(
           300000,
           15000 * 2 ** Math.min(job.attempts - 1, 5),
         );
+        delay = Math.min(delay, backoff);
         await host.persist();
         continue;
       }
@@ -105,11 +176,22 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
         }
       }
       state.lastPush = Date.now();
-      state.syncError = state.queue.find((j) => j.error)?.error || "";
+      state.syncError =
+        state.queue.find(
+          (j) =>
+            j.error &&
+            (!(j as Job & { account?: string }).account ||
+              (j as Job & { account?: string }).account === currentAccount),
+        )?.error || "";
       await host.persist();
     }
   }
-  if (state.queue.length && !stopped(host))
+  const remaining = state.queue.some(
+    (j) =>
+      !(j as Job & { account?: string }).account ||
+      (j as Job & { account?: string }).account === currentAccount,
+  );
+  if (remaining && !stopped(host) && !authFailed)
     retry(Number.isFinite(delay) ? delay : 1000);
 }
 export async function pullChanges(host: SyncHost, rules: Rules, full = false) {
@@ -128,6 +210,10 @@ export async function pullChanges(host: SyncHost, rules: Rules, full = false) {
   const bgm = host.bgm();
   const me = await bgm.call("/v0/me");
   if (stopped(host) || state.settings.bgmToken !== token) return 0;
+  if (me?.username) {
+    (state as AniLinkData.State & { bgmAccountId?: string }).bgmAccountId =
+      "bgm:" + me.username;
+  }
   const rows = await bgm.pages(
     "/v0/users/" +
       encodeURIComponent(me.username) +

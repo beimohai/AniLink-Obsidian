@@ -349,12 +349,44 @@ type DeltaAdapter = {
   read(path: string): Promise<string>;
   write(path: string, data: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
+  remove?(path: string): Promise<void>;
 };
+export function redactSecrets(
+  input: string,
+  settings?: Partial<AniLinkData.Settings>,
+) {
+  let out = String(input ?? "");
+  out = out.replace(
+    /([?&](?:token|access_token|pass|password|apikey|api_key|key|auth|cookie|sid)=)[^&\s"'<>]+/gi,
+    "$1***",
+  );
+  out = out.replace(/(https?:\/\/)[^/\s@]+:[^/\s@]+@/gi, "$1***:***@");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***");
+  out = out.replace(/(SID=|Cookie:\s*)[^\s;,\r\n]+/gi, "$1***");
+  if (settings) {
+    for (const key of [
+      "bgmToken",
+      "qbPassword",
+      "aniKey",
+      "abToken",
+      "playerToken",
+      "remotePassword",
+      "networkPlayerToken",
+      "networkPlayerSession",
+    ] as const) {
+      const secret = settings[key];
+      if (typeof secret === "string" && secret.length >= 4)
+        out = out.split(secret).join("***");
+    }
+  }
+  return out;
+}
 export async function exchange(
   adapter: DeltaAdapter,
   folder: string,
   device: string,
   current: Records,
+  options?: { compactThreshold?: number; resilient?: boolean },
 ) {
   if (!/^[a-f0-9]{32}$/.test(device)) throw Error("无效设备标识");
   if (!(await adapter.exists(folder))) await adapter.mkdir(folder);
@@ -364,23 +396,45 @@ export async function exchange(
       /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1)),
   );
   const remote: Records = {};
+  const ownFiles: string[] = [];
+  const skipped: string[] = [];
   for (const path of files) {
-    const doc = JSON.parse(await adapter.read(path));
+    if (path.startsWith(folder + "/" + device + "-")) ownFiles.push(path);
+    let doc: { version?: number; records?: Records };
+    try {
+      doc = JSON.parse(await adapter.read(path));
+    } catch (e) {
+      if (options?.resilient) {
+        skipped.push(path);
+        continue;
+      }
+      throw e;
+    }
     if (
       doc.version !== 1 ||
       !doc.records ||
       typeof doc.records !== "object" ||
       Array.isArray(doc.records)
-    )
+    ) {
+      if (options?.resilient) {
+        skipped.push(path);
+        continue;
+      }
       throw Error("增量包格式无效");
+    }
     const validRecords = merge(doc.records);
     if (
       !sameRecords(validRecords, doc.records) ||
       Object.values(validRecords).some(
         (r) => !path.startsWith(folder + "/" + r.device + "-"),
       )
-    )
+    ) {
+      if (options?.resilient) {
+        skipped.push(path);
+        continue;
+      }
       throw Error("增量包校验失败");
+    }
     for (const [k, v] of Object.entries(validRecords)) {
       const old = remote[k];
       remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
@@ -395,7 +449,38 @@ export async function exchange(
     patch[k] = r;
     latest = Math.max(latest, r.n);
   }
-  if (latest) {
+  const threshold = options?.compactThreshold ?? 16;
+  const shouldCompact =
+    Boolean(adapter.remove) && ownFiles.length >= threshold;
+  if (shouldCompact) {
+    const owned: Records = {};
+    let maxN = 0;
+    for (const [k, r] of Object.entries(union)) {
+      if (r.device !== device) continue;
+      owned[k] = r;
+      maxN = Math.max(maxN, r.n);
+    }
+    if (maxN) {
+      const checkpoint =
+        folder +
+        "/" +
+        device +
+        "-" +
+        maxN +
+        "-" +
+        Math.random().toString(16).slice(2) +
+        ".json";
+      const data = JSON.stringify({ version: 1, records: owned });
+      await adapter.write(checkpoint + ".tmp", data);
+      if ((await adapter.read(checkpoint + ".tmp")) !== data)
+        throw Error("增量检查点写入不完整");
+      await adapter.rename(checkpoint + ".tmp", checkpoint);
+      for (const oldFile of ownFiles) {
+        if (oldFile !== checkpoint)
+          await adapter.remove!(oldFile).catch(() => {});
+      }
+    }
+  } else if (latest) {
     const file =
       folder +
       "/" +
@@ -415,5 +500,7 @@ export async function exchange(
     records: union,
     sent: Object.keys(patch).length,
     changed: !sameRecords(current, union),
+    compacted: shouldCompact,
+    skipped,
   };
 }

@@ -18,19 +18,25 @@
 
 const DeviceModel = require("./sync-model");
 function registerDeltaExchange(plugin, mobile) {
-  if (plugin.manifest?.id !== "anilink-lab" || !plugin.manifest.dir || !plugin.addCommand) return;
+  if (!["anilink", "anilink-lab"].includes(plugin.manifest?.id) || !plugin.manifest.dir || !plugin.addCommand) return;
   let active = false;
-  plugin.addCommand({ id: "exchange-records", name: "跨设备增量交换", callback: async () => {
-    if (active) return;
+  const runExchange = async (silent = false) => {
+    if (active || plugin.disposed) return null;
     active = true;
     try {
       await plugin.persist();
       const device = mobile ? plugin.mobileDeviceId : plugin.deviceId;
       const before = mobile ? plugin.document.records : plugin.records;
-      const result = await DeviceModel.exchange(plugin.app.vault.adapter, plugin.manifest.dir + "/changes", device, before);
-      if (plugin.disposed) return;
+      const result = await DeviceModel.exchange(
+        plugin.app.vault.adapter,
+        plugin.manifest.dir + "/changes",
+        device,
+        before,
+        { resilient: silent },
+      );
+      if (plugin.disposed) return result;
       await plugin.saveChain;
-      if (plugin.disposed) return;
+      if (plugin.disposed) return result;
       const current = mobile ? plugin.document.records : plugin.records;
       const baseline = mobile ? plugin.mobileBaseline : plugin.deviceBaseline;
       const local = DeviceModel.captureLocal(current, baseline, DeviceModel.project(plugin.state), device);
@@ -48,11 +54,16 @@ function registerDeltaExchange(plugin, mobile) {
         await plugin.persist();
         plugin.redraw();
       }
-      new Notice("增量交换完成，发出 " + result.sent + " 条字段记录");
+      if (!silent) new Notice("增量交换完成，发出 " + result.sent + " 条字段记录");
+      return result;
     } catch (error) {
-      new Notice("增量交换失败 " + String(error));
+      const msg = DeviceModel.redactSecrets ? DeviceModel.redactSecrets(String(error), plugin.state?.settings) : String(error);
+      if (!silent) new Notice("增量交换失败 " + msg);
+      return null;
     } finally { active = false; }
-  }});
+  };
+  plugin.exchangeDeltas = runExchange;
+  plugin.addCommand({ id: "exchange-records", name: "跨设备增量交换", callback: () => void runExchange(false) });
 }
 const deviceOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {

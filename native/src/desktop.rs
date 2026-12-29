@@ -212,6 +212,31 @@ fn media(root: &Path, q: &Value) -> R<Value> {
     }
     Ok(Value::Null)
 }
+fn cancel_receipt(db: &mut Connection, q: &Value) -> R<Value> {
+    let subject = id(&q["subject"])?;
+    let key = hash(&q["hash"])?;
+    let tx = db.transaction()?;
+    let verified: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM files WHERE hash=? AND episode>0)",
+        [&key],
+        |r| r.get(0),
+    )?;
+    if verified {
+        return Err("cannot cancel already verified file binding".into());
+    }
+    let removed = tx.execute(
+        "DELETE FROM task_receipts WHERE subject=? AND hash=?",
+        params![subject, &key],
+    )?;
+    tx.execute(
+        "UPDATE jobs SET state='cancelled' WHERE hash=? AND state<>'verified'",
+        [&key],
+    )?;
+    tx.execute("DELETE FROM submission_retry WHERE hash=?", [&key])?;
+    tx.commit()?;
+    Ok(json!({"cancelled": removed > 0}))
+}
+
 pub fn handle(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
     match q["op"].as_str() {
         Some("subjectReceipts") => {
@@ -226,6 +251,7 @@ pub fn handle(db: &mut Connection, root: &Path, q: &Value) -> R<Value> {
         Some("planFeed") => plan(db, q),
         Some("coordinates") => coordinates(db, q),
         Some("receipt") => receipt(db, q),
+        Some("cancelReceipt") => cancel_receipt(db, q),
         Some("media") => media(root, q),
         _ => Err("unknown desktop operation".into()),
     }

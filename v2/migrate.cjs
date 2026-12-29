@@ -121,15 +121,62 @@ function rollback(dir, dest) {
   fs.writeFileSync(dest, original, { flag: "wx", mode: 0o600 });
   assert.equal(digest(fs.readFileSync(dest)), hashes["original.bin"]);
 }
+function preflight(file) {
+  const bytes = fs.readFileSync(file);
+  const { counts, output, device } = convert(bytes);
+  const second = convert(Buffer.from(JSON.stringify(output), "utf8"));
+  assert.deepStrictEqual(second.output, output);
+  const warnings = [];
+  let diskFreeBytes = null;
+  try {
+    const stat = fs.statfsSync(path.dirname(path.resolve(file)));
+    diskFreeBytes = stat.bavail * stat.bsize;
+    if (diskFreeBytes < Math.max(bytes.length * 4, 16 * 1024 * 1024))
+      warnings.push("磁盘可用空间偏低，建议至少预留 16 MB");
+  } catch {
+    warnings.push("无法读取磁盘剩余空间");
+  }
+  const hasReviews = output.state.shows.some(
+    (s) => Number(s.rating) > 0 || Boolean(s.comment),
+  );
+  const hasHidden = output.state.shows.some((s) => Boolean(s.hidden));
+  const hasCredentials = Object.keys(device).some((k) =>
+    /token|pass|cookie|auth|secret|key/i.test(k) && Boolean(device[k]),
+  );
+  return {
+    ok: true,
+    storageVersion: output.version,
+    sourceBytes: bytes.length,
+    requiredBytes: Math.max(bytes.length * 4, 16 * 1024 * 1024),
+    diskFreeBytes,
+    counts,
+    hasReviews,
+    hasHidden,
+    hasQueue: counts.queued > 0,
+    hasBindings: counts.bindings > 0,
+    hasCredentials,
+    warnings,
+  };
+}
+function verifyRoundtrip(v1Bytes, exportedV3Bytes) {
+  const first = convert(v1Bytes);
+  const exported = convert(exportedV3Bytes);
+  assert.deepStrictEqual(exported.counts, first.counts);
+  assert.deepStrictEqual(exported.output.state.shows, first.output.state.shows);
+  assert.deepStrictEqual(exported.output.state.queue, first.output.state.queue);
+  return exported.counts;
+}
 if (require.main === module) {
   const [mode, source, target] = process.argv.slice(2);
-  if (mode === "check" && source) console.log(stage(source));
+  if (mode === "preflight" && source)
+    console.log(JSON.stringify(preflight(source), null, 2));
+  else if (mode === "check" && source) console.log(stage(source));
   else if (mode === "stage" && source && target)
     console.log(stage(source, target));
   else if (mode === "rollback" && source && target) rollback(source, target);
   else
     throw Error(
-      "check <data.json> | stage <data.json> <new-dir> | rollback <dir> <new-file>",
+      "preflight <data.json> | check <data.json> | stage <data.json> <new-dir> | rollback <dir> <new-file>",
     );
 }
-module.exports = { convert, stage, rollback };
+module.exports = { convert, preflight, stage, rollback, verifyRoundtrip };

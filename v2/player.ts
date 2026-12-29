@@ -44,7 +44,8 @@ export async function playLocal(
     new Notice("这是演练文件，不会启动真实播放器");
     return;
   }
-  await fs.access(f.path);
+  const info = await fs.stat(f.path);
+  if (!info.isFile()) throw Error("媒体路径不是有效视频文件");
   const exe = this.state.settings.playerExe;
   if (!exe || !path.isAbsolute(exe))
     throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
@@ -61,15 +62,32 @@ export async function playLocal(
   }
   const launch = C.playerLaunch(exe, process.platform, f.path, files);
   await new Promise<void>((resolve, reject) => {
+    let settled = false;
     const child = spawn(launch.command, launch.args, {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
     });
-    child.once("error", reject);
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    child.once("exit", (code) => {
+      if (settled) return;
+      if (typeof code === "number" && code !== 0) {
+        settled = true;
+        reject(Error(`播放器启动失败（退出码 ${code}）`));
+      }
+    });
     child.once("spawn", () => {
-      child.unref();
-      resolve();
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        child.unref();
+        resolve();
+      }, 200);
+      timer.unref?.();
     });
   });
   C.record(

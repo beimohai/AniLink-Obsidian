@@ -43,6 +43,7 @@ __export(stdin_exports, {
   localSettings: () => localSettings,
   merge: () => merge,
   project: () => project,
+  redactSecrets: () => redactSecrets,
   sameRecords: () => sameRecords,
   vaultSettings: () => vaultSettings
 });
@@ -288,22 +289,71 @@ function vaultSettings(settings) {
   for (const key of deviceSettingKeys) delete copy[key];
   return copy;
 }
-async function exchange(adapter, folder, device, current) {
+function redactSecrets(input, settings) {
+  let out = String(input ?? "");
+  out = out.replace(
+    /([?&](?:token|access_token|pass|password|apikey|api_key|key|auth|cookie|sid)=)[^&\s"'<>]+/gi,
+    "$1***"
+  );
+  out = out.replace(/(https?:\/\/)[^/\s@]+:[^/\s@]+@/gi, "$1***:***@");
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1***");
+  out = out.replace(/(SID=|Cookie:\s*)[^\s;,\r\n]+/gi, "$1***");
+  if (settings) {
+    for (const key of [
+      "bgmToken",
+      "qbPassword",
+      "aniKey",
+      "abToken",
+      "playerToken",
+      "remotePassword",
+      "networkPlayerToken",
+      "networkPlayerSession"
+    ]) {
+      const secret = settings[key];
+      if (typeof secret === "string" && secret.length >= 4)
+        out = out.split(secret).join("***");
+    }
+  }
+  return out;
+}
+async function exchange(adapter, folder, device, current, options) {
   if (!/^[a-f0-9]{32}$/.test(device)) throw Error("\u65E0\u6548\u8BBE\u5907\u6807\u8BC6");
   if (!await adapter.exists(folder)) await adapter.mkdir(folder);
   const files = (await adapter.list(folder)).files.filter(
     (path) => path.startsWith(folder + "/") && /^[a-f0-9]{32}-\d+-[a-f0-9]+\.json$/.test(path.slice(folder.length + 1))
   );
   const remote = {};
+  const ownFiles = [];
+  const skipped = [];
   for (const path of files) {
-    const doc = JSON.parse(await adapter.read(path));
-    if (doc.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records))
+    if (path.startsWith(folder + "/" + device + "-")) ownFiles.push(path);
+    let doc;
+    try {
+      doc = JSON.parse(await adapter.read(path));
+    } catch (e) {
+      if (options?.resilient) {
+        skipped.push(path);
+        continue;
+      }
+      throw e;
+    }
+    if (doc.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records)) {
+      if (options?.resilient) {
+        skipped.push(path);
+        continue;
+      }
       throw Error("\u589E\u91CF\u5305\u683C\u5F0F\u65E0\u6548");
+    }
     const validRecords = merge(doc.records);
     if (!sameRecords(validRecords, doc.records) || Object.values(validRecords).some(
       (r) => !path.startsWith(folder + "/" + r.device + "-")
-    ))
+    )) {
+      if (options?.resilient) {
+        skipped.push(path);
+        continue;
+      }
       throw Error("\u589E\u91CF\u5305\u6821\u9A8C\u5931\u8D25");
+    }
     for (const [k, v] of Object.entries(validRecords)) {
       const old = remote[k];
       remote[k] = old ? merge({ [k]: old }, { [k]: v })[k] : v;
@@ -318,7 +368,30 @@ async function exchange(adapter, folder, device, current) {
     patch[k] = r;
     latest = Math.max(latest, r.n);
   }
-  if (latest) {
+  const threshold = options?.compactThreshold ?? 16;
+  const shouldCompact = Boolean(adapter.remove) && ownFiles.length >= threshold;
+  if (shouldCompact) {
+    const owned = {};
+    let maxN = 0;
+    for (const [k, r] of Object.entries(union)) {
+      if (r.device !== device) continue;
+      owned[k] = r;
+      maxN = Math.max(maxN, r.n);
+    }
+    if (maxN) {
+      const checkpoint = folder + "/" + device + "-" + maxN + "-" + Math.random().toString(16).slice(2) + ".json";
+      const data = JSON.stringify({ version: 1, records: owned });
+      await adapter.write(checkpoint + ".tmp", data);
+      if (await adapter.read(checkpoint + ".tmp") !== data)
+        throw Error("\u589E\u91CF\u68C0\u67E5\u70B9\u5199\u5165\u4E0D\u5B8C\u6574");
+      await adapter.rename(checkpoint + ".tmp", checkpoint);
+      for (const oldFile of ownFiles) {
+        if (oldFile !== checkpoint)
+          await adapter.remove(oldFile).catch(() => {
+          });
+      }
+    }
+  } else if (latest) {
     const file = folder + "/" + device + "-" + latest + "-" + Math.random().toString(16).slice(2) + ".json";
     const data = JSON.stringify({ version: 1, records: patch });
     await adapter.write(file + ".tmp", data);
@@ -329,6 +402,8 @@ async function exchange(adapter, folder, device, current) {
   return {
     records: union,
     sent: Object.keys(patch).length,
-    changed: !sameRecords(current, union)
+    changed: !sameRecords(current, union),
+    compacted: shouldCompact,
+    skipped
   };
 }
