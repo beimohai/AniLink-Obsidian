@@ -165,6 +165,7 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
+    await this.rememberMikanFeed?.(show, rows).catch(error => C.record(this.state, "后台追番计划保存失败 " + error.message));
     const candidates = C.missingReleases(show, rows);
     const gaps = this.planFeed ? await this.planFeed(show, candidates) : candidates;
     let failed = 0;

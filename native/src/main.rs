@@ -4,6 +4,7 @@ mod desktop;
 mod downloader;
 mod library;
 mod login;
+mod mikan;
 mod rss;
 mod spool;
 mod storage;
@@ -373,6 +374,7 @@ fn handle(db: &mut Connection, root: &Path, q: Value) -> R<Value> {
         "planFeed" | "receipt" | "coordinates" | "media" => desktop::handle(db, root, &q),
         "shelfRead" | "shelfCommit" => library::handle(db, &q),
         "scan" => refresh(db, root),
+        "follow" => mikan::follow(db, &q),
         "diagnostics" => storage::diagnostics(db),
         "health" => storage::health(db),
         "bindingsSince" => {
@@ -463,6 +465,7 @@ fn main() -> R<()> {
     storage::init(&mut db)?;
     desktop::initialize(&mut db)?;
     library::init(&db)?;
+    mikan::init(&db)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher({
         let tx = tx.clone();
@@ -605,6 +608,10 @@ fn main() -> R<()> {
             first_scan = false;
             deadline = Instant::now();
             next_full = deadline;
+        }
+        if req["op"] == "mikan" {
+            std::thread::spawn(move || mikan::run(req));
+            continue;
         }
         let id = req["id"].clone();
         let response = match handle(&mut db, &root, req) {

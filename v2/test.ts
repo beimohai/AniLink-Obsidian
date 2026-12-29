@@ -1,3 +1,4 @@
+import { resources, upgrade, followPlan } from "./mikan";
 import { planLogin } from "./login";
 import { exchange, merge as mergeDevices } from "./device";
 import { ShelfStore, type VaultDocument } from "./store";
@@ -83,6 +84,107 @@ async function test() {
     /排队超时/,
   );
   await slow;
+  const mkFeed =
+    "https://mikanani.me/RSS/Bangumi?bangumiId=4102&subgroupid=370";
+  const mkRow = (hash: string, grp = 370) => ({
+    hash,
+    subtitleGroupId: grp,
+    bangumiId: 4102,
+    title: "[Test][01]",
+    torrentUrl: "http://mikanani.me/Download/20261223/" + hash + ".torrent",
+    size: "1MB",
+    publishedAt: "2026-12-23",
+  });
+  const entries = await resources(
+    mkFeed,
+    engine,
+    async (path) =>
+      path.includes("?")
+        ? { items: [mkRow("c".repeat(40))], page: 2 }
+        : {
+            items: [
+              mkRow("b".repeat(40), 123),
+              mkRow("c".repeat(40)),
+              mkRow("d".repeat(40)),
+            ],
+            hasMore: true,
+          },
+    async () => {
+      throw Error("unexpected fallback");
+    },
+  );
+  assert.equal(entries.length, 2);
+  assert.deepEqual(
+    await resources(
+      mkFeed,
+      engine,
+      async () => {
+        throw Error("offline");
+      },
+      async () => [{ title: "rss" }],
+    ),
+    [{ title: "rss" }],
+  );
+  const demo = {
+    id: 8,
+    episodes: [1, 2, 3].map((id) => ({ id, ep: id, type: 0 })),
+    subscription: {
+      enabled: true,
+      feed: "https://mikanani.me/RSS/Search?searchstr=test",
+      sourceGroup: "Test",
+    },
+  } as unknown as AniLinkData.Show;
+  assert.ok(upgrade(demo, demo.subscription, [{ feed: mkFeed, name: "Test" }]));
+  const examples = [
+    { title: "[Test][01][1080p]" },
+    { title: "[Test][02][1080p]" },
+  ];
+  assert.equal(
+    followPlan(
+      demo,
+      examples,
+      (t) => Number(t.slice(7, 9)),
+      () => true,
+    ).length,
+    3,
+  );
+  assert.equal(
+    followPlan(
+      demo,
+      examples.slice(0, 1),
+      () => 1,
+      () => true,
+    ).length,
+    1,
+  );
+  demo.subscription.end = 2;
+  assert.equal(
+    followPlan(
+      demo,
+      examples,
+      (t) => Number(t.slice(7, 9)),
+      () => true,
+    ).length,
+    2,
+  );
+  const offline = {
+    call: async () => ({ items: [mkRow("e".repeat(40))] }),
+  } as unknown as Engine;
+  assert.equal(
+    (
+      await resources(
+        mkFeed,
+        offline,
+        async () => {
+          throw Error("api offline");
+        },
+        async () => {
+          throw Error("rss offline");
+        },
+      )
+    )[0].hash,
+    "e".repeat(40),
+  );
   const articles = await engine.call("feed", {
     xml: '<rss xmlns:x="urn:example"><channel><item><title><![CDATA[A & B]]></title><pubDate>today</pubDate><link>magnet:?xt=test</link><x:bangumiEpisodeId>100</x:bangumiEpisodeId></item></channel></rss>',
   });
@@ -102,6 +204,11 @@ async function test() {
   assert.deepEqual(await plan(a, { ...a, episode: 101 }), []);
   const receipt = { subject: 1, hashes: ["d".repeat(40)] };
   await engine.call("receipt", { ...receipt, episode: 100, single: true });
+  await assert.rejects(
+    engine.call("receipt", { ...receipt, episode: 777, strict: true }),
+    /conflicting/,
+  );
+  assert.equal((await engine.call("receipt", receipt))?.episode, 100);
   await assert.rejects(
     engine.call("receipt", {
       ...receipt,

@@ -3720,7 +3720,7 @@ AniLink.prototype.mikanDocument = async function (url) {
 };
 AniLink.prototype.findSources = async function (s, query) {
   const base = "https://mikanani.me";
-   const api = async path => JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
+   const api = async path => this.mikanApi ? this.mikanApi(path) : JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
    const candidates = new Set();
    const searched = new Map();
    const exact = [s.title, s.name, s.name_cn].some(name => name && name.trim() === query.trim());
@@ -4627,10 +4627,18 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
   if (!ep) throw Error("无法确定集数，已阻止下载");
   const explicit = C.rssEpisodeId(s, article);
   if (explicit === null || (explicit && explicit !== ep.id)) throw Error("来源标注的分集与选定分集不一致");
-  const magnet = url.protocol === "magnet:";
-  const bytes = magnet ? null : Buffer.from((await this.http.request(url.href)).arrayBuffer);
+  let magnet = url.protocol === "magnet:";
+  let bytes = null;
+  if (!magnet) {
+    try { bytes = Buffer.from((await this.http.request(url.href)).arrayBuffer); }
+    catch (error) {
+      if (!article.hash || url.hostname !== "mikanani.me" || C.rssTorrentHash(url.href) !== article.hash || !/^[a-f0-9]{40}$/.test(article.hash)) throw error;
+      magnet = true;
+    }
+  }
   const hashes = magnet ? await this.rssReleaseHashes(article) : torrentHashes(bytes);
   if (!hashes.length) throw Error("种子缺少有效的下载哈希");
+  if (article.hash && !hashes.includes(String(article.hash).toLowerCase())) throw Error("蜜柑资源与实际种子哈希不一致");
   if (obsolete()) return;
   await this.ensureDownloader({ allowStart });
   if (obsolete()) return;
@@ -4677,8 +4685,10 @@ AniLink.prototype.downloadRelease = async function (s, article, allowStart = fal
       category: C.feedPath(s),
       savePath: folder,
     });
+  if (obsolete()) return;
+  await this.reserveRelease?.(s.id, hashes, ep.id, taskTags !== tag);
   if (!await C.submitDownload(this.http, qb, this.state.settings.qbUrl, folder, C.feedPath(s),
-    taskTags, !allowStart && !!s.subscription.addPaused, magnet ? url.href : null, bytes, obsolete)) return;
+    taskTags, !allowStart && !!s.subscription.addPaused, magnet ? (url.protocol === "magnet:" ? url.href : "magnet:?xt=urn:btih:" + article.hash) : null, bytes, obsolete)) return;
   C.rememberRelease(s, hashes, ep.id, taskTags !== tag);
   await this.taskReceipt?.(s.id, hashes, ep.id, taskTags !== tag);
   if (allowStart) delete ep.skipBackfill;
@@ -9823,6 +9833,7 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
+    await this.rememberMikanFeed?.(show, rows).catch(error => C.record(this.state, "后台追番计划保存失败 " + error.message));
     const candidates = C.missingReleases(show, rows);
     const gaps = this.planFeed ? await this.planFeed(show, candidates) : candidates;
     let failed = 0;

@@ -22,6 +22,18 @@ export type Coordinate = {
   manual: boolean;
 };
 type Operations = {
+  follow: [
+    {
+      subject: number;
+      feed: string;
+      rows: { title: string; episode: number }[];
+    },
+    number,
+  ];
+  mikan: [
+    { path: string } | { subject: number; group: number },
+    import("./mikan").Page,
+  ];
   shelfRead: [{}, { revision: number; rows: [string, string][] }];
   shelfCommit: [
     { revision: number; count: number; patch: [string, string | null][] },
@@ -41,7 +53,13 @@ type Operations = {
     { index: number; changed: boolean }[],
   ];
   receipt: [
-    { subject: number; hashes: string[]; episode?: number; single?: boolean },
+    {
+      subject: number;
+      hashes: string[];
+      strict?: boolean;
+      episode?: number;
+      single?: boolean;
+    },
     { episode: number; single: boolean } | null,
   ];
   media: [

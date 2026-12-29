@@ -59,8 +59,9 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
         };
         let subject = show["id"].as_i64().ok_or("subject")?;
         let result = (|| -> R<()> {
-            let articles =
-                xml(&json!({"op":"feed","xml":String::from_utf8(fetch(&client,url,origin)?)?}))?;
+            let articles = mikan::releases(db, &show, url).or_else(|_| -> R<Value> {
+                xml(&json!({"op":"feed","xml":String::from_utf8(fetch(&client,url,origin)?)?}))
+            })?;
             let mut seen = std::collections::HashSet::new();
             for item in articles.as_array().ok_or("RSS articles")?.iter().take(500) {
                 let Some(id) = episode(item) else { continue };
@@ -106,6 +107,9 @@ pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
                     let Some(hash) = torrent::single(root, &json!({"torrent":temp}))? else {
                         return Err("RSS pack needs coordinates".into());
                     };
+                    if !item["hash"].is_null() && item["hash"] != hash {
+                        return Err("Mikan hash mismatch".into());
+                    }
                     let tx =
                         db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM shelf_rows WHERE k=?1 AND json_extract(v,'$.subscription.feed')=?2 AND json_extract(v,'$.subscription.enabled')=1 AND json_extract(v,'$.status') IN (1,3))",params![format!("show:{subject}"),url],|r|r.get::<_,bool>(0))?{return Err("subscription changed".into())}

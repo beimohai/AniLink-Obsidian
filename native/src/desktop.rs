@@ -84,6 +84,7 @@ fn receipt(db: &mut Connection, q: &Value) -> R<Value> {
         let key = hash(raw)?;
         if !q["episode"].is_null() {
             let ep = id(&q["episode"])?;
+            if q["strict"]==true && tx.query_row("SELECT EXISTS(SELECT 1 FROM task_receipts WHERE hash=? AND (subject<>? OR episode<>?))",params![key,subject,ep],|r|r.get::<_,bool>(0))?{return Err("conflicting task identity".into())}
             tx.execute("INSERT INTO task_receipts VALUES(?,?,?,?) ON CONFLICT(subject,hash) DO UPDATE SET episode=CASE WHEN episode=excluded.episode THEN episode ELSE 0 END,single_video=MAX(single_video,excluded.single_video)",params![subject,key,ep,q["single"].as_bool().unwrap_or(false)])?;
         }
         let mut stmt = tx

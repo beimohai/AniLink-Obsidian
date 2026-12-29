@@ -1065,6 +1065,17 @@ test("single-episode releases bind both torrent variants by index while packs st
 
 test("manual download sends the episode already selected by the caller as a qBittorrent tag", async () => {
   const h = harness(), p = plugin(h.http), show = fixture();
+  let reserved = false;
+  if (p.reserveRelease) p.engine = { async call(op, args) {
+    assert.equal(op, "receipt");
+    if (args.strict) {
+      assert.equal(args.subject, 42);
+      assert.equal(args.episode, 104);
+      assert.equal(args.hashes[0].length, 40);
+      reserved = true;
+    }
+    return {episode:104,single:false};
+  }};
   p.state.shows = [show];
   p.showFolder = async () => require("node:os").tmpdir();
   const request = p.http.request.bind(p.http);
@@ -1072,6 +1083,7 @@ test("manual download sends the episode already selected by the caller as a qBit
     if (url === "https://example.test/sample.torrent")
       return { arrayBuffer: Uint8Array.from(Buffer.from("d4:infod4:name6:sampleee")).buffer };
     if (url.endsWith("/torrents/add")) {
+      if (p.reserveRelease) assert.equal(reserved, true);
       assert.match(Buffer.from(body).toString(), /name="tags"\r\n\r\nAniLink-42-Episode-104\r\n/);
       return { text: "Ok." };
     }

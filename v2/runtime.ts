@@ -1,3 +1,4 @@
+import { followPlan, resources, upgrade, feedKey } from "./mikan";
 import { configureLogin } from "./login";
 import { ShelfStore, type VaultDocument } from "./store";
 import { QueryCache, ShelfUpdates } from "./interface";
@@ -29,6 +30,12 @@ const {
     (new (...args: ConstructorParameters<typeof Plugin>) => Runtime);
   core: {
     record(state: AniLinkData.State, message: string): void;
+    resolveEpisode(show: Show, title: string): AniLinkData.Episode | undefined;
+    previewMatch(
+      title: string,
+      sub: AniLinkData.Subscription,
+      required: boolean,
+    ): boolean;
     feedPath(show: Show): string;
     rssEpisodeId(show: Show, article: Article): number | null | undefined;
     queueJob(state: AniLinkData.State, job: AniLinkData.Job): unknown;
@@ -46,9 +53,17 @@ type Candidate = { article: Article; key: string; ep: AniLinkData.Episode };
 interface Runtime extends Plugin, SyncHost {
   importPolicy?: string;
   qb(): {
+    install(s: Show, sub: AniLinkData.Subscription): Promise<unknown>;
+    removeSubscription(s: Show): Promise<unknown>;
     setRule(s: Show): Promise<unknown>;
     call(endpoint: string, params: Record<string, string>): Promise<unknown>;
   };
+  findSources(
+    show: Show,
+    query: string,
+  ): Promise<
+    { groups: { name: string; feed: string; searchOnly?: boolean }[] }[]
+  >;
   queueTaggedRssEpisodes(show: Show): Promise<void>;
   pullAccount(): Promise<number>;
   refresh(manual: boolean): Promise<void>;
@@ -251,8 +266,28 @@ class Desktop extends (Base as new (
   resolveConflict(s: Show, remote: boolean) {
     return resolveChanges(this, core, s, remote);
   }
+  private apiLane = new Lane(3);
+  private upgradeDue = new Map<number, number>();
+  mikanApi(path: string) {
+    return this.apiLane.run(path, 0, () =>
+      this.engine!.call("mikan", { path }),
+    );
+  }
   fetchFeed(url: string) {
-    return this.reads.run(url, 0, () => super.fetchFeed(url), 1);
+    return this.reads.run(
+      url,
+      0,
+      () =>
+        this.engine
+          ? resources(
+              url,
+              this.engine,
+              (path) => this.mikanApi(path),
+              () => super.fetchFeed(url),
+            )
+          : super.fetchFeed(url),
+      1,
+    );
   }
   async refreshActiveFeeds() {
     let errors = 0;
@@ -261,6 +296,88 @@ class Desktop extends (Base as new (
     );
     await Promise.all(
       active.map(async (show) => {
+        const before = show.subscription;
+        if (
+          this.engine &&
+          before.sourceGroup &&
+          feedKey(before.feed)?.path.startsWith("search?") &&
+          (this.upgradeDue.get(show.id) || 0) < Date.now()
+        ) {
+          this.upgradeDue.set(show.id, Date.now() + 3600000);
+          const sources = await this.findSources(show, show.title).catch(
+            () => [],
+          );
+          if (this.disposed || !this.state.shows.includes(show)) return;
+          const trial = { ...show };
+          if (
+            (before.backend ||
+              this.state.settings.defaultBackend ||
+              "native") === "native" &&
+            show.subscription === before &&
+            upgrade(
+              trial,
+              before,
+              sources.flatMap((x) => x.groups),
+            )
+          ) {
+            const qb = this.qb();
+            try {
+              const items = (await qb.call("rss/items", {})) as Record<
+                string,
+                string | { url: string }
+              >;
+              const old = items[core.feedPath(show)];
+              if (
+                old &&
+                (typeof old === "string" ? old : old.url) !== before.feed
+              )
+                return;
+              if (
+                show.subscription !== before ||
+                !before.enabled ||
+                this.disposed
+              )
+                return;
+              if (old) await qb.removeSubscription(show);
+              try {
+                if (
+                  show.subscription !== before ||
+                  !before.enabled ||
+                  this.disposed
+                )
+                  return;
+                await qb.install(show, trial.subscription);
+                if (
+                  show.subscription !== before ||
+                  !before.enabled ||
+                  this.disposed
+                )
+                  return;
+                show.subscription = trial.subscription;
+                await this.persist();
+                core.record(this.state, show.title + " · 已切换蜜柑官方分类源");
+              } catch (error) {
+                if (show.subscription === trial.subscription)
+                  show.subscription = before;
+                if (
+                  show.subscription === before &&
+                  before.enabled &&
+                  !this.disposed
+                ) {
+                  await qb.removeSubscription(show);
+                  await qb.install(show, before);
+                }
+                throw error;
+              }
+            } catch (e) {
+              core.record(
+                this.state,
+                show.title + " · 分类切换失败 " + String(e),
+              );
+              errors++;
+            }
+          }
+        }
         const sub = show.subscription;
         const feed = sub.feed;
         const current = () =>
@@ -361,6 +478,28 @@ class Desktop extends (Base as new (
       return undefined;
     } // DOM parser retains compatibility with unusual XML.
   }
+  async rememberMikanFeed(show: Show, rows: Article[]) {
+    const sub = show.subscription,
+      key = feedKey(sub.feed);
+    if (
+      !this.engine ||
+      !key ||
+      (key.subject ? sub.verifiedSubject !== show.id : !sub.sourceGroup)
+    )
+      return;
+    const plan = followPlan(
+      show,
+      rows,
+      (t) => core.resolveEpisode(show, t)?.id,
+      (t) =>
+        !show.blockedTitles?.includes(t) && core.previewMatch(t, sub, false),
+    );
+    await this.engine.call("follow", {
+      subject: show.id,
+      feed: sub.feed,
+      rows: plan,
+    });
+  }
   async planFeed(show: Show, candidates: Candidate[]) {
     if (!this.engine) return candidates;
     const rows = candidates.map((c) => ({
@@ -426,6 +565,22 @@ class Desktop extends (Base as new (
     } catch (e) {
       console.warn("AniLink Lab 分集坐标", e);
     }
+  }
+  async reserveRelease(
+    subject: number,
+    hashes: string[],
+    episode: number,
+    single: boolean,
+  ) {
+    if (!this.engine) throw Error("下载绑定数据库不可用");
+    const receipt = await this.engine.call("receipt", {
+      subject,
+      hashes,
+      episode,
+      single,
+      strict: true,
+    });
+    if (receipt?.episode !== episode) throw Error("下载任务分集冲突");
   }
   async taskReceipt(
     subject: number,
@@ -574,6 +729,7 @@ class Desktop extends (Base as new (
       this.subscriptions.close();
       this.submissions.close();
       this.reads.close();
+      this.apiLane.close();
       window.clearTimeout(this.retryTimer);
     });
     await super.onload();

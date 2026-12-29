@@ -362,7 +362,7 @@ AniLink.prototype.mikanDocument = async function (url) {
 };
 AniLink.prototype.findSources = async function (s, query) {
   const base = "https://mikanani.me";
-   const api = async path => JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
+   const api = async path => this.mikanApi ? this.mikanApi(path) : JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
    const candidates = new Set();
    const searched = new Map();
    const exact = [s.title, s.name, s.name_cn].some(name => name && name.trim() === query.trim());
