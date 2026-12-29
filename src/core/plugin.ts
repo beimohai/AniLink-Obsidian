@@ -17,6 +17,10 @@
  */
 
 class AniLink extends ObsidianPlugin {
+    declare state: AniLinkData.State;
+    declare saveChain: Promise<void>;
+    declare registerInterval: (id: number) => number;
+    declare saveData: (data: unknown) => Promise<void>;
     [key: string]: any;
     /* __BUNDLED_SCRIPTS__ */
 
@@ -245,7 +249,7 @@ class AniLink extends ObsidianPlugin {
                 state.needsDeviceSetup = true;
             return state;
         };
-        this.saveData = async (data) => {
+        this.saveData = async (data: AniLinkData.State) => {
             const settings = DeviceModel.localSettings(data.settings);
             const settingsJSON = JSON.stringify(settings);
             if (settingsJSON !== this.deviceLocalSettingsJSON || !this.deviceLocalSettings) {
@@ -705,7 +709,7 @@ class AniLink extends ObsidianPlugin {
     }
     seasonUrl(now) { return seasonUrl(now); }
     validateSetting(key, value) { return validateSetting(key, value); }
-    searchPage(...args) { return searchPage(...args); }
+    searchPage(...args: Parameters<typeof searchPage>) { return searchPage(...args); }
     async mappingModal(s) {
         const settings = this.state.settings;
         if (settings.remoteEnabled) {
@@ -1288,11 +1292,11 @@ class AniLink extends ObsidianPlugin {
                     if (!exact || item.bangumiId !== 0 || query.trim().length < 2)
                         continue;
                     const title = String(item.title || "").normalize("NFKC");
-                    const name = title.match(/^\s*[\[【]([^\]】]{2,48})[\]】]/u)?.[1]?.trim();
+                    const name = title.match(/^\s*[[【]([^\]】]{2,48})[\]】]/u)?.[1]?.trim();
                     if (!name || !/^[\p{L}\p{N} ._&+-]+$/u.test(name) || /^(?:\d+p|合集|搬运|整理搬运|新番)$/i.test(name))
                         continue;
-                    const labels = [...title.matchAll(/[\[【]([^\]】]+)[\]】]/gu)].slice(1);
-                    const leading = title.replace(/^\s*[\[【][^\]】]+[\]】]/u, "").split(" / ")[0].trim();
+                    const labels = [...title.matchAll(/[[【]([^\]】]+)[\]】]/gu)].slice(1);
+                    const leading = title.replace(/^\s*[[【][^\]】]+[\]】]/u, "").split(" / ")[0].trim();
                     if (leading !== query.trim().normalize("NFKC") && !labels.some(m => m[1].split("/").some(t => t.trim() === query.trim().normalize("NFKC"))))
                         continue;
                     searched.set(name, { id: "search-" + name, name, searchOnly: true,
@@ -2145,7 +2149,7 @@ class AniLink extends ObsidianPlugin {
         }
         const releases = (await this.readFeed(s.subscription.feed)).filter((article) => {
             const explicit = C.rssEpisodeId(s, article);
-            const target = subscriptionEpisodeId(s, article);
+            const target = C.releaseEpisode(s, article);
             if ((s.subscription.singleTitles?.length || e.type === 1 || s.episodes.some(ep => ep.type === 1 && ep.id === target)) && target !== e.id)
                 return false;
             return article.url && (explicit === undefined || explicit === e.id) &&
@@ -3155,7 +3159,7 @@ class AniLink extends ObsidianPlugin {
             const delays = [0, 150, 300, 500, 700, 900];
             for (let i = 0; i < delays.length; i++) {
                 if (delays[i])
-                    await new Promise((r) => setTimeout(r, delays[i]));
+                    await new Promise((r) => (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(r, delays[i]));
                 try {
                     await (this.mediaOperation ? this.mediaOperation("rmdir", dir) : fs.rmdir(dir));
                     return true;
@@ -4484,10 +4488,10 @@ class AniLink extends ObsidianPlugin {
         if (!Array.isArray(show.bangumiAliases)) {
             let timer;
             try {
-                await Promise.race([pendingAliases, new Promise((resolve) => { timer = setTimeout(resolve, 1500); })]);
+                await Promise.race([pendingAliases, new Promise((resolve) => { timer = (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(resolve, 1500); })]);
             }
             finally {
-                clearTimeout(timer);
+                (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).clearTimeout(timer);
             }
         }
         const aliases = C.biliNames(show).filter((name) => !names.includes(name) && /[\p{L}\p{N}]/u.test(name))

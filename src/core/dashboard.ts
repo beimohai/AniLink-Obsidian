@@ -17,6 +17,7 @@
  */
 
 class Dashboard extends ItemView {
+    declare renderingSections: boolean;
     [key: string]: any;
     constructor(leaf, p) {
         super(leaf);

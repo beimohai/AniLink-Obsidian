@@ -83,7 +83,7 @@ export class Http {
         throw error;
     }
     if (retry && (!r || [502, 503, 504].includes(r.status))) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(resolve, 250));
       r = await read();
     }
     if (!r) throw Error("无响应");

@@ -261,7 +261,7 @@ class Http {
         throw error;
     }
     if (retry && (!r || [502, 503, 504].includes(r.status))) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(resolve, 250));
       r = await read();
     }
     if (!r) throw Error("\u65E0\u54CD\u5E94");
@@ -1126,7 +1126,7 @@ function singleTarget(show, article) {
   const explicit = rssEpisodeId(show, article);
   const specials = show.episodes.filter(e => e.type === 1);
   if (explicit !== undefined) return show.episodes.find(e => (e.type === 0 || e.type === 1) && e.id === explicit) || null;
-  const clean = value => String(value || "").normalize("NFKC").toLowerCase().replace(/[\s「」【】\[\]·!！]/g, "");
+  const clean = value => String(value || "").normalize("NFKC").toLowerCase().replace(/[\s「」【】[\]·!！]/g, "");
   const text = clean(article.title);
   const matches = specials.filter(e => clean(e.title).length >= 3 && text.includes(clean(e.title)));
   const numbers = [...article.title.matchAll(/\bSP[ ._-]*0*(\d{1,3})\b/gi)];

@@ -17,20 +17,13 @@ AniLink is an anime management plugin for [Obsidian](https://obsidian.md/). It b
 - Update watched progress manually, save ratings and reviews, and push changes through the Bangumi task queue.
 - Preview Bangumi, Fanku and rating trends, or open their websites.
 
-Current release **2.0.1**, updated **2026-12-29**.
+Current release **2.0.2**, updated **2026-12-29**.
 
-### Changes in 2.0.1
+### Changes in 2.0.2
 
-- Hardened abandon cleanup, cross-account Bangumi queue/cooldown isolation, remote store account isolation, strict per-vault Rust device settings, and delta compaction safety.
-- Unified authoritative engine `mediaRoot`/`rootId` and independent `media-cache` root, added offline drive pause + live watcher rebind, atomic cross-volume moves, and macOS/Linux login schedulers.
-- Modularized core runtime into `src/core/*.ts` with zero-error `tsconfig.core.json` checks, deduplicated media scans/polling, and added post-assembly 3-platform final-package smoke verification in CI.
-
-### Changes in 2.0.0
-
-- Added the desktop Rust native engine (`anilink-engine`) for SQLite primary storage, vault-safe local paths and backups, file watching, torrent piece verification, Mikan Public API v1 pagination, and pre-submission hash binding.
-- Replaced the legacy PowerShell idle shutdown path on desktop with continuous polling that only closes a plugin-launched qBittorrent after all downloads finish and remain idle for at least 5 minutes.
-- Retried empty show folder cleanup after last-episode completion and unified external symlink/overwrite guards.
-- Enabled automatic incremental cross-device sync with checkpoint compaction, per-account Bangumi failure queue isolation, secret redaction, and one-click SHA-256-verified engine download if missing after a community update.
+- Fixed a missing episode lookup that could prevent the download dialog from listing RSS releases.
+- Improved timer compatibility in Obsidian pop-out windows during player startup and network retries.
+- Added an episode download regression test and refined type declarations.
 
 Mobile WebDAV playback depends on supported device formats. Authenticated media opens in a browser for login and playback. Mobile information tabs open websites directly because sites such as Fanku restrict iframe embedding. Physical iOS and Android testing remains necessary.
 

@@ -81,13 +81,13 @@ export async function playLocal(
       }
     });
     child.once("spawn", () => {
-      const timer = setTimeout(() => {
+      const timer = (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(() => {
         if (settled) return;
         settled = true;
         child.unref();
         resolve();
       }, 200);
-      timer.unref?.();
+      if (typeof timer !== "number") timer.unref?.();
     });
   });
   C.record(

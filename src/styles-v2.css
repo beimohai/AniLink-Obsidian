@@ -72,7 +72,7 @@
 .workspace-leaf-content .view-content.anilab-web {display:flex;flex-direction:column;overflow:hidden;padding:0}
 .anilab-web-tools {display:flex;align-items:center;gap:6px;padding:8px;flex-wrap:wrap}
 .anilab-web-tools span {flex:1;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-muted);font-size:var(--font-ui-small)}
-.anilab-web webview {display:flex;flex:1;min-height:0;width:100%;border:0}
+:where(.anilab-web) .anilink-web-guest {display:flex;flex:1;min-height:0;width:100%;border:0}
 
 .modal.anilab-settings-web { width:min(92vw,1400px);height:88vh;max-width:96vw;max-height:94vh;display:flex;flex-direction:column; }
 .modal.anilab-settings-web .modal-content.anilab-web {display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;padding:0}

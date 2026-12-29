@@ -48,7 +48,7 @@ declare namespace AniLinkData {
     deviceSync?: boolean; demo?: boolean; metadataHours?: number;
   }
   interface DependencyStatus { python: boolean; numpy: boolean; ffmpeg: boolean; pythonCommand?: string }
-  interface FilterRule { id?: string; type?: string; filter: string; enabled?: boolean }
+  interface FilterRule { id?: string; type?: number; filter: string; enabled?: boolean }
   interface ReleaseTags { language: string; quality: string; codec: string; subtitle: string; legacyTitles?: string[] }
   interface Subscription {
     feed: string; keyword: string; group: string; quality: string; language: string; exclude: string;
@@ -68,11 +68,14 @@ declare namespace AniLinkData {
     pendingRevision?: { hash: string; title: string; replacementHashes?: string[] }; [key: string]: unknown;
   }
   interface Show {
+    metadataAttempt?: number; metadataAt?: number; cancelCheckAt?: number;
+    syncBase?: SyncSnapshot; notifiedDownloads?: string[];
+    deferredWatched?: { ids: number[]; hashes: string[] };
     id: number; title: string; name: string; name_cn?: string; cover: string; date: string;
     bangumiAliases?: string[];
     total: number; status: number; rate: number; comment: string; private: boolean;
     episodes: Episode[]; subscription: Subscription; blockedTitles: string[]; fankuUrl: string;
-    unmatched?: MediaFile[]; lastSync: SyncSnapshot | null; progressAt?: number; localChangedAt?: number;
+    unmatched?: MediaFile[]; lastSync: number | null; progressAt?: number; localChangedAt?: number;
     localRevision?: number; addedAt?: number; [key: string]: unknown;
   }
   interface SyncSnapshot { title?: string; name?: string; status?: number; rate?: number; comment?: string; private?: boolean; watched?: number[]; [key: string]: unknown }
@@ -82,6 +85,7 @@ declare namespace AniLinkData {
     updated?: number; revision?: number; [key: string]: unknown;
   }
   interface State {
+    bgmAccountId?: string; bgmCooldowns?: Record<string, number>; bgmCooldownUntil?: number;
     version: number; settings: Settings; shows: Show[]; queue: Job[];
     events: { at: number; message: string }[]; hiddenShows?: number[];
     syncError?: string; [key: string]: unknown;

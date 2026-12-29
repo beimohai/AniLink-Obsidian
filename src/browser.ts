@@ -134,6 +134,7 @@ class WebPage {
     root.addClass("anilab-web");
     const bar = root.createDiv("anilab-web-tools");
     const guest = root.ownerDocument.createElement("webview") as Guest;
+    guest.classList.add("anilink-web-guest");
     guest.setAttribute("partition", webPartition);
     guest.setAttribute(
       "useragent",

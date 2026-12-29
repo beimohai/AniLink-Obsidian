@@ -232,6 +232,16 @@ async function run() {
     assert.notEqual(plugin1.state.settings.qbUrl, "http://127.0.0.1:49187");
     assert.notEqual(plugin1.state.settings.cleanupMode, "none");
     assert.equal(plugin1.state.shows.length, 0);
+    // A feed containing only another episode must reach the normal empty-result path.
+    const requested = { id: 101, type: 0, sort: 1 };
+    await assert.rejects(
+      plugin1.downloadEpisode.call(
+        { readFeed: async () => [{ bangumiEpisodeId: 102, title: "02", url: "https://example.org/2" }] },
+        { episodes: [requested, { id: 102, type: 0, sort: 2 }], subscription: { feed: "test" } },
+        requested,
+      ),
+      /选定版本暂无这一集/,
+    );
     plugin1.state.shows.push({
       id: 4102,
       title: "乱马",
