@@ -118,7 +118,8 @@ test("subscription rules skip non-contiguous watched episodes", () => {
   const state = make(),
     s = state.shows[0];
   s.subscription = {
-    feed: "https://example.test/rss", keyword: "Anime",
+    feed: "https://example.test/rss",
+    keyword: "Anime",
     start: 1,
     end: 2,
     enabled: true,
@@ -135,3 +136,23 @@ test("subscription rules skip non-contiguous watched episodes", () => {
   );
 });
 
+test("unrelated remote edits preserve local danmaku files until the source changes", () => {
+  const state = make(),
+    ep = state.shows[0].episodes[0];
+  ep.danmaku = { cid: 3, offset: 1, ownedPaths: ["local.xml"] };
+  const records = M.capture({}, {}, M.project(state), A);
+  records["s:1:rate"] = { n: 99, device: B, value: 8 };
+  M.apply(state, records, C.newShow);
+  assert.equal(state.shows[0].rate, 8);
+  assert.deepEqual(ep.danmaku.ownedPaths, ["local.xml"]);
+  records["e:1:10:danmaku"].value = { cid: 4, offset: 1 };
+  M.apply(state, records, C.newShow);
+  assert.deepEqual(ep.danmaku, { cid: 4, offset: 1 });
+});
+test("reject fractional ratings and strip extra revision fields", () => {
+  const r = { n: 2, device: A, value: 9, path: "private" };
+  assert.deepEqual(
+    M.merge({ "s:1:rate": r, "s:2:rate": { ...r, value: 1.5 } }),
+    { "s:1:rate": { n: 2, device: A, value: 9 } },
+  );
+});

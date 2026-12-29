@@ -231,13 +231,14 @@ AniLink.prototype.searchModal = function () {
       results.createEl("p", { text: "搜索中…" });
       prev.disabled = next.disabled = true;
       try {
-        const id = keyword.match(
-          /^(?:https?:\/\/(?:bgm\.tv|bangumi\.tv|chii\.in|bangumi\.lat|bgm\.lat)\/subject\/)?(\d+)\/?$/,
-        )?.[1];
-        const data = id
+        const page=searchPage(keyword,offset,sort.value,!!this.state.settings.bgmMirror && this.state.settings.bgmMirrorApi !== false);
+        const id=page.id;
+        const fetchResults = async () => id
           ? { data: [await this.bgm().call("/v0/subjects/" + id)], total: 1 }
           : await this.bgm().search(keyword, offset, sort.value);
-        if (g !== generation) return;
+        const cacheKey = page?.key;
+        const data = this.queries ? await this.queries.get(cacheKey, fetchResults) : await fetchResults();
+        if (g !== generation || !results.isConnected || keyword !== q.value.trim()) return;
         results.empty();
         results.scrollTop = 0;
         for (const s of data.data || []) {
@@ -324,7 +325,8 @@ AniLink.prototype.searchModal = function () {
         prev.disabled = offset === 0;
         next.disabled = !!id || offset + 20 >= (data.total || 0);
       } catch (e) {
-        if (g === generation) {
+        if (g === generation && results.isConnected) {
+          prev.disabled = offset === 0;
           results.empty();
           results.createEl("p", { text: e.message });
         }
@@ -341,6 +343,12 @@ AniLink.prototype.searchModal = function () {
     });
     prev.disabled = next.disabled = true;
     button(searchActions, "搜索", () => load(true), "mod-cta");
+    q.addEventListener("input", () => {
+      generation++;
+      prev.disabled = next.disabled = true;
+      results.empty();
+      label.setText("");
+    });
     q.onkeydown = (e) => {
       if (e.key === "Enter") load(true);
     };
@@ -354,7 +362,7 @@ AniLink.prototype.mikanDocument = async function (url) {
 };
 AniLink.prototype.findSources = async function (s, query) {
   const base = "https://mikanani.me";
-   const api = async path => JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
+   const api = async path => this.mikanApi ? this.mikanApi(path) : JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
    const candidates = new Set();
    const searched = new Map();
    const exact = [s.title, s.name, s.name_cn].some(name => name && name.trim() === query.trim());
@@ -538,50 +546,13 @@ AniLink.prototype.subscriptionModal = function (s) {
         const groups = sources.flatMap((source) => source.groups)
           .filter((group) => !s.sourceSearch?.group || group.name.includes(s.sourceSearch.group));
         const single = C.singleMain(s);
-        const ranked = [];
-        const episodesById = new Map(s.episodes.map((episode) => [episode.id, episode]));
-        for (let offset = 0; offset < groups.length && current === gen; offset += 6) {
-          ranked.push(...await Promise.all(groups.slice(offset, offset + 6).map(async (group) => {
-            const articles = await this.readFeed(group.feed).catch(() => null);
-            const kinds = new Set();
-            let number = 0;
-            let date = Infinity;
-            for (const article of articles || []) {
-              const explicit = C.rssEpisodeId(s, article);
-              const episode = single ? C.singleTarget(s, article) : explicit === undefined
-                ? C.resolveEpisode(s, article.title, null)
-                : episodesById.get(explicit);
-              if (!episode || (!single && episode.type !== 0)) continue;
-              if (single) kinds.add(episode.type === 0 ? "正片" : "SP");
-              const episodeNumber = single ? 1 : episode.ep || episode.sort;
-              const published = Date.parse(article.date);
-              if (episodeNumber > number) {
-                number = episodeNumber;
-                date = Infinity;
-              }
-              if (episodeNumber === number && Number.isFinite(published))
-                date = single && Number.isFinite(date) ? Math.max(date, published) : Math.min(date, published);
-            }
-            return { group, articles, number, date, label: [...kinds].sort().reverse().join("+") };
-          })));
-        }
+        const ranked = await rankFeeds(s, groups, single, feed => this.readFeed(feed), () => current === gen);
         if (current !== gen) return;
         output.empty();
         if (!ranked.length) output.createEl("p", { text: "没有符合筛选条件的字幕组。" });
-        ranked.sort((a, b) => b.number - a.number || a.date - b.date);
-        for (const { group, articles: cachedArticles, number, date, label } of ranked) {
-            const row = output.createDiv("al-result al-group-row");
-            row.createEl("strong", { text: group.name + (group.searchOnly ? " · 搜索源" : "") });
-            row.createSpan({
-              cls: "al-group-episode",
-              text: number && single ? label : number ? `第 ${number} 集` : "—",
-              attr: { title: number ? "最新集数" : cachedArticles ? "暂无可识别集数" : "更新信息暂不可用" },
-            });
-            row.createSpan({
-              cls: "al-group-date",
-              text: Number.isFinite(date) ? C.formatDate(date, this.state.settings.dateFormat) : "—",
-              attr: { title: "更新日期" },
-            });
+        for (const item of ranked) {
+            const {group, articles: cachedArticles} = item;
+            const row = groupRow(output,item,single,this.state.settings.dateFormat);
             button(row, "选择", () =>
               this.run(async () => {
                 const articles = cachedArticles ?? await this.readFeed(group.feed);

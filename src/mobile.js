@@ -39,6 +39,7 @@ class MobileAniLink extends AniLink {
       for (const record of Object.values(this.document?.records || {}))
         if (record.device === legacyDeviceId) record.device = this.mobileDeviceId;
     }
+    if (this.document?.records) this.document.records = DeviceModel.merge(this.document.records);
     this.app.saveLocalStorage(deviceKey, this.mobileDeviceId);
     this.http = new C.Http(requestUrl);
     this.health = {};
@@ -51,6 +52,17 @@ class MobileAniLink extends AniLink {
     this.addCommand({ id: "open", name: "打开", callback: () => this.open() });
     this.addCommand({ id: "open-settings", name: "打开插件设置", callback: () => this.settingsModal() });
     this.addSettingTab(new Connections(this.app, this));
+    if (typeof registerDeltaExchange === "function") {
+      registerDeltaExchange(this, true);
+      if (this.app.workspace?.onLayoutReady) {
+        this.app.workspace.onLayoutReady(() => {
+          if (!this.disposed) void this.exchangeDeltas?.(true);
+        });
+      }
+      this.registerInterval(window.setInterval(() => {
+        if (!this.disposed && !document.hidden) void this.exchangeDeltas?.(true);
+      }, 120000));
+    }
     this.notify("startup", "AniLink 已加载");
     const synchronize = () => this.background("Bangumi 自动同步", () => this.syncMobile());
     this.lastMobileSync = Date.now();
@@ -69,7 +81,7 @@ class MobileAniLink extends AniLink {
       this.mobileLocalSettingsJSON = settingsJSON;
     }
     const after = DeviceModel.project(state);
-    const records = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
+    const records = DeviceModel.captureLocal(this.document?.records || {}, this.mobileBaseline, after, this.mobileDeviceId);
     state.settings = DeviceModel.vaultSettings(state.settings);
     const document = { version: 3, storage: "vault", records, state };
     await this.saveData(document);
@@ -84,21 +96,18 @@ class MobileAniLink extends AniLink {
     await this.saveChain;
     const incoming = await this.loadData();
     if (incoming?.storage !== "vault" || !incoming.state) return;
-    const local = DeviceModel.capture(this.document?.records || {}, this.mobileBaseline, DeviceModel.project(this.state), this.mobileDeviceId);
+    const local = DeviceModel.captureLocal(this.document?.records || {}, this.mobileBaseline, DeviceModel.project(this.state), this.mobileDeviceId);
     const combined = DeviceModel.merge(local, incoming.records);
-    if (JSON.stringify(combined) === JSON.stringify(this.document?.records || {})) return;
+    if (DeviceModel.sameRecords(combined, this.document?.records || {})) {
+      if (!incoming.records || DeviceModel.sameRecords(combined, incoming.records)) return;
+      this.document = { ...this.document, records: combined };
+      await this.persist();
+      return;
+    }
     DeviceModel.apply(this.state, combined, C.newShow);
     this.document = { ...incoming, records: combined, state: this.state };
     this.mobileBaseline = DeviceModel.project(this.state);
-    for (const job of this.state.queue) {
-      const show = this.state.shows.find((item) => item.id === job.showId);
-      if (!show) continue;
-      if (job.kind === "collection") C.queueJob(this.state, { ...job, payload: { type: show.status, rate: show.rate, comment: show.comment, private: show.private } });
-      if (job.kind === "episode") {
-        const episode = show.episodes.find((item) => item.id === job.episodeId);
-        if (episode) C.queueJob(this.state, { ...job, payload: { type: episode.watched ? 2 : 0 } });
-      }
-    }
+    C.reconcileQueue(this.state);
     await this.persist();
     this.redraw();
   }
@@ -128,23 +137,22 @@ class MobileAniLink extends AniLink {
     for (let i = 0; i < shows.length && !this.disposed; i += 4) {
       await Promise.all(shows.slice(i, i + 4).map(async (show) => {
         try { await this.loadMobileEpisodes(show); }
-        catch (error) { C.record(this.state, `${show.title} · 分集同步失败：${error.message}`); }
+        catch (error) {
+          const msg = DeviceModel.redactSecrets ? DeviceModel.redactSecrets(error.message, this.state.settings) : error.message;
+          C.record(this.state, `${show.title} · 分集同步失败：${msg}`);
+        }
       }));
     }
     await this.persist();
   }
   async loadMobileEpisodes(show) {
+    const listed = this.state.shows.includes(show);
     const revision = show.localRevision || 0;
     await this.updateEpisodes(show);
     const progress = await this.bgm().pages(`/v0/users/-/collections/${show.id}/episodes`);
     if ((show.localRevision || 0) !== revision) return;
-    const pending = new Set(this.state.queue.filter((job) => job.kind === "episode").map((job) => job.episodeId));
-    const episodes = new Map(show.episodes.map((episode) => [episode.id, episode]));
-    for (const entry of progress) {
-      const episode = episodes.get(entry.episode.id);
-      if (episode && !pending.has(episode.id)) episode.watched = entry.type === 2;
-    }
-    show.progressAt = Date.now();
+    if (this.disposed || (listed && !this.state.shows.includes(show))) return;
+    C.applyMobileProgress(this.state, show, progress);
   }
   async syncMobile() {
     if (this.mobileSyncTask) return this.mobileSyncTask;
@@ -291,7 +299,8 @@ class MobileAniLink extends AniLink {
     }).open();
   }
   async scanRemoteVideos() {
-    const settings = this.state.settings;
+    const settings = { ...this.state.settings };
+    const scan = this.remoteScan = {};
     if (!settings.remoteEnabled) return;
     const store = C.remoteMediaStore(settings);
     const files = new Map();
@@ -304,6 +313,9 @@ class MobileAniLink extends AniLink {
       }
     };
     await walk(settings.remoteDirectory || "/", 0);
+    const current = this.state.settings;
+    if (this.remoteScan !== scan || this.disposed || !current.remoteEnabled ||
+        current.remoteDirectory !== settings.remoteDirectory || C.remoteMediaStore(current) !== store) return;
     this.remoteMedia = { store, files };
     C.reconcileRemoteMedia(this.state.shows, store, files);
     await this.persist();
@@ -342,7 +354,7 @@ class MobileDashboard extends Dashboard {
     try { return render(); } finally { for (const [episode, files] of saved) episode.files = files; }
   }
   renderCards(cards) {
-    this.withMobileFiles(this.p.state.shows, () => super.renderCards(cards));
+    super.renderCards(cards);
     for (const caption of cards.querySelectorAll(".al-subscription-caption"))
       if (caption.textContent === "未订阅") caption.remove();
   }

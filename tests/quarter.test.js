@@ -194,6 +194,7 @@ function plugin(http, Notice = class {}, Modal = class {}) {
           ? { shell: {} }
           : require(id),
     module: { exports: {} },
+    process: { platform: process.platform, env: {} },
     console,
     window: { setTimeout, clearTimeout, setInterval, clearInterval },
     setTimeout,
@@ -1065,6 +1066,19 @@ test("single-episode releases bind both torrent variants by index while packs st
 
 test("manual download sends the episode already selected by the caller as a qBittorrent tag", async () => {
   const h = harness(), p = plugin(h.http), show = fixture();
+  let reserved = false;
+  if (p.reserveRelease) p.engine = { async call(op, args) {
+    if (op === "scan") return {};
+    if (op === "bindingsSince") return {revision:0,rows:[]};
+    assert.equal(op, "receipt");
+    if (args.strict) {
+      assert.equal(args.subject, 42);
+      assert.equal(args.episode, 104);
+      assert.equal(args.hashes[0].length, 40);
+      reserved = true;
+    }
+    return {episode:104,single:false};
+  }};
   p.state.shows = [show];
   p.showFolder = async () => require("node:os").tmpdir();
   const request = p.http.request.bind(p.http);
@@ -1072,6 +1086,7 @@ test("manual download sends the episode already selected by the caller as a qBit
     if (url === "https://example.test/sample.torrent")
       return { arrayBuffer: Uint8Array.from(Buffer.from("d4:infod4:name6:sampleee")).buffer };
     if (url.endsWith("/torrents/add")) {
+      if (p.reserveRelease) assert.equal(reserved, true);
       assert.match(Buffer.from(body).toString(), /name="tags"\r\n\r\nAniLink-42-Episode-104\r\n/);
       return { text: "Ok." };
     }
@@ -1517,15 +1532,7 @@ test("date-only episode schedules use the Japan day and keep the broadcast day p
 });
 
 test("recent updates sort resource waits and upcoming episodes in ascending date order", () => {
-  const source = fs.readFileSync("src/control.js", "utf8");
-  const helpers = source.slice(0, source.indexOf("const fieldsOf"));
-  const start = source.indexOf("const cardControl =");
-  const end = source.indexOf("Dashboard.prototype.applyShelfControls =", start);
-  class Dashboard {
-    renderCards() { this.rendered = this.p.state.shows.map((show) => show.id); }
-  }
-  vm.runInNewContext(helpers + source.slice(start, end), {
-    Dashboard,
+  const rows = vm.runInNewContext(require("../scripts/shelf-source.cjs")+";shelfRows", {
     C: { ...C, japanBroadcastDate: () => "2026-11-24" },
   });
   const show = (id, airdate) => ({
@@ -1533,12 +1540,11 @@ test("recent updates sort resource waits and upcoming episodes in ascending date
   });
   const original = [show(22, "2026-11-22"), show(26, "2026-11-26"),
     show(21, "2026-11-21"), show(25, "2026-11-25")];
-  const view = new Dashboard();
+  const view = {filter:"all",query:""};
   view.p = { state: { shows: original, settings: { shelfSort: "ready" } } };
   for (const dateFormat of ["yyyy/mm/dd", "mm/dd/yyyy", "dd/mm/yyyy", "yyyymmdd"]) {
     view.p.state.settings.dateFormat = dateFormat;
-    view.renderCards({ querySelectorAll: () => [] });
-    assert.deepEqual(Array.from(view.rendered), [21, 22, 25, 26]);
+    assert.deepEqual(Array.from(rows(view), row=>row.show.id), [21, 22, 25, 26]);
     assert.equal(view.p.state.shows, original);
   }
 });

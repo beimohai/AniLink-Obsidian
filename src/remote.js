@@ -93,7 +93,8 @@ AniLink.prototype.remoteDirectories = async function (settings, directory) {
   return JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--dirs-only"]));
 };
 AniLink.prototype.scanRemoteVideos = async function () {
-  const settings = this.state.settings;
+  const settings = { ...this.state.settings };
+  const scan = this.remoteScan = {};
   if (!settings.remoteEnabled) return;
   const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(settings.remoteDirectory), "--recursive", "--max-depth", "3", "--files-only"]));
   const store = C.remoteMediaStore(settings);
@@ -102,6 +103,9 @@ AniLink.prototype.scanRemoteVideos = async function () {
     const remotePath = C.remoteMediaPath((settings.remoteDirectory || "/") + "/" + row.Path);
     if (remotePath) files.set(remotePath, row.Name);
   }
+  const current = this.state.settings;
+  if (this.remoteScan !== scan || this.disposed || !current.remoteEnabled ||
+      current.remoteDirectory !== settings.remoteDirectory || C.remoteMediaStore(current) !== store) return;
   this.remoteMedia = { store, files };
   C.reconcileRemoteMedia(this.state.shows, store, files);
 };
@@ -127,7 +131,7 @@ AniLink.prototype.cacheRemoteVideo = async function (file) {
     const temporary = target + "." + crypto.randomUUID() + ".part";
     try {
       await this.remoteCommand(settings, ["copyto", this.remoteTarget(source), temporary]);
-      await fs.rename(temporary, target);
+      await (this.mediaOperation ? this.mediaOperation("move", temporary, target) : fs.rename(temporary, target));
     } finally {
       await fs.unlink(temporary).catch(() => { /* Copy may have failed or output may have moved. */ });
     }

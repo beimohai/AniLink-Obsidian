@@ -20,6 +20,7 @@ AniLink.prototype.libraryRoots = function () {
   const settings = this.state.settings;
   const configured = [C.isLocalPath(settings.libraryRoot) ? settings.libraryRoot : settings.downloadRoot,
     ...(settings.multiLibraryEnabled && Array.isArray(settings.extraLibraryRoots) ? settings.extraLibraryRoots : [])];
+  configured.push(settings.downloadRoot);
   const roots = new Map();
   for (const value of configured) {
     if (typeof value !== "string" || !value.trim() || !C.isLocalPath(value.trim())) continue;
@@ -32,6 +33,11 @@ AniLink.prototype.libraryRoots = function () {
 AniLink.prototype.libraryDirectories = async function (show) {
   const roots = this.libraryRoots();
   const directories = new Set();
+  const saved = show.subscription?.savePath;
+  if (saved && C.isLocalPath(saved) && path.isAbsolute(saved) &&
+      !roots.some(root => C.mediaPathKey(root) === C.mediaPathKey(saved)) &&
+      path.resolve(saved) !== path.parse(saved).root)
+    directories.add(path.resolve(saved));
   if (roots.length) directories.add(await this.showFolder(show, roots[0]));
   for (const root of roots) {
     directories.add(path.join(root, C.folderName(show.title, show.id)));

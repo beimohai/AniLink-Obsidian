@@ -20,7 +20,7 @@
 Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fallbackUrl) {
   const guest = page.guest;
   guest.dataset.previewBound = "1";
-  let timeout, recovery;
+  let timeout, recovery, timedOut = false;
   const listeners = [];
   const current = () => page.guest === guest && guest.isConnected;
   const listen = (name, handler) => {
@@ -55,16 +55,19 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fa
   const watch = () => {
     window.clearTimeout(timeout);
     timeout = window.setTimeout(() => {
-      if (current() && !page.ready && !page.failed) fail("加载超过 30 秒", true);
+      if (current() && !page.ready && !page.failed) { timedOut = true; fail("加载超过 30 秒", true); }
     }, 30000);
   };
   const ready = () => {
-    if (!current() || page.failed) return;
+    if (!current() || (page.failed && !timedOut)) return;
     if (guest.tagName === "WEBVIEW") {
-      try { if (!guest.getURL() || guest.getURL() === "about:blank") return; }
+      try { if (!/^https?:\/\//i.test(guest.getURL())) return; }
       catch { return; }
     }
     window.clearTimeout(timeout);
+    window.clearTimeout(recovery);
+    page.failed = false;
+    timedOut = false;
     page.ready = true;
     page.loading.hidden = true;
     guest.classList.remove("al-preview-unavailable");
@@ -72,10 +75,21 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fa
   listen("did-start-loading", () => {
     if (!current()) return;
     page.failed = false;
+    timedOut = false;
     if (!page.ready) pending();
     watch();
   });
   listen(guest.tagName === "IFRAME" ? "load" : "did-finish-load", ready);
+  if (guest.tagName === "WEBVIEW" && guest.executeJavaScript) {
+    listen("dom-ready", async () => {
+      if (!current()) return;
+      try {
+        const url = guest.getURL();
+        const visible = await guest.executeJavaScript("Boolean(document.body?.innerText.trim())");
+        if (visible && current() && url === guest.getURL()) ready();
+      } catch { /* Navigation may have replaced the document. */ }
+    });
+  }
   listen("error", () => fail("网页加载错误"));
   listen("render-process-gone", (event) => fail(event.reason || event.details?.reason || "预览进程退出", true));
   listen("did-fail-load", (event) => {
@@ -89,5 +103,17 @@ Dashboard.prototype.bindInformationPreview = function (page, isActive, retry, fa
     window.clearTimeout(recovery);
     for (const [name, handler] of listeners) guest.removeEventListener(name, handler);
   };
-  this.register(page.dispose);
+  if (!this.previewGuests) {
+    this.previewGuests = new Map();
+    this.register(() => {
+      for (const dispose of this.previewGuests.values()) dispose();
+      this.previewGuests.clear();
+    });
+  }
+  for (const [previous, dispose] of this.previewGuests) {
+    if (previous.isConnected && previous !== guest) continue;
+    dispose();
+    this.previewGuests.delete(previous);
+  }
+  this.previewGuests.set(guest, page.dispose);
 };

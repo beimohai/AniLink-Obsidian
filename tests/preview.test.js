@@ -119,3 +119,17 @@ test("switching away cancels delayed recovery and subframe errors leave the main
   h.tick(500);
   assert.equal(h.retries(), 0);
 });
+
+test("placeholder URLs stay covered and late success cancels timeout recovery", () => {
+  const h = fixture();
+  h.page.guest.url = "data:text/plain,";
+  h.page.guest.emit("did-finish-load");
+  assert.equal(h.page.loading.hidden, false);
+  h.tick(30000);
+  h.page.guest.url = h.page.url;
+  h.page.guest.emit("did-finish-load");
+  h.tick(500);
+  assert.equal(h.page.ready, true);
+  assert.equal(h.page.failed, false);
+  assert.equal(h.retries(), 0);
+});

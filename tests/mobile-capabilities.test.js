@@ -254,3 +254,18 @@ test('unchanged external mobile records do not cause a save feedback loop', asyn
   await plugin.onExternalSettingsChange();
   assert.equal(writes, 0);
 });
+
+test("mobile discards progress after removing the pending show", async () => {
+  const { plugin } = mobileFixture();
+  await plugin.onload();
+  const show = C.newShow({ id: 253, name: "Test" });
+  show.episodes = [{ id: 1, watched: false }];
+  plugin.state.shows.push(show);
+  plugin.updateEpisodes = async () => {};
+  plugin.bgm = () => ({ pages: async () => {
+    plugin.state.shows = [];
+    return [{episode:{id:1},type:2}];
+  }});
+  await plugin.loadMobileEpisodes(show);
+  assert.equal(show.episodes[0].watched,false);
+});

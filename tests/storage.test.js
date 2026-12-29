@@ -28,7 +28,8 @@ const C = require("../core");
 const M = require("../src/sync-model");
 async function fixture(t, saved, legacy) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "anilink-storage-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Windows can briefly retain handles after the atomic identity-file rename.
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 75 }));
   const vault = path.join(root, "vault");
   const id = crypto
     .createHash("sha256")
@@ -172,4 +173,88 @@ test("external progress merge retains a concurrent local rating", async (t) => {
   await f.p.onExternalSettingsChange();
   assert.equal(f.p.state.shows[0].rate, 8);
   assert.equal(f.p.state.shows[0].episodes[0].watched, true);
+});
+
+test("remote progress keeps collection retries and partial payload intact", async (t) => {
+  const f = await fixture(t, { storage: "vault", state: state() });
+  await f.p.onload();
+  const local = f.p.state;
+  const job = C.queueJob(local, { key: "collection:42", kind: "collection", showId: 42, payload: { type: local.shows[0].status } });
+  job.attempts = 3;
+  job.error = "offline";
+  const episode = C.queueJob(local, { key: "episode:100", kind: "episode", showId: 42, episodeId: 100, payload: { type: 0 } });
+  const incoming = structuredClone(f.get());
+  incoming.state.shows[0].episodes[0].watched = true;
+  incoming.records = M.capture(incoming.records, M.project(local), M.project(incoming.state), "b".repeat(32));
+  f.set(incoming);
+  await f.p.onExternalSettingsChange();
+  assert.equal(job.attempts, 3);
+  assert.equal(job.error, "offline");
+  assert.deepEqual(Object.keys(job.payload), ["type"]);
+  assert.equal(episode.payload.type, 2);
+  assert.equal(episode.revision, 2);
+});
+
+test("failed vault save keeps the committed revision and retries exactly once",async t=>{
+ const {p,get}=await fixture(t,{storage:"vault",state:state()});
+ await p.onload();
+ const records=p.records,baseline=p.deviceBaseline,write=p.rawSaveData;
+ const next=structuredClone(p.state);
+ next.shows[0].rate=9;
+ p.rawSaveData=async()=>{throw Error("disk full")};
+ await assert.rejects(p.saveData(next),/disk full/);
+ assert.equal(p.records,records);
+ assert.equal(p.deviceBaseline,baseline);
+ p.rawSaveData=write;
+ await p.saveData(next);
+ assert.equal(get().records["s:42:rate"].value,9);
+ assert.equal(p.records["s:42:rate"].n,1+Math.max(...Object.values(records).map(r=>r.n)));
+ const saved=p.records;
+ await p.saveData(next);
+ assert.equal(saved,p.records);
+});
+
+test("unchanged saves skip vault writes, retain device settings and repair missing data",async t=>{
+ const f=await fixture(t,{storage:"vault",state:state()});
+ const {p}=f;
+ await p.onload();
+ await fs.mkdir(path.dirname(p.deviceFile),{recursive:true});
+ await fs.writeFile(p.deviceFile,JSON.stringify(f.get()));
+ const write=p.rawSaveData;
+ let writes=0;
+ p.rawSaveData=async value=>{writes++;await write(value);await fs.writeFile(p.deviceFile,JSON.stringify(value))};
+ await p.persist();
+ p.state.settings.bgmToken="device-only";
+ await p.persist();
+ assert.equal(writes,0);
+ assert.equal(JSON.parse(await fs.readFile(p.deviceIdentityFile,"utf8")).settings.bgmToken,"device-only");
+ p.state.shows[0].rate=8;
+ await p.persist();
+ await p.persist();
+ assert.equal(writes,1);
+ assert.equal(f.get().records["s:42:rate"].value,8);
+ await fs.unlink(p.deviceFile);
+ await p.persist();
+ assert.equal(writes,2);
+ assert.equal(JSON.parse(await fs.readFile(p.deviceFile,"utf8")).state.shows[0].rate,8);
+});
+
+test("a stale external file is repaired once without resetting progress or repeating writes",async t=>{
+ const f=await fixture(t,{storage:"vault",state:state()});
+ const {p}=f;
+ await p.onload();
+ const older=structuredClone(f.get());
+ p.state.shows[0].episodes[0].watched=true;
+ await p.persist();
+ const latest=f.get().records["e:42:100:watched"];
+ const write=p.rawSaveData;
+ let count=0;
+ p.rawSaveData=async value=>{count++;await write(value)};
+ f.set(older);
+ await p.onExternalSettingsChange();
+ assert.deepEqual(f.get().records["e:42:100:watched"],latest);
+ assert.equal(f.get().state.shows[0].episodes[0].watched,true);
+ f.set({...f.get(),records:Object.fromEntries(Object.entries(f.get().records).reverse())});
+ await p.onExternalSettingsChange();
+ assert.equal(count,1);
 });

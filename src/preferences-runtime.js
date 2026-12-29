@@ -165,7 +165,9 @@ AniLink.prototype.queueTaggedRssEpisodes = async function (show) {
       sub.singleTitles = [...titles];
     }
     if (this.prepareRevisions) await this.prepareRevisions(show, sub, rows);
-    const gaps = C.missingReleases(show, rows);
+    await this.rememberMikanFeed?.(show, rows).catch(error => C.record(this.state, "后台追番计划保存失败 " + error.message));
+    const candidates = C.missingReleases(show, rows);
+    const gaps = this.planFeed ? await this.planFeed(show, candidates) : candidates;
     let failed = 0;
     for (const { ep, article } of gaps) {
       if (!sub.enabled || sub !== show.subscription || this.disposed) break;
@@ -341,7 +343,7 @@ AniLink.prototype.runDanmakuJob = async function (show, episode, file) {
             if (!this.danmakuResetPaths?.has(target) &&
               (!file.danmakuOptions || file.danmakuOptions === danmakuOptions(this.state.settings, show, episode))) {
               const alignments = new Map([[String(match.cid), align]]);
-              for (const node of mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments))
+              for (const node of (this.retainedDanmaku ? await this.retainedDanmaku(existing, document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments, mergeDanmakuNodes) : mergeDanmakuNodes(document.querySelectorAll("d"), previous.querySelectorAll("d"), alignments)))
                 document.documentElement.appendChild(document.importNode(node, true));
             }
           } catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -445,9 +447,14 @@ AniLink.prototype.refresh = function (manual) {
   return this.activeRefresh;
 };
 AniLink.prototype.runRefresh = async function (manual) {
-  await this.retryFeedRemovals();
-  const message = await revisionRefresh.call(this, manual);
-  await this.refreshMedia();
+  let message;
+  if (manual) await this.refreshMedia();
+  try {
+    await this.retryFeedRemovals();
+    message = await revisionRefresh.call(this, manual);
+  } finally {
+    if (!this.disposed && (!manual || this.state.shows.some(show => show.subscription?.enabled))) await this.refreshMedia();
+  }
   await this.refreshMappedDanmaku();
   await this.retryPendingCleanup();
   await this.retireRevisions();
@@ -482,7 +489,7 @@ AniLink.prototype.retireRevisions = async function () {
         if (this.disposed || episode.watched || !show.subscription.enabled || episode.pendingRevision !== pending ||
             !show.episodes.includes(episode) || !episode.files.includes(file) ||
             C.localMediaIdentity(await fs.stat(file.path).catch(() => null)) !== file.localIdentity) break;
-        await fs.unlink(file.path);
+        await (this.mediaOperation ? this.mediaOperation("unlink", file.path) : fs.unlink(file.path));
         episode.files = episode.files.filter(item => item !== file);
       }
       if (episode.files.some(file => file.hash === pending.hash)) continue;
@@ -514,24 +521,7 @@ Dashboard.prototype.renderDetail = function (el, show) {
 const settingsOnload = AniLink.prototype.onload;
 AniLink.prototype.onload = async function () {
   await settingsOnload.call(this);
-  const synchronize = async () => {
-    if (this.settingsSyncRunning || !this.state.settings.bgmToken) return;
-    this.settingsSyncRunning = true;
-    try {
-      await this.pullAccount();
-      await this.sync();
-      this.lastSettingsSync = Date.now();
-    } finally {
-      this.settingsSyncRunning = false;
-    }
-  };
-  this.lastSettingsSync = Date.now();
-  this.registerInterval(window.setInterval(() => {
-    const minutes = Number(this.state.settings.bgmSyncMinutes);
-    if (minutes > 0 && Date.now() - this.lastSettingsSync >= Math.max(1, minutes) * 60000)
-      this.background("Bangumi 自动同步", synchronize);
-  }, 30000));
-  if (this.state.settings.bgmSyncStartup !== false) this.background("Bangumi 启动同步", synchronize);
+  installPolling(this);
 };
 
 const settingsUnload = AniLink.prototype.onunload;

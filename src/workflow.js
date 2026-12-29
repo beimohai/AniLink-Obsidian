@@ -151,7 +151,7 @@ AniLink.prototype.markThrough = async function (s, target) {
     if (leaf.view.selected !== s.id) continue;
     const next = C.nextEpisode(s, target);
     if (next) leaf.view.episodeFocus = next.id;
-    leaf.view.render();
+    if (!this.updateProgressView?.(leaf.view)) leaf.view.render();
   }
   this.notify("progress", `已看到 ${target.type === 1 ? "SP " + target.sort : "第 " + (target.ep || target.sort) + " 集"}`);
   await this.persist();
@@ -165,11 +165,18 @@ AniLink.prototype.markThrough = async function (s, target) {
   await this.persist();
 };
 AniLink.prototype.queueWatchedCleanup = function (show, episodes, completed = false, retryHashes) {
+  const savedFolders = [
+    show.subscription?.savePath,
+    ...episodes.flatMap((e) => (e.files || []).filter((f) => !f.remotePath && C.isLocalPath(f.path)).map((f) => path.dirname(path.resolve(f.path)))),
+  ].filter((p) => p && C.isLocalPath(p));
   this.cleanupChain = (this.cleanupChain || Promise.resolve()).catch(() => {}).then(async () => {
     try {
       if (completed && Number(show.status) !== 2) return;
       await this.cleanupWatched(show, episodes, completed, retryHashes);
-      if (completed) await this.removeEmptyShowFolder(show);
+      const normal = show.episodes.filter((e) => e.type === 0);
+      const allMainWatched = normal.length > 0 && normal.length >= Number(show.total || 1) && normal.every((e) => e.watched);
+      if (completed || (allMainWatched && Number(show.status) === 2))
+        await this.removeEmptyShowFolder(show, savedFolders);
       await this.persist();
       this.redraw(true);
     } catch (error) {
@@ -179,30 +186,66 @@ AniLink.prototype.queueWatchedCleanup = function (show, episodes, completed = fa
     }
   });
 };
-AniLink.prototype.removeEmptyShowFolder = async function (show) {
+AniLink.prototype.removeEmptyShowFolder = async function (show, extraFolders = []) {
   if (Number(show.status) !== 2) return;
-  const configuredRoot = this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime");
-  if (!C.isLocalPath(configuredRoot)) return;
-  const configuredFolder = await this.showFolder(show, configuredRoot);
-  if (!C.isLocalPath(configuredFolder)) return;
-  const root = path.resolve(configuredRoot);
-  const folder = path.resolve(configuredFolder);
+  const configuredDownloadRoot = this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime");
+  const configuredRoots = [
+    configuredDownloadRoot,
+    this.state.settings.libraryRoot,
+    ...(this.state.settings.extraLibraryRoots || []),
+  ].filter((r) => r && C.isLocalPath(r)).map((r) => path.resolve(r));
+  if (!configuredRoots.length) return;
   const inside = (parent, child) => {
     const relative = path.relative(parent, child);
     return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
   };
-  if (!inside(root, folder)) return;
-  if (this.state.shows.some((other) => other.id !== show.id &&
-    [other.subscription?.savePath, ...allFiles(other).map((file) => file.path)].some((candidate) =>
-      candidate && C.isLocalPath(candidate) &&
-      (path.relative(folder, path.resolve(candidate)) === "" || inside(folder, path.resolve(candidate)))))) return;
-  try {
-    const [realRoot, realFolder, info] = await Promise.all([fs.realpath(root), fs.realpath(folder), fs.lstat(folder)]);
-    if (!info.isDirectory() || !inside(realRoot, realFolder)) return;
-    await fs.rmdir(folder);
-    C.record(this.state, `${show.title}：已清理空番剧目录`);
-  } catch (error) {
-    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  const candidates = new Set();
+  for (const r of configuredRoots) {
+    const sf = await this.showFolder(show, r).catch(() => null);
+    if (sf && C.isLocalPath(sf)) candidates.add(path.resolve(sf));
+  }
+  for (const ef of [show.subscription?.savePath, ...(extraFolders || [])]) {
+    if (ef && C.isLocalPath(ef)) candidates.add(path.resolve(ef));
+  }
+  const removeWithRetry = async (dir) => {
+    const delays = [0, 150, 300, 500, 700, 900];
+    for (let i = 0; i < delays.length; i++) {
+      if (delays[i]) await new Promise((r) => setTimeout(r, delays[i]));
+      try {
+        await (this.mediaOperation ? this.mediaOperation("rmdir", dir) : fs.rmdir(dir));
+        return true;
+      } catch (error) {
+        if (error.code === "ENOENT") return false;
+        if (["ENOTEMPTY", "EBUSY", "EPERM"].includes(error.code) && i < delays.length - 1) continue;
+        if (["ENOTEMPTY", "EEXIST", "EBUSY", "EPERM"].includes(error.code)) return false;
+        throw error;
+      }
+    }
+    return false;
+  };
+  for (const folder of candidates) {
+    const root = configuredRoots.find((r) => inside(r, folder));
+    if (!root) continue;
+    if (this.state.shows.some((other) => other.id !== show.id &&
+      [other.subscription?.savePath, ...allFiles(other).map((file) => file.path)].some((candidate) =>
+        candidate && C.isLocalPath(candidate) &&
+        (path.relative(folder, path.resolve(candidate)) === "" || inside(folder, path.resolve(candidate)))))) continue;
+    try {
+      const [realRoot, realFolder, info] = await Promise.all([fs.realpath(root), fs.realpath(folder), fs.lstat(folder)]);
+      if (!info.isDirectory() || info.isSymbolicLink() || !inside(realRoot, realFolder)) continue;
+      // Clean empty child subdirectories first, then remove the show folder itself.
+      const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.isDirectory() && !entry.isSymbolicLink()) {
+          await removeWithRetry(path.join(folder, entry.name)).catch(() => {});
+        }
+      }
+      if (await removeWithRetry(folder)) {
+        C.record(this.state, `${show.title}：已清理空番剧目录`);
+      }
+    } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+    }
   }
 };
 AniLink.prototype.removeEmptyDownloadFolders = async function (show, files) {
@@ -227,7 +270,7 @@ AniLink.prototype.removeEmptyDownloadFolders = async function (show, files) {
         const [realFolder, stat] = await Promise.all([fs.realpath(folder), fs.lstat(folder)]);
         if (!stat.isDirectory() ||
             C.mediaPathKey(realFolder) !== C.mediaPathKey(path.resolve(realRoot, path.relative(root, folder)))) break;
-        await fs.rmdir(folder);
+        await (this.mediaOperation ? this.mediaOperation("rmdir", folder) : fs.rmdir(folder));
       } catch (error) {
         if (error.code !== "ENOENT") {
           if (!["ENOTEMPTY", "EEXIST"].includes(error.code))
@@ -269,7 +312,7 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
       if (!watched(episode)) continue;
       if (file.remotePath) await this.deleteRemoteMedia(file);
       for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean)) {
-        try { await fs.unlink(target); }
+        try { await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)); }
         catch (error) { if (error.code !== "ENOENT") throw error; }
       }
       episode.files = episode.files.filter((item) => item !== file);
@@ -363,14 +406,14 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
       } else {
         await qb.call("torrents/stop", { hashes: hash });
         for (const media of group) {
-          try { await fs.unlink(media.path); }
+          try { await (this.mediaOperation ? this.mediaOperation("unlink", media.path) : fs.unlink(media.path)); }
           catch (error) { if (error.code !== "ENOENT") throw error; }
         }
       }
       for (const e of s.episodes) {
         for (const f of (e.files || []).filter((f) => f.hash === hash)) {
           for (const xml of await pairedDanmakuPaths(f)) {
-            await fs.unlink(xml).catch(() => {});
+            await (this.mediaOperation ? this.mediaOperation("unlink", xml) : fs.unlink(xml)).catch(() => {});
             if (e.danmaku?.ownedPaths) e.danmaku.ownedPaths = e.danmaku.ownedPaths.filter(
               (p) => p !== xml,
             );
@@ -402,7 +445,7 @@ AniLink.prototype.cleanupWatched = async function (s, episodes, completed = fals
             for (const target of targets) {
               const targetRelative = path.relative(root, path.resolve(target));
               if (!targetRelative || targetRelative.startsWith("..") || path.isAbsolute(targetRelative)) throw Error("弹幕清理文件不在番剧库目录内");
-              try { await fs.unlink(target); } catch (error) { if (error.code !== "ENOENT") throw error; }
+              try { await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)); } catch (error) { if (error.code !== "ENOENT") throw error; }
             }
             if (media.taskTitle && !s.blockedTitles.includes(media.taskTitle)) s.blockedTitles.push(media.taskTitle);
             if (owner) { owner.files = owner.files.filter((file) => file !== media); if (!owner.files.length) delete owner.danmaku; }

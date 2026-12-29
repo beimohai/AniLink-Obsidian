@@ -18,8 +18,21 @@
 
 "use strict";
 const fs = require("fs");
+const deviceSource = fs.readFileSync("v2/device.ts", "utf8");
+const deviceModule = require("esbuild").transformSync(deviceSource,{
+  loader:"ts",format:"cjs",target:"es2022",platform:"browser",
+}).code;
+fs.writeFileSync("src/sync-model.js",deviceSource.slice(0,deviceSource.indexOf("*/")+2)+"\n// Generated from v2/device.ts. Do not edit.\n"+deviceModule);
 const releaseDate = JSON.parse(fs.readFileSync("package.json", "utf8")).releaseDate;
-const core = fs.readFileSync("core.js", "utf8").replace(/\r\n?/g, "\n");
+// Use the same strict domain rules in the legacy bundle and the isolated desktop lab.
+const shared = require("esbuild").transformSync(["v2/shared.ts","v2/clients.ts"].map(name=>fs.readFileSync(name,"utf8")).join("\n"), {
+  loader: "ts", target: "es2022", format: "esm"
+}).code.replace(/export \{[^}]*\};\s*$/, "");
+const core = fs.readFileSync("core.js", "utf8").replace(/\r\n?/g, "\n").replace(
+  /\/\/ BEGIN GENERATED SHARED TS[^]*?\/\/ END GENERATED SHARED TS/,
+  () => "// BEGIN GENERATED SHARED TS — edit v2/shared.ts and v2/clients.ts\n" + shared + "// END GENERATED SHARED TS"
+);
+fs.writeFileSync("core.js", core);
 const icon = fs.readFileSync("assets/branding/anilink-icon-white.svg", "utf8").replace(/\r\n?/g, "\n").replace(/#fff/g, "currentColor");
 const iconBody = '<g transform="scale(0.09765625)">' + icon.replace(/<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '') + '</g>';
 const communityImages = {
@@ -34,7 +47,8 @@ const header = [
   "const communityImages = " + JSON.stringify(communityImages) + ";",
   "",
 ].join("\n");
-const source = header + fs
+const shelf=require("./scripts/shelf-source.cjs");
+const source = header + shelf + "\n" + fs
   .readFileSync("src/main.js", "utf8")
   .replace(/^"use strict";\s*/m, "")
   .replace(

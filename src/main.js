@@ -279,126 +279,7 @@ class Dashboard extends ItemView {
         : "还没有任务。先添加一部想看的番剧。",
     });
   }
-  renderCards(cards) {
-    const top = cards.scrollTop;
-    cards.onscroll = null;
-    cards.empty();
-    const list = this.p.state.shows.filter((s) => {
-      const ready = s.episodes.some(
-        (e) =>
-          !e.watched &&
-          e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-      );
-      return (
-        (this.filter === "all" ||
-          (this.filter === "watch" && s.status === 3) ||
-          (this.filter === "ready" && ready) ||
-          (this.filter === "wish" && s.status === 1) ||
-          (this.filter === "done" && s.status === 2) ||
-          (this.filter === "paused" && [4, 5].includes(s.status))) &&
-        `${s.title} ${s.name}`.toLowerCase().includes(this.query.toLowerCase())
-      );
-    });
-    if (!list.length)
-      cards.createEl("p", {
-        text: "这里还没有番剧。",
-        cls: "al-empty",
-      });
-    const virtual = !Platform.isMobile && list.length > 60 && cards.clientHeight > 0;
-    cards.classList.toggle("al-virtual", virtual);
-    let start = 0, end = list.length, remaining = 0;
-    const spacer = height => {
-      if (height > 0) cards.createDiv("al-card-space").style.setProperty("height", height + "px");
-    };
-    if (virtual) {
-      const win = cards.ownerDocument.defaultView;
-      const css = win.getComputedStyle(cards);
-      const columns = css.gridTemplateColumns.split(" ").length;
-      const gap = parseFloat(css.rowGap) || 0;
-      const stride = (parseFloat(css.getPropertyValue("--al-row-height")) || 141) + gap;
-      const rows = Math.ceil(list.length / columns);
-      const visible = Math.ceil(cards.clientHeight / stride) + 1;
-      const first = scroll => Math.max(0, Math.min(rows-visible, Math.floor(scroll/stride)));
-      const page = scroll => Math.floor(first(scroll)/6);
-      const current = page(top);
-      const from = Math.max(0,current*6-6);
-      const until = Math.min(rows,current*6+visible+12);
-      start = from*columns;
-      end = until*columns;
-      spacer(from*stride-gap);
-      remaining = (rows-until)*stride-gap;
-      let scheduled = false;
-      cards.onscroll = () => {
-        if (scheduled || current === page(cards.scrollTop)) return;
-        scheduled = true;
-        const handler = cards.onscroll;
-        win.requestAnimationFrame(() => {
-          scheduled = false;
-          if (cards.isConnected && cards.onscroll === handler && current !== page(cards.scrollTop))
-            this.renderCards(cards);
-        });
-      };
-    }
-    for (const s of list.slice(start,end)) {
-      const card = cards.createEl("button", {
-        cls: "al-card" + (this.selected === s.id ? " al-selected" : ""),
-      });
-      card.dataset.showId = String(s.id);
-      card.onclick = () => {
-        this.selected = s.id;
-        // On narrow screens the shelf and detail act as a master/detail pair.
-        // CSS decides when this state becomes visible, so desktop behavior is
-        // unchanged while a selected show opens its own mobile page.
-        this.mobilePane = "detail";
-        this.render();
-      };
-      if (s.cover) {
-        const img = card.createEl("img", {
-          attr: {
-            src: s.cover,
-            loading: "lazy",
-            referrerpolicy: "no-referrer",
-          },
-        });
-        img.onerror = async () => {
-          img.onerror = null;
-          try {
-            const cached = await this.p.loadCoverImage(s.cover);
-            if (img.isConnected) img.src = cached;
-          } catch (error) {
-            if (!img.isConnected) return;
-            const placeholder = card.createDiv({ text: "番", cls: "al-cover-placeholder" });
-            img.replaceWith(placeholder);
-            C.record(this.p.state, `${s.title} · 封面加载失败：${error.message}`);
-          }
-        };
-      } else card.createDiv({ text: "番", cls: "al-cover-placeholder" });
-      const meta = card.createDiv();
-      meta.createEl("strong", { text: s.title });
-      const eps = s.episodes.filter((e) => e.type === 0),
-        watched = eps.filter((e) => e.watched).length;
-      meta.createEl("p", {
-        text: `${C.STATUS[s.status]} · ${watched}/${s.total || eps.length || "待定"}集`,
-        cls: "al-muted",
-      });
-      const ready = eps.filter(
-        (e) =>
-          !e.watched &&
-          e.files?.some((f) => f.progress === 1 && f.localExists !== false),
-      ).length;
-      meta.createEl("span", {
-        text: ready
-          ? `${ready} 集待看`
-          : s.subscription.enabled
-            ? "订阅中"
-            : "未启用订阅",
-        cls: ready ? "al-pill" : "al-muted",
-      });
-      if (s.demo) meta.createEl("span", { text: " 演练", cls: "al-muted" });
-    }
-    spacer(remaining);
-    if (virtual) cards.scrollTop = top;
-  }
+  renderCards(cards) { renderShelf.call(this,cards); }
   /** @param {HTMLElement} el @param {AniLinkData.Show} s */
   renderBaseDetail(el, s) {
     const p = this.p;
@@ -451,41 +332,7 @@ class Dashboard extends ItemView {
     if (this.tab === "episodes") {
       // Episode content is rendered by the dedicated progress panel.
     } else if (this.tab === "subscription") {
-      const sub = s.subscription;
-      body.createEl("h3", {
-        text: sub.feed ? (sub.enabled ? "订阅中" : "已暂停") : "未订阅",
-      });
-      body.createEl("p", {
-        text: sub.feed ? "" : "尚未选择字幕组",
-        cls: "al-muted",
-      });
-      body.createEl("p", {
-        text: sub.feed ? sub.sourceGroup || sub.group || "已订阅" : "",
-      });
-      if (sub.feed) {
-        const tags = body.createDiv("al-version-tags");
-        for (const value of [
-          sub.profile?.quality || sub.quality,
-          sub.profile?.language || sub.language,
-          sub.profile?.codec,
-          sub.profile?.subtitle,
-        ].filter((v) => v && v !== "未标注"))
-          tags.createSpan({ text: value });
-      }
-      button(body, sub.feed ? "更换字幕组" : "选择字幕组", () => p.subscriptionModal(s), "mod-cta");
-      if (sub.feed) {
-        button(body, sub.enabled ? "暂停" : "恢复", () =>
-          p.toggleSubscription(s),
-        );
-        button(body, "移除", () =>
-          p.confirm(
-            "移除自动订阅？",
-            "将移除这部番剧的 RSS 和规则，保留已下载文件、观看与评价记录。",
-            () => p.removeSubscriptionWithFeedback(s),
-          ),
-        );
-        button(body, "自定义 RSS", () => p.customRssModal(s));
-      }
+      detailSubscription(body, s, p);
     } else if (this.tab === "danmaku") {
       body.createEl("h3", { text: "B站弹幕" });
       body.createEl("p", {
@@ -563,6 +410,7 @@ class Dashboard extends ItemView {
   }
 }
 class AniLink extends Plugin {
+  loadCoverImage(address) { return loadShelfCover.call(this, address); }
   async onload() {
     const saved = /** @type {Partial<AniLinkData.State> | null} */ (await this.loadData());
     /** @type {AniLinkData.State} */
@@ -626,20 +474,6 @@ class AniLink extends Plugin {
       },
     });
     this.addSettingTab(new Connections(this.app, this));
-    this.registerInterval(
-      window.setInterval(() => {
-        if (
-          this.state.settings.autoRefresh !== false &&
-          Date.now() - (this.lastPoll || 0) >=
-            Math.max(1, Number(this.state.settings.rssRefreshMinutes) || 1) * 60000
-        )
-          this.run(async () => {
-            const online = await this.qb().call("app/version").then(() => true, () => false);
-            if (online) await this.refreshRssSubscriptions();
-            await this.refresh(false);
-          }, true);
-      }, 10000),
-    );
   }
   async open() {
     let leaf = this.app.workspace.getLeavesOfType(VIEW)[0];
@@ -676,11 +510,7 @@ class AniLink extends Plugin {
     }
   }
   persist() {
-    const data = JSON.parse(JSON.stringify(this.state));
-    this.saveChain = this.saveChain
-      .catch(() => {})
-      .then(() => this.saveData(data));
-    return this.saveChain;
+    return saveSnapshot(this);
   }
   qb() {
     const settings = this.state.settings;
@@ -850,51 +680,11 @@ class AniLink extends Plugin {
           });
       }).open();
   }
-  localPlayerName() {
-    const name = String(this.state.settings.playerExe || "").split(/[\\/]/).pop().replace(/\.(exe|app)$/i, "");
-    if (/^dandanplay/i.test(name)) return "弹弹play";
-    if (/^potplayer/i.test(name)) return "PotPlayer";
-    if (/^vlc$/i.test(name)) return "VLC";
-    if (/^mpv$/i.test(name)) return "mpv";
-    return name || "播放器";
-  }
-  async play(s, e, f, showOpenedNotice = true, danmakuPath) {
-    if (s.demo) {
-      new Notice("这是演练文件，不会启动真实播放器");
-      return;
-    }
-    await fs.access(f.path);
-    const exe = this.state.settings.playerExe;
-    if (!exe || !path.isAbsolute(exe))
-      throw Error("请先在连接设置中填写播放器可执行文件的绝对路径");
-    await fs.access(exe);
-    let argument = f.path;
-    if (process.platform === "win32" && this.localPlayerName() === "弹弹play") {
-      const files = [f.path];
-      if (danmakuPath) files.push(danmakuPath);
-      try {
-        const subtitle = await this.preferredDandanSubtitle(f.path, exe);
-        if (subtitle) files.push(subtitle);
-      } catch (error) { C.record(this.state, "自动选择字幕失败：" + error.message); }
-      if (files.length > 1) argument = "ddplay:" + encodeURIComponent(files.join("|"));
-    }
-    await new Promise((resolve, reject) => {
-      const macApplication = process.platform === "darwin" && exe.endsWith(".app");
-      const child = spawn(macApplication ? "open" : exe, macApplication ? ["-a", exe, argument] : [argument], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.once("error", reject);
-      child.once("spawn", () => {
-        child.unref();
-        resolve();
-      });
-    });
-    C.record(this.state, `已交给${this.localPlayerName()}：${s.title} 第 ${e.sort} 集`);
-    await this.persist();
-    if (showOpenedNotice) this.notify("playback", "已打开" + this.localPlayerName());
-  }
+  localPlayerName() { return playerLabel(this.state.settings.playerExe); }
+  play(...args) { return playLocal.apply(this,args); }
+  seasonUrl(now) { return seasonUrl(now); }
+  validateSetting(key,value) { return validateSetting(key,value); }
+  searchPage(...args) { return searchPage(...args); }
   async mappingModal(s) {
     const settings = this.state.settings;
     if (settings.remoteEnabled) {

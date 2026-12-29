@@ -50,6 +50,14 @@ test("desktop remote scanning reconciles missing files without changing local me
   assert.equal(present.localExists, true);
   assert.equal(p.state.shows[0].episodes[0].files.length, 3);
   assert.equal(p.remoteMedia.files.get("/anime/Example - 01.mkv"), "Example - 01.mkv");
+  const last = p.remoteMedia;
+  p.remoteCommand = async () => {
+    p.state.settings.remoteDirectory = "/other";
+    return "[]";
+  };
+  await p.scanRemoteVideos();
+  assert.equal(p.remoteMedia, last);
+  assert.equal(present.localExists, true);
   missing.localExists = true;
   p.remoteCommand = async () => { throw Error("offline"); };
   await assert.rejects(p.scanRemoteVideos(), /offline/);

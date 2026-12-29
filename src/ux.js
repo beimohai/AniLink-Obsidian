@@ -16,7 +16,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-AniLink.prototype.run = function (fn, quiet = false) {
+AniLink.prototype.run = function (fn, quiet = false, progressOnly = false) {
   if (quiet) return this.background("下载刷新", fn);
   const execute = async () => {
     if (this.disposed) return;
@@ -31,7 +31,7 @@ AniLink.prototype.run = function (fn, quiet = false) {
       new Notice(message, 8000);
     } finally {
       this.busy = false;
-      this.redraw();
+      this.redraw(progressOnly && !!this.incrementalProgress);
     }
   };
   this.foregroundChain = (this.foregroundChain || Promise.resolve()).then(
@@ -185,22 +185,6 @@ Dashboard.prototype.renderSubscriptionStrip = function (el, s) {
     button(row, s.subscription?.feed ? "更换字幕组" : "选择字幕组", () => this.p.subscriptionModal(s));
   }
 };
-const quarterCards = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (el) {
-  const original = this.p.state.shows;
-  if (this.seasonFilter)
-    this.p.state.shows = original.filter(
-      (s) =>
-        s.date &&
-        `${s.date.slice(0, 4)}-${Math.ceil(Number(s.date.slice(5, 7)) / 3)}` ===
-          this.seasonFilter,
-    );
-  try {
-    quarterCards.call(this, el);
-  } finally {
-    this.p.state.shows = original;
-  }
-};
 Dashboard.prototype.renderQuarterControls = function () {
   const nav = this.contentEl.querySelector(".al-nav");
   if (!nav) return;
@@ -299,9 +283,7 @@ Dashboard.prototype.renderFlatWorkspace = function (el, s) {
   const trend = body.createDiv("al-work-section al-section-trend"),
     bar = trend.createDiv("al-actions");
   bar.createEl("h3", { text: "番剧信息" });
-  button(bar, "打开网页", () =>
-    this.p.openWebsite(`https://netaba.re/subject/${s.id}`),
-  );
+  bar.createEl("button", { text: "打开网页" });
   this.trendGuest = null;
 };
 const removalConfirm = AniLink.prototype.confirm;
@@ -388,7 +370,7 @@ AniLink.prototype.scanLocalVideos = async function (shows = this.state.shows) {
       visited.add(folder);
       let entries;
       try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
+        entries = this.mediaOperation ? await this.mediaOperation("entries", dir) : await fs.readdir(dir, { withFileTypes: true });
       } catch {
         return;
       }
@@ -607,24 +589,10 @@ Dashboard.prototype.renderStableWorkspace = function (el, s) {
     this.trendSubject === s.id &&
     this.trendGuest?.isConnected
   ) {
-    const temp = el.ownerDocument.createElement("div");
-    this.renderingSections = true;
-    try {
-      this.renderWatchSection(temp, s);
-    } finally {
-      this.renderingSections = false;
-    }
-    el.querySelector(".al-detail-head").replaceWith(
-      temp.querySelector(".al-detail-head"),
-    );
-    for (const child of [...body.children]) if (child !== trend) child.remove();
-    for (const child of [...temp.querySelector(".al-flat-workspace").children])
-      if (!child.classList.contains("al-section-trend"))
-        body.insertBefore(child, trend);
-  } else {
-    el.empty();
-    this.renderWatchSection(el, s);
+    if(renderSections(this,el,s))return;
   }
+  el.empty();
+  this.renderWatchSection(el, s);
   this.alignWorkspace?.();
   this.fitInformation?.();
 };
@@ -702,6 +670,15 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
   let active =
     this.informationActive || this.p.state.settings.informationPage || "none";
   let navigation = 0;
+  let lastPage = active === "none" ? this.lastInformationPage || "bangumi" : active;
+  let lookup;
+  const resolvePage = (page) => {
+    if (page.url) return Promise.resolve(page.url);
+    lookup ||= this.p.resolveFanku(s)
+      .catch(() => "https://fankuhub.com/anime?q=" + encodeURIComponent(s.title))
+      .then((url) => (page.url = url));
+    return lookup;
+  };
   const updateTabs = () => {
     for (const b of tabs.children) {
       b.classList.toggle("al-active", b.dataset.page === active);
@@ -720,6 +697,7 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
       updateTabs();
       return;
     }
+    this.lastInformationPage = lastPage = key;
     const page = pages[key];
     if (Platform.isMobile) {
       panel.addClass("al-mobile-information");
@@ -728,14 +706,7 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
       updateTabs();
       return;
     }
-    if (!page.url) {
-      try {
-        page.url = await this.p.resolveFanku(s);
-      } catch {
-        page.url =
-          "https://fankuhub.com/anime?q=" + encodeURIComponent(s.title);
-      }
-    }
+    if (!page.url) await resolvePage(page);
     if (!panel.isConnected || revision !== navigation) return;
     if (page.failed && page.guest) {
       page.dispose?.();
@@ -783,11 +754,27 @@ Dashboard.prototype.renderInformationPanel = function (el, s) {
     );
     b.dataset.page = key;
   }
-  opener.onclick = () => this.p.run(async () => {
-    const page = pages[active === "none" ? "bangumi" : active];
-    const url = page.url || await this.p.resolveFanku(s);
-    await this.p.openWebsite(url);
-  });
+  opener.onclick = async () => {
+    if (opener.disabled) return;
+    opener.disabled = true;
+    const revision = navigation;
+    let timer;
+    try {
+      const page = pages[lastPage];
+      const url = page.url || await Promise.race([
+        resolvePage(page),
+        new Promise((resolve) => {
+          timer = window.setTimeout(() => resolve("https://fankuhub.com/anime?q=" + encodeURIComponent(s.title)), 6000);
+        }),
+      ]);
+      if (opener.isConnected && revision === navigation) await this.p.openWebsite(url);
+    } catch (error) {
+      new Notice(error.message);
+    } finally {
+      window.clearTimeout(timer);
+      opener.disabled = false;
+    }
+  };
   bar.insertBefore(opener, wrap);
   opener.addClass("al-link");
   const empty = viewport.createEl("p", {
@@ -834,19 +821,6 @@ Dashboard.prototype.renderInlineSubscription = function (el, show) {
     line.append(group, state);
   }
 };
-const relocatedCardStatus = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  relocatedCardStatus.call(this, cards);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const status = card.querySelector("div > span.al-muted");
-    const summary = card.querySelector("div > p.al-muted");
-    if (status && summary) {
-      status.textContent = status.textContent.replace("未启用订阅", "未订阅");
-      summary.appendChild(status);
-      summary.addClass("al-card-summary");
-    }
-  }
-};
 AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
   const files = (episode.files || []).filter(
     (f) => f.progress === 1 && f.localExists !== false,
@@ -873,7 +847,7 @@ AniLink.prototype.deleteEpisodeFiles = function (show, episode) {
           }
           if (file.remotePath) await this.deleteRemoteMedia(file);
           for (const target of [file.path, ...await pairedDanmakuPaths(file)].filter(Boolean))
-            await fs.unlink(target).catch((err) => {
+            await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)).catch((err) => {
               if (err.code !== "ENOENT") throw err;
             });
           if (file.taskTitle && !show.blockedTitles.includes(file.taskTitle))
@@ -925,51 +899,6 @@ AniLink.prototype.logsModal = function () {
     }
   }).open();
 };
-const finalCards = Dashboard.prototype.renderCards;
-Dashboard.prototype.renderCards = function (cards) {
-  finalCards.call(this, cards);
-  this.contentEl.classList.toggle("al-hide-original", this.p.state.settings.showOriginalName === false);
-  for (const card of cards.querySelectorAll(".al-card")) {
-    const show = this.p.state.shows.find(
-      (s) => String(s.id) === card.dataset.showId,
-    );
-    const meta = card.querySelector(":scope > div:not(.al-cover-placeholder)");
-    if (!show || !meta) continue;
-    const episodes = show.episodes.filter((e) => e.type === 0);
-    const watched = episodes.filter((e) => e.watched).length;
-    const update = shelfUpdate(show, C.japanBroadcastDate());
-    const date = C.formatDate(update.date, this.p.state.settings.dateFormat);
-    const dateLabel = date ? date + " " + update.label : "";
-    meta.empty();
-    meta.createEl("strong", { text: show.title });
-    if (this.p.state.settings.showOriginalName !== false && show.name && show.name !== show.title)
-      meta.createEl("p", { text: show.name, cls: "al-original-name" });
-    const summary = meta.createEl("p", {
-      text: `${C.STATUS[show.status]} · ${watched}/${show.total || episodes.length || "待定"}集`,
-      cls: "al-card-summary",
-    });
-    if (dateLabel)
-      summary.createSpan({
-        text: " · " + dateLabel,
-        cls: "al-update-date",
-      });
-    meta.createEl("p", {
-      text: show.subscription.feed
-        ? show.subscription.enabled
-          ? "订阅中"
-          : "已暂停"
-        : "未订阅",
-      cls: "al-subscription-caption",
-    });
-    meta.createEl("progress", {
-      attr: {
-        value: String(watched),
-        max: String(show.total || episodes.length || 1),
-        "aria-label": "观看进度",
-      },
-    });
-  }
-};
 Dashboard.prototype.bindRefreshAction = function () {
   const bar = this.contentEl.querySelector(".al-top>.al-actions");
   const refresh = [...bar.children].find(
@@ -979,14 +908,7 @@ Dashboard.prototype.bindRefreshAction = function () {
     refresh.textContent = "刷新";
     refresh.onclick = () => this.p.refreshAndReopen();
   }
-  button(bar, "新番表", () => {
-    const now = new Date();
-    const month = String(Math.floor(now.getMonth() / 3) * 3 + 1).padStart(
-      2,
-      "0",
-    );
-    this.p.openWebsite(`https://yuc.wiki/${now.getFullYear()}${month}/`);
-  });
+  button(bar, "新番表", () => this.p.openWebsite(seasonUrl()));
 };
 Dashboard.prototype.renderSubscriptionToggle = function (el, show) {
   this.renderInlineSubscription(el, show);
@@ -1353,7 +1275,7 @@ AniLink.prototype.prepareUploaderDanmaku = async function (
     const old = new DOMParser().parseFromString(existing, "text/xml");
     if (old.querySelector("parsererror")) throw Error("已有弹幕 XML 无法解析，已保留原文件");
     const alignments = new Map(sources.map(({ cid, calibration }) => [String(cid), (time) => time + calibration.offsetSeconds]));
-    for (const node of mergeDanmakuNodes(freshNodes.values(), old.querySelectorAll("d"), alignments)) {
+    for (const node of (this.retainedDanmaku ? await this.retainedDanmaku(existing, freshNodes.values(), old.querySelectorAll("d"), alignments, mergeDanmakuNodes) : mergeDanmakuNodes(freshNodes.values(), old.querySelectorAll("d"), alignments))) {
       const identity = node.getAttribute("anilink-key") || node.getAttribute("p") + "|" + node.textContent;
       comments.set(identity, new XMLSerializer().serializeToString(node));
     }
@@ -1409,7 +1331,7 @@ AniLink.prototype.play = async function (show, episode, file, onPrepared) {
       this.danmakuResetPaths?.delete(target);
     }
     if (!prepared && changed && file.danmakuPath === target && target.endsWith(".anilink.xml")) {
-      await fs.unlink(target).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
+      await (this.mediaOperation ? this.mediaOperation("unlink", target) : fs.unlink(target)).catch((error) => { if (error.code !== "ENOENT") C.record(this.state, error.message); });
       delete file.danmakuPath;
       delete file.danmakuOptions;
     }
