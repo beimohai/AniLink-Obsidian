@@ -353,19 +353,62 @@ AniLink.prototype.mikanDocument = async function (url) {
   return new DOMParser().parseFromString(r.text, "text/html");
 };
 AniLink.prototype.findSources = async function (s, query) {
-  const doc = await this.mikanDocument(
+  const base = "https://mikanani.me";
+   const api = async path => JSON.parse((await this.http.request(base + "/api/v1/" + path)).text);
+   const candidates = new Set();
+   const searched = new Map();
+   const exact = [s.title, s.name, s.name_cn].some(name => name && name.trim() === query.trim());
+   if (this.http?.request) {
+     try {
+       const result = await api("search?q=" + encodeURIComponent(query));
+       for (const item of result.items) {
+         if (Number.isSafeInteger(item.bangumiId) && item.bangumiId > 0) {
+           candidates.add(String(item.bangumiId));
+           continue;
+         }
+         if (!exact || item.bangumiId !== 0 || query.trim().length < 2) continue;
+         const title = String(item.title || "").normalize("NFKC");
+         const name = title.match(/^\s*[\[【]([^\]】]{2,48})[\]】]/u)?.[1]?.trim();
+         if (!name || !/^[\p{L}\p{N} ._&+-]+$/u.test(name) || /^(?:\d+p|合集|搬运|整理搬运|新番)$/i.test(name)) continue;
+         const labels = [...title.matchAll(/[\[【]([^\]】]+)[\]】]/gu)].slice(1);
+         const leading = title.replace(/^\s*[\[【][^\]】]+[\]】]/u, "").split(" / ")[0].trim();
+        if (leading !== query.trim().normalize("NFKC") && !labels.some(m => m[1].split("/").some(t => t.trim() === query.trim().normalize("NFKC")))) continue;
+         searched.set(name, { id: "search-" + name, name, searchOnly: true,
+           feed: base + "/RSS/Search?searchstr=" + encodeURIComponent(query.trim() + " " + name) });
+       }
+     } catch { /* Old mirrors may only serve HTML. */ }
+   }
+   const matches = [];
+   const pending = [];
+   for (const id of [...candidates].slice(0,16)) {
+     try {
+       const info = await api("bangumi/" + id);
+       if (String(info.id) !== id || !info.bangumiUrl) { pending.push(id); continue; }
+       const link = new URL(info.bangumiUrl);
+       if (!["bgm.tv","bangumi.tv","chii.in"].includes(link.hostname) ||
+           link.pathname.replace(/\/$/, "") !== "/subject/" + s.id) continue;
+       const groups = new Map();
+       for (const group of info.subtitleGroups || []) {
+         if (!Number.isSafeInteger(group.id) || group.id <= 0 || !group.name) continue;
+         groups.set(group.id, { id: String(group.id), name: group.name,
+           feed: base + "/RSS/Bangumi?bangumiId=" + id + "&subgroupid=" + group.id });
+       }
+       if (groups.size) return [{ id, groups: [...groups.values()] }];
+       pending.push(id);
+     } catch { pending.push(id); }
+   }
+   const fallback = () => [{ id: "search", groups: [...searched.values()] }];
+   if (!candidates.size && searched.size) return fallback();
+   const doc = await this.mikanDocument(
     "https://mikanani.me/Home/Search?searchstr=" + encodeURIComponent(query),
   );
   const ids = [
-    ...new Set(
-      [...doc.querySelectorAll("a[href]")]
+    ...new Set([...pending, ...[...doc.querySelectorAll("a[href]")]
         .map(
           (a) => a.getAttribute("href").match(/^\/Home\/Bangumi\/(\d+)/)?.[1],
         )
-        .filter(Boolean),
-    ),
+        .filter(Boolean).filter(id => !candidates.has(id))]),
   ].slice(0, 16);
-  const matches = [];
   let failure;
   for (const id of ids) {
     let page;
@@ -403,6 +446,7 @@ AniLink.prototype.findSources = async function (s, query) {
     }
     matches.push({ id, groups });
   }
+  if (!matches.some(match => match.groups.length) && searched.size) return fallback();
   if (!matches.some((match) => match.groups.length) && failure)
     throw Error("蜜柑条目核验失败：" + failure.message);
   return matches;
@@ -527,7 +571,7 @@ AniLink.prototype.subscriptionModal = function (s) {
         ranked.sort((a, b) => b.number - a.number || a.date - b.date);
         for (const { group, articles: cachedArticles, number, date, label } of ranked) {
             const row = output.createDiv("al-result al-group-row");
-            row.createEl("strong", { text: group.name });
+            row.createEl("strong", { text: group.name + (group.searchOnly ? " · 搜索源" : "") });
             row.createSpan({
               cls: "al-group-episode",
               text: number && single ? label : number ? `第 ${number} 集` : "—",
@@ -643,7 +687,7 @@ AniLink.prototype.subscriptionModal = function (s) {
                           const sub = {
                             ...s.subscription,
                             feed: group.feed,
-                            verifiedSubject: s.id,
+                            verifiedSubject: group.searchOnly ? undefined : s.id,
                             specialTitles: single ? undefined : targets.filter(t => t.label.startsWith("SP ")).map(t => t.title),
                             singleTargets: single || specialOnly ? targets.map(({ title, id }) => ({ title, id })) : undefined,
                             singleTitles: single || specialOnly ? profile.rows.map(row => row.title) : undefined,
