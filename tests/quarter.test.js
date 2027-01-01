@@ -973,6 +973,49 @@ test("season episode codes take priority over a hyphenated number in the show ti
   assert.equal(C.resolveEpisode(show, single, null).id, 8);
 });
 
+test("a scan discards stale file lists and rechecks completion after saving", async (t) => {
+  const path = require("node:path");
+  const root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "anilink-scan-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "opaque.mkv"), "video");
+  for (const change of ["feed", "client", "moving", "checkingUP", "category", "disabled", "removed", "session", "stable"]) {
+    const h = harness(), p = plugin(h.http), show = fixture();
+    p.state.settings.clearCompletedTasks = true;
+    p.state.shows = [show];
+    const hash = "e".repeat(40), episode = show.episodes[2];
+    const task = { hash, category: C.feedPath(show), save_path: root, progress: 1,
+      state: "uploading", tags: C.episodeDownloadTag(show.id, episode.id) };
+    h.state.tasks.push(task);
+    const client = p.qb();
+    let deletes = 0;
+    const transport = p.http.transport;
+    p.http.transport = async (request) => {
+      if (change === "session" && request.url.endsWith("/torrents/delete") && ++deletes === 1)
+        return { status: 403, text: "expired", headers: {} };
+      return transport(request);
+    };
+    client.files = async () => {
+      if (change === "feed") show.subscription.feed = "https://example.test/new";
+      if (change === "client") p.state.settings.qbUser = "changed";
+      return [{ index: 3, name: "opaque.mkv", size: 5, progress: 1 }];
+    };
+    p.persist = async () => {
+      if (change === "category") task.category = "other";
+      if (change === "disabled") p.state.settings.clearCompletedTasks = false;
+      if (change === "removed") episode.files = [];
+      if (change === "moving" || change === "checkingUP") task.state = change;
+    };
+    await p.syncDownloadFiles();
+    if (change === "session") assert.equal(deletes, 1);
+    assert.equal(h.state.tasks.length, change === "stable" ? 0 : 1, change);
+    if (["feed", "client", "removed"].includes(change)) assert.equal(episode.files.length, 0, change);
+    else {
+      assert.equal(episode.files[0].index, 3, change);
+      assert.equal(episode.files[0].localOnly, change === "stable", change);
+    }
+  }
+});
+
 test("download association uses the episode tag and RSS hash before cleaning completed tasks", async (t) => {
   const h = harness(), p = plugin(h.http), show = fixture();
   const os = require("node:os"), path = require("node:path");
@@ -986,7 +1029,7 @@ test("download association uses the episode tag and RSS hash before cleaning com
   const titleOnly = "b".repeat(40);
   const rssWithoutId = "c".repeat(40);
   const samples = [
-    { hash: "manual", file: "Unnumbered.mkv", tags: C.episodeDownloadTag(show.id, show.episodes[2].id) },
+    { hash: "d".repeat(40), file: "Unnumbered.mkv", tags: C.episodeDownloadTag(show.id, show.episodes[2].id) },
     { hash: rssHash, file: "Renamed - 02.mkv" },
     { hash: titleOnly, file: "Fixture - 01.mkv" },
     { hash: rssWithoutId, file: "Arbitrarily renamed.mkv" },
@@ -1069,6 +1112,16 @@ test("single-episode releases bind both torrent variants by index while packs st
   ]);
   assert.deepEqual(Array.from(show.unmatched, (file) => file.hash), [pack, pack]);
   assert.deepEqual(h.state.tasks.map((task) => task.hash), [pack]);
+});
+
+test("changing downloader during reservation never forwards the old session to another server", async () => {
+  const h = harness(), p = plugin(h.http), show = fixture();
+  p.state.shows = [show];
+  p.showFolder = async () => require("node:os").tmpdir();
+  p.reserveRelease = async () => { p.state.settings.qbUrl = "http://localhost:49999"; };
+  await p.downloadRelease(show, { title: "Opaque", url: "magnet:?xt=urn:btih:" + "a".repeat(40) }, true, 104);
+  assert.equal(p.state.settings.qbUrl, "http://localhost:49999");
+  assert.ok(!h.state.requests.some(req => req.url.endsWith("/torrents/add")));
 });
 
 test("manual download sends the episode already selected by the caller as a qBittorrent tag", async () => {

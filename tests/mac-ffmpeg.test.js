@@ -10,15 +10,17 @@ const code = transformSync(fs.readFileSync("src/mac-ffmpeg.ts", "utf8"), {
 }).code;
 
 function mockMac(arch, installed, timeout = false) {
-  let downloads = 0;
+  let downloads = 0, executable = true, denied = false;
   const probes = [];
   const execFile = () => {};
   execFile[promisify.custom] = async (file) => {
     probes.push(file);
+    if (!executable) throw Error("EACCES");
     return { stdout: "ffmpeg version 7" };
   };
   const unavailable = async () => {
-    throw Error("ENOENT");
+    const code = denied ? "EACCES" : "ENOENT";
+    throw Object.assign(Error(code), { code });
   };
   const mocks = {
     "node:path": require("node:path").posix,
@@ -26,7 +28,7 @@ function mockMac(arch, installed, timeout = false) {
     "node:os": { homedir: () => "/Users/test" },
     "node:fs/promises": {
       stat: async (file) =>
-        file === installed ? { isFile: () => true, mtimeMs: 1 } : unavailable(),
+        file === installed ? { isFile: () => true, mtimeMs: 1, mode: executable ? 0o755 : 0o644 } : unavailable(),
       readFile: unavailable,
       mkdir: async () => {},
       unlink: unavailable,
@@ -51,6 +53,8 @@ function mockMac(arch, installed, timeout = false) {
   return {
     tool: new module.exports.MacFFmpeg("AniLink"),
     probes,
+    setExecutable(value) { executable = value; },
+    setDenied(value) { denied = value; },
     downloads: () => downloads,
   };
 }
@@ -80,6 +84,30 @@ for (const [arch, file] of [
     },
   );
 }
+
+test("FFmpeg invalidates a chmod-only change and recovers a working installation during backoff", async () => {
+  const file = "/opt/homebrew/bin/ffmpeg";
+  const m = mockMac("arm64", file);
+  assert.equal(await m.tool.resolve(), file);
+  m.setExecutable(false);
+  m.setDenied(true);
+  await assert.rejects(m.tool.resolve(), { code: "EACCES" });
+  await assert.rejects(m.tool.resolve(), /暂不可用/);
+  m.setExecutable(true);
+  assert.equal(await m.tool.resolve(), file);
+  assert.equal(m.downloads(), 0);
+});
+
+test("unreadable FFmpeg cache pauses automatic downloads and permits a manual retry", async () => {
+  const m = mockMac("x64");
+  m.setDenied(true);
+  await assert.rejects(m.tool.resolve(), { code: "EACCES" });
+  assert.equal(m.downloads(), 0);
+  m.setDenied(false);
+  await assert.rejects(m.tool.resolve(), /暂不可用/);
+  await assert.rejects(m.tool.resolve(true), /校验失败/);
+  assert.equal(m.downloads(), 1);
+});
 
 test("FFmpeg timeout releases the pending promise, backs off and permits explicit retry", async () => {
   const m = mockMac("arm64", undefined, true);

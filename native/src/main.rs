@@ -135,6 +135,11 @@ enum Input {
     Change(Vec<PathBuf>),
     End,
 }
+// Online roots are canonical paths. A link put in place of a disconnected
+// directory must not authorize a scan or a new set of file bindings.
+fn online(root: &Path) -> bool {
+    root.is_dir() && root.canonicalize().is_ok_and(|path| path == root)
+}
 fn delta(db: &mut Connection, root: &Path, changed: &std::collections::HashSet<PathBuf>) -> R<()> {
     let tx = db.transaction()?;
     tx.execute_batch("DELETE FROM seen")?;
@@ -166,7 +171,7 @@ fn delta(db: &mut Connection, root: &Path, changed: &std::collections::HashSet<P
         "INSERT OR IGNORE INTO files(path,size,stamp) SELECT * FROM seen",
         [],
     )?;
-    if !root.is_dir() {
+    if !online(root) {
         return Err("media root offline".into());
     }
     tx.commit()?;
@@ -182,6 +187,9 @@ fn refresh(db: &mut Connection, root: &Path) -> R<Value> {
         [],
     )?;
     let count: i64 = tx.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+    if !online(root) {
+        return Err("media root offline".into());
+    }
     tx.commit()?;
     Ok(json!({"count":count,"added":added,"removed":removed}))
 }
@@ -404,7 +412,7 @@ fn handle(db: &mut Connection, cwd: &Path, root: &Path, offline: bool, q: Value)
             Ok(json!({
                 "revision": rev,
                 "rootId": storage::root_id(root),
-                "mediaRoot": root.to_string_lossy().trim_start_matches(r"\\?\"),
+                "mediaRoot": storage::external_path(&root.to_string_lossy()),
                 "offline": offline,
                 "rows": rows
             }))
@@ -434,6 +442,9 @@ fn handle(db: &mut Connection, cwd: &Path, root: &Path, offline: bool, q: Value)
         "xml" | "feed" => xml(&q),
         "retainComments" => retain_comments(&q),
         "merge" => merge(&q),
+        "bind" | "verifyTask" | "align" if offline => {
+            Err("configured media root is offline".into())
+        }
         "bind" => torrent::bind(db, root, &q),
         "verifyTask" => {
             plan(db, root, &q)?;
@@ -547,14 +558,14 @@ fn main() -> R<()> {
     loop {
         let now = Instant::now();
         if now >= deadline && !first_scan {
-            if !root.is_dir() {
+            if !online(&root) {
                 root_state.offline = true;
                 changes.clear();
             }
             if root_state.offline
                 && let Ok(rechecked) = storage::resolve_media_root(&base)
                 && !rechecked.offline
-                && rechecked.path == root
+                && storage::root_id(&rechecked.path) == storage::root_id(&root)
             {
                 if let Some(prev) = watched_root.take() {
                     let _ = watcher.unwatch(&prev);
@@ -673,26 +684,23 @@ fn main() -> R<()> {
         if req["op"] == "rebindRoot" {
             let response = match storage::resolve_media_root(&base) {
                 Ok(next) => {
+                    changes.clear();
                     if let Some(prev) = watched_root.take() {
                         let _ = watcher.unwatch(&prev);
                     }
-                    if !next.offline {
-                        if let Err(e) = watcher.watch(&next.path, notify::RecursiveMode::Recursive)
-                        {
-                            json!({"id":id,"error":e.to_string(),"code":"EIO"})
-                        } else {
-                            watched_root = Some(next.path.clone());
-                            root = next.path.clone();
-                            root_state = next;
-                            next_full = Instant::now();
-                            match storage::roots_info(&base, &root, root_state.offline) {
-                                Ok(v) => json!({"id":id,"value":v}),
-                                Err(e) => json!({"id":id,"error":e.to_string(),"code":"EIO"}),
-                            }
-                        }
+                    root = next.path.clone();
+                    root_state = next;
+                    if !root_state.offline
+                        && let Err(e) = watcher.watch(&root, notify::RecursiveMode::Recursive)
+                    {
+                        root_state.offline = true;
+                        json!({"id":id,"error":e.to_string(),"code":"EIO"})
                     } else {
-                        root = next.path.clone();
-                        root_state = next;
+                        if !root_state.offline {
+                            watched_root = Some(root.clone());
+                            deadline = Instant::now();
+                            next_full = deadline;
+                        }
                         match storage::roots_info(&base, &root, root_state.offline) {
                             Ok(v) => json!({"id":id,"value":v}),
                             Err(e) => json!({"id":id,"error":e.to_string(),"code":"EIO"}),
@@ -706,8 +714,8 @@ fn main() -> R<()> {
         }
         if matches!(
             req["op"].as_str(),
-            Some("scan" | "roots" | "bindingsSince" | "media")
-        ) && !root.is_dir()
+            Some("scan" | "roots" | "bindingsSince" | "media" | "bind" | "verifyTask" | "align")
+        ) && !online(&root)
         {
             root_state.offline = true;
             changes.clear();
@@ -734,7 +742,9 @@ fn removed_directory_keeps_similar_names() -> R<()> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT,episode INTEGER,hash TEXT,idx INTEGER);
  CREATE TEMP TABLE seen(path TEXT PRIMARY KEY,size INTEGER,stamp TEXT);")?;
-    let root = std::env::temp_dir().join(format!("anilink-missing-{}", std::process::id()));
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("anilink-missing-{}", std::process::id()));
     assert!(!root.exists());
     for name in ["show", "show2", "show-extra", "show_2", "show.2"] {
         db.execute(

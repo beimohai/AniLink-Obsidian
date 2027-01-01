@@ -140,7 +140,7 @@ pub fn launch() -> R<()> {
         if let Some(ref prof) = profile {
             cmd.arg(format!(
                 "--profile={}",
-                prof.to_string_lossy().trim_start_matches(r"\\?\")
+                storage::external_path(&prof.to_string_lossy())
             ));
         }
         cmd.args(["--no-splash", &format!("--webui-port={port}")])

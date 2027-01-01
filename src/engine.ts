@@ -306,6 +306,10 @@ class Worker {
       throw new EngineInstallRequired(
         `缺少当前平台 (${process.platform}-${process.arch}) 的原生引擎文件: ${exe}`,
       );
+    if (binaryDigest(exe) !== hash)
+      throw new EngineInstallRequired(
+        `引擎与插件版本不匹配 (${process.platform}-${process.arch})，请重新安装对应平台的完整包`,
+      );
     if (process.platform !== "win32") {
       try {
         const mode = statSync(exe).mode;
@@ -314,10 +318,6 @@ class Worker {
         throw Error("原生引擎缺少可执行权限且无法修复: " + String(e));
       }
     }
-    if (binaryDigest(exe) !== hash)
-      throw new EngineInstallRequired(
-        `引擎与插件版本不匹配 (${process.platform}-${process.arch})，请重新安装对应平台的完整包`,
-      );
     this.child = spawn(exe, shelfFirst ? ["--shelf-first"] : [], {
       cwd: dir,
       env: env ? { ...process.env, ...env } : process.env,

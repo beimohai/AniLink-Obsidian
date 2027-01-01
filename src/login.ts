@@ -87,8 +87,9 @@ export function planLogin(
   platform = process.platform,
 ): LoginPlan {
   const isProd = channel === "prod";
-  const eq = (a: string, b: string) =>
-    resolve(a).toLowerCase() === resolve(b).toLowerCase();
+  const eq = (a: string, b: string) => platform === "win32"
+    ? resolve(a).toLowerCase() === resolve(b).toLowerCase()
+    : resolve(a) === resolve(b);
   let qbUrl: URL;
   try {
     qbUrl = new URL(s.qbUrl || "");
@@ -181,6 +182,35 @@ function ownsLaunchAgent(file: string, label: string, cwd: string) {
         (argv[0] === "--lab-login" && argv.length === 3))) return false;
   return text === renderLaunchAgentPlist(label, { target, cwd, argv, args: "", description: "" });
 }
+function ownsDesktopEntry(file: string, cwd: string) {
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+  const lines = readFileSync(file, "utf8").split(/\r?\n/);
+  const field = (key: string) => {
+    const rows = lines.filter(line => line.startsWith(key + "="));
+    return rows.length === 1 ? rows[0].slice(key.length + 1) : undefined;
+  };
+  const command = field("Exec");
+  const target = desktopExecArg(join(cwd, "anilink-engine"));
+  return lines[0] === "[Desktop Entry]" && field("Type") === "Application" &&
+    field("Path") === cwd && field("X-AniLink-Vault") === cwd &&
+    !!command && ["--login", "--lab-login"].some(flag =>
+      command.startsWith(target + " " + flag + " "));
+}
+function ownsShortcut(file: string, cwd: string) {
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+  try {
+    const link = require("electron").shell.readShortcutLink(file);
+    const target = resolve(link.target).toLowerCase();
+    if (target === join(cwd, "anilink-engine.exe").toLowerCase())
+      return !!link.cwd && resolve(link.cwd).toLowerCase() === cwd.toLowerCase() &&
+        /^--(?:lab-)?login /.test(link.args);
+    const script = /^-NoProfile -WindowStyle Hidden -File "([^"]+)" -Once$/i.exec(link.args);
+    return target.endsWith("\\powershell.exe") && !!script &&
+      resolve(script[1]).toLowerCase() === join(cwd, "download-scheduler.ps1").toLowerCase();
+  } catch {
+    return false;
+  }
+}
 export function isLoginConfigured(
   dir: string,
   channel = typeof ANILINK_CHANNEL === "string" ? ANILINK_CHANNEL : "lab",
@@ -204,12 +234,7 @@ export function isLoginConfigured(
       "autostart",
       `${channel === "prod" ? "anilink" : "anilink-lab"}-downloads.desktop`,
     );
-    if (!existsSync(desktopPath)) return false;
-    const existing = readFileSync(desktopPath, "utf8");
-    const owner =
-      existing.match(/^X-AniLink-Vault=(.+)$/m)?.[1] ||
-      existing.match(/^Path=(.+)$/m)?.[1];
-    return !owner || resolve(owner.trim()) === resolvedDir;
+    return ownsDesktopEntry(desktopPath, resolvedDir);
   }
   if (platform === "win32" && process.env.APPDATA) {
     const prefix = channel === "prod" ? "AniLink" : "AniLinkLab";
@@ -222,7 +247,7 @@ export function isLoginConfigured(
       "Startup",
       prefix + "-downloads.lnk",
     );
-    return existsSync(file);
+    return ownsShortcut(file, resolvedDir);
   }
   return false;
 }
@@ -281,12 +306,8 @@ export function configureLogin(
       autostartDir,
       `${channel === "prod" ? "anilink" : "anilink-lab"}-downloads.desktop`,
     );
-    if (existsSync(desktopPath)) {
-      const existing = readFileSync(desktopPath, "utf8");
-      const owner =
-        existing.match(/^X-AniLink-Vault=(.+)$/m)?.[1] ||
-        existing.match(/^Path=(.+)$/m)?.[1];
-      if (owner && resolve(owner.trim()) !== resolvedDir)
+    if (lstatSync(desktopPath, { throwIfNoEntry: false })) {
+      if (!ownsDesktopEntry(desktopPath, resolvedDir))
         throw Error("检测到其他仓库或外部登录任务，未改动");
       if (!enabled) {
         unlinkSync(desktopPath);
@@ -314,18 +335,8 @@ export function configureLogin(
     "Startup",
     shortcut,
   );
-  const shell = require("electron").shell;
-  if (existsSync(file)) {
-    const old = shell.readShortcutLink(file);
-    const oldTarget = resolve(old.target || "").toLowerCase();
-    const expectedTarget = resolve(dir, "anilink-engine.exe").toLowerCase();
-    const isLegacyPs =
-      oldTarget.endsWith("\\powershell.exe") &&
-      String(old.args || "").includes("download-scheduler.ps1") &&
-      String(old.args || "")
-        .toLowerCase()
-        .includes(resolvedDir.toLowerCase());
-    if (oldTarget !== expectedTarget && !isLegacyPs)
+  if (lstatSync(file, { throwIfNoEntry: false })) {
+    if (!ownsShortcut(file, resolvedDir))
       throw Error("检测到其他仓库或外部登录任务，未改动");
     if (!enabled) {
       unlinkSync(file);
@@ -337,7 +348,7 @@ export function configureLogin(
   if (!existsSync(s.qbExe) || binaryDigest(plan.target) !== hash)
     throw Error("下载器不存在或引擎版本不匹配");
   if (
-    !shell.writeShortcutLink(
+    !require("electron").shell.writeShortcutLink(
       file,
       existsSync(file) ? "replace" : "create",
       plan,

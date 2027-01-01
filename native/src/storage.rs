@@ -167,14 +167,39 @@ pub fn load_device_settings(cwd: &Path) -> Value {
     Value::Null
 }
 
+// Windows canonicalization can produce both verbatim drive paths and UNC paths.
+// Removing just the prefix from a UNC path would make it relative.
+pub fn external_path(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    if let Some(drive) = path.strip_prefix(r"\\?\")
+        && drive.as_bytes().get(1..3) == Some(b":\\")
+    {
+        return drive.to_owned();
+    }
+    path.to_owned()
+}
+
 pub fn root_id(root: &Path) -> String {
-    let normalized = root
-        .canonicalize()
-        .unwrap_or_else(|_| root.to_path_buf())
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_lowercase();
+    let normalized = external_path(&root.to_string_lossy());
+    #[cfg(windows)]
+    let normalized = normalized.to_lowercase();
     format!("{:x}", Sha1::digest(normalized.as_bytes()))
+}
+
+#[test]
+fn external_paths_keep_absolute_roots() {
+    assert_eq!(
+        external_path(r"\\?\UNC\nas\share\动画"),
+        r"\\nas\share\动画"
+    );
+    assert_eq!(external_path(r"\\?\D:\Anime"), r"D:\Anime");
+    for p in [r"\\nas\share", "/Volumes/Anime", r"\\?\Volume{test}\"] {
+        assert_eq!(external_path(p), p);
+    }
+    #[cfg(not(windows))]
+    assert_ne!(root_id(Path::new("/a")), root_id(Path::new("/A")));
 }
 
 pub fn cache_root(cwd: &Path) -> R<PathBuf> {
@@ -194,15 +219,9 @@ pub fn cache_root(cwd: &Path) -> R<PathBuf> {
 }
 
 pub fn roots_info(cwd: &Path, root: &Path, offline: bool) -> R<Value> {
-    let media_display = root
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_owned();
+    let media_display = external_path(&root.to_string_lossy());
     let cache = cache_root(cwd)?;
-    let cache_display = cache
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_owned();
+    let cache_display = external_path(&cache.to_string_lossy());
     Ok(json!({
         "mediaRoot": media_display,
         "mediaRootId": root_id(root),
@@ -217,17 +236,25 @@ pub struct MediaRootState {
     pub offline: bool,
 }
 
+fn configured_root(path: PathBuf) -> R<MediaRootState> {
+    // A missing volume, foreign path or replacement link is not a new library.
+    let offline = !path.is_absolute()
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_dir() && !entry.is_symlink());
+    Ok(MediaRootState {
+        path: if offline { path } else { path.canonicalize()? },
+        offline,
+    })
+}
+
 pub fn resolve_media_root(cwd: &Path) -> R<MediaRootState> {
     if let Some(custom) = std::env::var_os("ANILINK_MEDIA_ROOT").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(&custom);
         if !p.is_absolute() {
             return Err("invalid media root".into());
         }
-        let offline = !p.is_dir();
-        return Ok(MediaRootState {
-            path: if offline { p } else { p.canonicalize()? },
-            offline,
-        });
+        return configured_root(p);
     }
     if std::env::var("ANILINK_CHANNEL").is_ok_and(|v| v == "prod") {
         let settings = load_device_settings(cwd);
@@ -236,20 +263,7 @@ pub fn resolve_media_root(cwd: &Path) -> R<MediaRootState> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let p = PathBuf::from(root_str);
-            if p.is_absolute() {
-                if p.is_dir() {
-                    return Ok(MediaRootState {
-                        path: p.canonicalize()?,
-                        offline: false,
-                    });
-                }
-                // Configured external drive/directory is currently offline: do NOT silently write videos into plugin media dir.
-                return Ok(MediaRootState {
-                    path: p,
-                    offline: true,
-                });
-            }
+            return configured_root(PathBuf::from(root_str));
         }
     }
     fs::create_dir_all(cwd.join("media"))?;

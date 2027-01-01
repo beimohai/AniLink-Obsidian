@@ -79,6 +79,66 @@ test("only AniLink's own escaped plist is recognized, malformed or linked tasks 
   }
 });
 
+test("Linux autostart requires the exact vault, engine and regular desktop file", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "anilink-xdg-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const login = load("login", { process: { platform: "linux", env: { XDG_CONFIG_HOME: home } } },
+    { "./engine": {} });
+  const dir = path.join(home, "Test Vault");
+  const file = path.join(home, "autostart", "anilink-downloads.desktop");
+  fs.mkdirSync(path.dirname(file));
+  const settings = { qbExe: "/usr/bin/qbittorrent", qbUrl: "http://localhost:49187" };
+  const text = login.renderDesktopEntry(login.planLogin(dir, settings, [], "prod"));
+  const disable = () => login.configureLogin(dir, settings, [], "", false, "prod");
+  for (const foreign of ["[Desktop Entry]\nExec=other\n", text.replace("anilink-engine", "other"),
+    text + "Exec=other\n", text.replace("X-AniLink-Vault=", "Other=")]) {
+    fs.writeFileSync(file, foreign);
+    assert.equal(login.isLoginConfigured(dir, "prod"), false);
+    assert.throws(disable, /未改动/);
+    assert.equal(fs.readFileSync(file, "utf8"), foreign);
+  }
+  fs.writeFileSync(file, text);
+  assert.equal(login.isLoginConfigured(dir, "prod"), true);
+  assert.equal(login.isLoginConfigured(home, "prod"), false);
+  disable();
+  assert.equal(fs.existsSync(file), false);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(file + ".absent", file);
+    assert.throws(disable, /未改动/);
+    assert.ok(fs.lstatSync(file).isSymbolicLink());
+  }
+});
+
+test("Windows shortcuts do not match a sibling vault or a malformed legacy command", () => {
+  const dir = "D:\\Test Vault";
+  let link, removed = 0;
+  const login = load("login", { process: { platform: "win32", env: { APPDATA: "D:\\fixture" } } }, {
+    "./engine": {}, "node:path": path.win32,
+    "node:fs": { lstatSync: () => ({ isFile: () => true }), unlinkSync: () => removed++ },
+    electron: { shell: { readShortcutLink: () => link } },
+  });
+  const disable = () => login.configureLogin(dir, {}, [], "", false, "prod");
+  const own = { target: dir + "\\anilink-engine.exe", cwd: dir, args: '--login "qbittorrent.exe" http://localhost:8080 - -' };
+  for (link of [{ ...own, cwd: dir + " copy" }, { ...own, args: "--other" },
+    { target: "C:\\Windows\\powershell.exe", args: '-NoProfile -WindowStyle Hidden -File "D:\\Test Vault copy\\download-scheduler.ps1" -Once' }]) {
+    assert.equal(login.isLoginConfigured(dir, "prod"), false);
+    assert.throws(disable, /未改动/);
+  }
+  assert.equal(removed, 0);
+  link = own;
+  assert.equal(login.isLoginConfigured(dir.toLowerCase(), "prod"), true);
+  disable();
+  assert.equal(removed, 1);
+});
+
+test("task snapshots reject malformed, duplicate and ambiguous hashes", () => {
+  const { taskIndex } = load("downloads");
+  const task = { hash: "a".repeat(40) };
+  for (const hash of ["all", task.hash.toUpperCase(), "0".repeat(40), task.hash + "|all", null])
+    assert.equal(taskIndex([task, { hash }]), undefined);
+  assert.equal(taskIndex([task, { hash: "b".repeat(64) }]).size, 2);
+});
+
 test("a late task receipt cannot start another feed lookup or bind after subscription replacement", async () => {
   const { identifyDownload } = load("downloads", { allFiles: () => [], torrentTaskHashes: () => [], C });
   const show = { subscription: { feed: "old" }, episodes: [] };

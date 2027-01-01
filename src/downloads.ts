@@ -165,17 +165,54 @@ interface TaskHost {
     hashes: string[],
   ): Promise<{ episode: number; single: boolean } | undefined>;
 }
+export function downloadGuard(host: TaskHost, shows = host.state.shows) {
+  const { settings } = host.state;
+  const { qbUrl, qbUser, qbPassword, remoteRoot, localRoot, downloadRoot } = settings;
+  const sources = new Map(shows.map((show) => [
+    show, { status: show.status, sub: show.subscription, feed: show.subscription?.feed, enabled: show.subscription?.enabled },
+  ]));
+  return (show: Show) => {
+    const source = sources.get(show);
+    return !host.disposed && host.state.settings === settings &&
+      settings.qbUrl === qbUrl && settings.qbUser === qbUser &&
+      settings.qbPassword === qbPassword && settings.remoteRoot === remoteRoot &&
+      settings.localRoot === localRoot && settings.downloadRoot === downloadRoot &&
+      !!source && host.state.shows.includes(show) &&
+      show.status === source.status && show.subscription === source.sub &&
+      show.subscription?.enabled === source.enabled &&
+      show.subscription?.feed === source.feed;
+  };
+}
+export function taskIndex(tasks: Task[]) {
+  if (!Array.isArray(tasks)) return;
+  const index = new Map<string, Task>();
+  for (const task of tasks) {
+    const hash = task?.hash;
+    if (typeof hash !== "string" || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(hash) ||
+        /^0+$/.test(hash) || index.has(hash.toLowerCase())) return;
+    index.set(hash.toLowerCase(), task);
+  }
+  return index;
+}
+export function completedTask(current: Task | undefined, previous?: Task) {
+  return !!current && (!previous || (current.category === previous.category &&
+    current.save_path === previous.save_path && current.tags === previous.tags &&
+    current.completion_on === previous.completion_on)) &&
+    !/checking|moving|allocating/i.test(current.state || "") &&
+    (current.progress === 1 || (current.state === "missingFiles" && (current.completion_on ?? 0) > 0));
+}
 export async function identifyDownload(
   host: TaskHost,
   show: Show,
   task: Task,
   videos: Video[],
   lookup: (url: string) => Promise<Releases>,
+  stillActive: (show: Show) => boolean = () => true,
 ) {
   const sub = show.subscription,
     url = sub.feed;
   const current = () =>
-    !host.disposed &&
+    !host.disposed && stillActive(show) &&
     host.state.shows.includes(show) &&
     show.subscription === sub &&
     sub.feed === url;

@@ -267,7 +267,10 @@ async function run() {
       ...manifest,
       dir: ".obsidian/plugins/anilink",
     });
+    if (process.platform !== "win32") fs.chmodSync(path.join(p1, engineName), 0o644);
     await plugin1.onload();
+    if (process.platform !== "win32")
+      assert.ok(fs.statSync(path.join(p1, engineName)).mode & 0o100);
     await checkIdleOwnership(plugin1);
     assert.equal(plugin1.activeMediaRoot(), fs.realpathSync(plugin1.state.settings.downloadRoot));
     assert.notEqual(plugin1.state.settings.qbUrl, "http://127.0.0.1:49187");
@@ -362,7 +365,10 @@ async function run() {
     };
     const archive = pack("dist");
     fs.writeFileSync(path.join(p2, engineName), "old engine");
+    if (process.platform !== "win32") fs.chmodSync(path.join(p2, engineName), 0o644);
     await assert.rejects(boot(pack(p2)), /SHA-256/);
+    if (process.platform !== "win32")
+      assert.equal(fs.statSync(path.join(p2, engineName)).mode & 0o111, 0);
     assert.equal(fs.readFileSync(path.join(p2, engineName), "utf8"), "old engine");
     await boot(archive);
     await new Promise((resolve) => setTimeout(resolve, 500));
@@ -422,6 +428,17 @@ async function run() {
     await plugin3.rebindMediaRoot();
     assert.equal((await plugin3.engine.call("roots", {})).offline, false);
     fs.renameSync(volume, volume + "-detached");
+    // An unrelated directory linked at the old location is not a remount.
+    const other = path.join(tmp, "unrelated-volume");
+    fs.mkdirSync(other);
+    fs.symlinkSync(other, volume, process.platform === "win32" ? "junction" : "dir");
+    await assert.rejects(plugin3.ensureDownloadFolder(path.join(volume, "show")), /离线/);
+    assert.equal(fs.existsSync(path.join(other, "show")), false);
+    assert.equal((await plugin3.engine.call("scan", {})).offline, true);
+    await plugin3.rebindMediaRoot();
+    assert.equal((await plugin3.engine.call("roots", {})).offline, true);
+    await assert.rejects(plugin3.engine.call("bind", { torrent: "x", paths: [] }), /offline/);
+    fs.unlinkSync(volume);
     const snapshot = await plugin3.engine.call("bindingsSince", { revision: -1 });
     assert.equal(snapshot.offline, true);
     assert.equal(snapshot.rows, null);
@@ -433,7 +450,17 @@ async function run() {
     assert.equal(plugin3.state.shows[0].comment, "classic");
     assert.equal(plugin3.state.shows[0].private, true);
     assert.equal(plugin3.state.settings.qbUrl, "http://127.0.0.1:9090");
+    plugin3.state.settings.downloadRoot = process.platform === "win32" ? "/Volumes/foreign" : "Z:\\foreign";
     await plugin3.persist();
+    await plugin3.rebindMediaRoot();
+    const foreign = await plugin3.engine.call("roots", {});
+    assert.equal(foreign.offline, true);
+    assert.equal(foreign.mediaRoot, plugin3.state.settings.downloadRoot);
+    assert.equal((await plugin3.engine.call("bindingsSince", { revision: -1 })).rows, null);
+    plugin3.state.settings.downloadRoot = volume;
+    await plugin3.persist();
+    await plugin3.rebindMediaRoot();
+    assert.equal((await plugin3.engine.call("roots", {})).offline, false);
     const upgraded = JSON.parse(
       fs.readFileSync(path.join(p3, "data.json"), "utf8"),
     );

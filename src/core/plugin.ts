@@ -1916,6 +1916,7 @@ class AniLink extends ObsidianPlugin {
     }
     async readDownloadFiles() {
         const settings = this.state.settings;
+        const current = downloadGuard(this);
         const shows = new Map<string, any>(this.state.shows.filter((show) => !show.demo && show.status > 0)
             .map((show) => [C.feedPath(show), show]));
         if (!shows.size)
@@ -1932,14 +1933,15 @@ class AniLink extends ObsidianPlugin {
                 C.record(this.state, "读取下载任务失败：" + error.message);
             return;
         }
-        if (!Array.isArray(tasks) || this.disposed || tasks.some(task => typeof task?.hash !== "string" || !task.hash))
+        const active = taskIndex(tasks);
+        if (!active || this.disposed)
             return;
-        const active = new Set(tasks.map((task) => task.hash.toLowerCase()));
         const rssBindings = new Map();
         let feeds;
         const completed = [];
-        const imported = [];
         for (const show of shows.values()) {
+            if (!current(show))
+                continue;
             for (const file of allFiles(show)) {
                 if (!file.hash || file.localOnly || file.remotePath || active.has(file.hash.toLowerCase()))
                     continue;
@@ -1956,35 +1958,34 @@ class AniLink extends ObsidianPlugin {
         }
         for (const task of tasks) {
             const show = shows.get(task.category);
-            const canClear = !this.localAutoScan && settings.clearCompletedTasks && !/checking|moving|allocating/i.test(task.state) &&
-                (task.progress >= 1 || (task.state === "missingFiles" && task.completion_on > 0));
-            if (!show)
+            const canClear = !this.localAutoScan && settings.clearCompletedTasks && completedTask(task);
+            if (!show || !current(show))
                 continue;
             try {
                 if (!task.save_path || !C.isLocalPath(C.localPath(task.save_path, settings)))
                     continue;
                 const list = await qb.files(task.hash);
-                if (!Array.isArray(list) || !list.length || this.disposed)
+                if (!Array.isArray(list) || !list.length || !current(show))
                     continue;
                 const videos = taskVideos(list);
                 if (!videos?.length)
                     continue;
                 if (this.taskFiles)
                     await this.taskFiles(show, task.hash, videos);
-                if (this.disposed)
-                    return;
+                if (!current(show))
+                    continue;
                 const identified = await identifyDownload(this, show, task, videos, async (feed) => {
                     feeds ||= qb.call("rss/items?withData=true").catch(() => null);
                     const key = JSON.stringify([task.category, feed]);
                     if (!rssBindings.has(key)) {
                         const cached = (await feeds)?.[task.category];
-                        if (show.subscription.feed !== feed || this.disposed)
+                        if (show.subscription.feed !== feed || !current(show))
                             return new Map();
                         rssBindings.set(key, this.rssFileBindings(show, cached));
                     }
                     return rssBindings.get(key);
-                });
-                if (!identified)
+                }, current);
+                if (!identified || !current(show))
                     continue;
                 const files = C.mergeFiles(show, [identified], [list], settings).filter((file) => file.hash === task.hash);
                 for (const file of files) {
@@ -1993,6 +1994,8 @@ class AniLink extends ObsidianPlugin {
                         continue;
                     }
                     const stat = C.isLocalPath(file.path) && await fs.stat(file.path).catch(() => null);
+                    if (!current(show))
+                        break;
                     const identity = stat && C.localMediaIdentity(stat);
                     file.localExists = !!stat?.isFile() && stat.size > 0 && (!file.size || stat.size === file.size) &&
                         (!file.localIdentity || !identity || file.localIdentity === identity);
@@ -2019,14 +2022,14 @@ class AniLink extends ObsidianPlugin {
                             show.unmatched.push(file);
                     }
                 }
+                if (!current(show))
+                    continue;
                 for (const file of files)
                     C.rememberMedia(show, file, file.episodeId);
                 if (this.taskFiles)
                     await this.taskFiles(show, task.hash, videos, true);
-                if (canClear && verifiedTaskFiles(show, videos, files)) {
-                    completed.push(task.hash);
-                    imported.push(...files);
-                }
+                if (canClear && current(show) && verifiedTaskFiles(show, videos, files))
+                    completed.push({ task, show, videos, files });
             }
             catch (error) {
                 C.record(this.state, `${show.title} · 读取下载文件失败：${error.message}`);
@@ -2035,20 +2038,31 @@ class AniLink extends ObsidianPlugin {
         if (!completed.length || this.disposed)
             return;
         await this.persist();
-        if (this.disposed)
+        if (!settings.clearCompletedTasks || !completed.some(({ show }) => current(show)))
             return;
         try {
-            await qb.call("torrents/delete", { hashes: completed.join("|"), deleteFiles: "false" });
-            for (const file of imported)
-                file.localOnly = true;
-            C.record(this.state, `已清除 ${completed.length} 个已完成的下载任务，保留文件`);
+            const latest = taskIndex(await qb.call("torrents/info"));
+            if (!latest || !settings.clearCompletedTasks)
+                return;
+            const ready = completed.filter(({ task, show, videos, files }) =>
+                current(show) && completedTask(latest.get(task.hash.toLowerCase()), task) &&
+                verifiedTaskFiles(show, videos, files));
+            if (!ready.length)
+                return;
+            await qb.call("torrents/delete", { hashes: ready.map(({ task }) => task.hash).join("|"), deleteFiles: "false" }, false);
+            for (const { show, files } of ready)
+                if (current(show))
+                    for (const file of files)
+                        file.localOnly = true;
+            C.record(this.state, `已清除 ${ready.length} 个已完成的下载任务，保留文件`);
         }
         catch (error) {
             C.record(this.state, `自动清除下载任务失败：${error.message}`);
         }
     }
     async downloadRelease(s, article, allowStart = false, episodeId?, expectedSubscription?) {
-        const obsolete = () => this.disposed || expectedSubscription && (s.subscription !== expectedSubscription ||
+        const current = downloadGuard(this, [s]);
+        const obsolete = () => !current(s) || expectedSubscription && (s.subscription !== expectedSubscription ||
             !expectedSubscription.enabled || !this.state.shows.includes(s) || !s.episodes.some(e => e.id === episodeId &&
             !e.watched && !e.skipBackfill && !e.files?.some(f => f.localExists !== false)));
         if (obsolete())
@@ -2125,11 +2139,15 @@ class AniLink extends ObsidianPlugin {
             return existing.save_path;
         }
         const folder = await this.showFolder(s, this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
+        if (obsolete())
+            return;
         if (this.ensureDownloadFolder)
             await this.ensureDownloadFolder(folder);
         else
             await fs.mkdir(folder, { recursive: true });
         const cats = await qb.call("torrents/categories");
+        if (obsolete())
+            return;
         if (!cats[C.feedPath(s)])
             await qb.call("torrents/createCategory", {
                 category: C.feedPath(s),
@@ -2138,6 +2156,8 @@ class AniLink extends ObsidianPlugin {
         if (obsolete())
             return;
         await this.reserveRelease?.(s.id, hashes, ep.id, taskTags !== tag);
+        if (obsolete())
+            return;
         if (!await C.submitDownload(this.http, qb, this.state.settings.qbUrl, folder, C.feedPath(s), taskTags, !allowStart && !!s.subscription.addPaused, magnet ? (url.protocol === "magnet:" ? url.href : "magnet:?xt=urn:btih:" + article.hash) : null, bytes, obsolete))
             return;
         C.rememberRelease(s, hashes, ep.id, taskTags !== tag);

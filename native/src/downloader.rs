@@ -136,15 +136,8 @@ pub fn tick(db: &mut Connection, root: &Path, task: &mut Value) -> R<bool> {
         }
         let boundary = format!("lab{hash}");
         let mut data = Vec::new();
-        for (key, value) in [
-            ("tags", tag.as_str()),
-            (
-                "savepath",
-                root.to_str()
-                    .ok_or("media path")?
-                    .trim_start_matches(r"\\?\"),
-            ),
-        ] {
+        let save_path = storage::external_path(root.to_str().ok_or("media path")?);
+        for (key, value) in [("tags", tag.as_str()), ("savepath", save_path.as_str())] {
             write!(
                 data,
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"

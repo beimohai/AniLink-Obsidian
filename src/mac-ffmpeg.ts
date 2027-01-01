@@ -42,7 +42,7 @@ async function works(file: string) {
 }
 export class MacFFmpeg {
   private pending?: Promise<string>;
-  private found?: { path: string; stamp: number };
+  private found?: { path: string; info: import("node:fs").Stats };
   private retryAt = 0;
   readonly enginePath = [...new Set([
     ...(process.env.PATH || "/usr/bin:/bin").split(":").filter(p => p.startsWith("/")),
@@ -64,9 +64,13 @@ export class MacFFmpeg {
     const arch = process.arch;
     if (this.found && !manual) {
       const cached = this.found;
-      if ((await stat(cached.path).catch(() => null))?.mtimeMs === cached.stamp)
+      const info = await stat(cached.path).catch(() => null);
+      if (info?.isFile() && info.dev === cached.info.dev && info.ino === cached.info.ino &&
+          info.mtimeMs === cached.info.mtimeMs && info.ctimeMs === cached.info.ctimeMs &&
+          info.mode === cached.info.mode)
         return cached.path;
     }
+    this.found = undefined;
     const dirs = new Set([
       ...this.enginePath.split(":"),
       "/usr/local/ffmpeg/bin",
@@ -81,7 +85,7 @@ export class MacFFmpeg {
       join(home, "Applications"),
     ]);
     const remember = async (path: string) => {
-      this.found = { path, stamp: (await stat(path)).mtimeMs };
+      this.found = { path, info: await stat(path) };
       return path;
     };
     for (const dir of dirs) {
@@ -100,16 +104,20 @@ export class MacFFmpeg {
       arch,
     );
     const file = join(dir, "ffmpeg");
-    const local = await readFile(file).catch(() => null);
-    if (local && hash(local) === build.digest) {
-      await chmod(file, 0o755);
-      if (await works(file)) return remember(file);
-    }
     if (!manual && Date.now() < this.retryAt)
       throw Error("FFmpeg 暂不可用，可在设置中重试");
     const tmp = join(dir, randomUUID());
     const archive = tmp + ".whl";
     try {
+      const local = await readFile(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (local && hash(local) === build.digest) {
+        if (await works(file)) return remember(file);
+        await chmod(file, 0o755);
+        if (await works(file)) return remember(file);
+      }
       await mkdir(dir, { recursive: true });
       let timer: number | undefined;
       const res = await Promise.race([

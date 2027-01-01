@@ -29,7 +29,7 @@ import Lab from "./main";
 import { Plugin, Modal, FileSystemAdapter, requestUrl } from "obsidian";
 import { join, relative, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
-import { access, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, readdir } from "node:fs/promises";
 import { bindingState, readBindings, mergeBindings } from "./bindings";
 import {
   Engine,
@@ -339,11 +339,11 @@ class Desktop extends (Base as new (
       return;
     }
     // Never recreate the mount point of an offline custom volume.
-    if (!await stat(root).then((info) => info.isDirectory(), () => false))
+    if (!isAbsolute(root) || !await lstat(root).then((info) => info.isDirectory(), () => false))
       throw Error("自定义下载目录离线，已暂停下载");
     if (resolve(folder) === resolve(root)) return;
     await mkdir(folder).catch(async (error: NodeJS.ErrnoException) => {
-      if (error.code !== "EEXIST" || !(await stat(folder)).isDirectory()) throw error;
+      if (error.code !== "EEXIST" || !(await lstat(folder)).isDirectory()) throw error;
     });
   }
   async rebindMediaRoot() {
