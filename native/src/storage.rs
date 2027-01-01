@@ -220,12 +220,14 @@ pub struct MediaRootState {
 pub fn resolve_media_root(cwd: &Path) -> R<MediaRootState> {
     if let Some(custom) = std::env::var_os("ANILINK_MEDIA_ROOT").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(&custom);
-        if p.is_absolute() && p.is_dir() {
-            return Ok(MediaRootState {
-                path: p.canonicalize()?,
-                offline: false,
-            });
+        if !p.is_absolute() {
+            return Err("invalid media root".into());
         }
+        let offline = !p.is_dir();
+        return Ok(MediaRootState {
+            path: if offline { p } else { p.canonicalize()? },
+            offline,
+        });
     }
     if std::env::var("ANILINK_CHANNEL").is_ok_and(|v| v == "prod") {
         let settings = load_device_settings(cwd);
@@ -515,6 +517,20 @@ fn vault_rename_reuses_db_and_clone_isolates() -> R<()> {
     assert_eq!(bak["integrity"], "ok");
     let info = recovery_info(&db)?;
     assert_eq!(info["hasBackup"], true);
+    db.execute("UPDATE t SET x=43", [])?;
+    let rotated = backup(&db)?;
+    for (key, expected) in [("backupPath", 43), ("previousBackupPath", 42)] {
+        let copy = Connection::open_with_flags(
+            rotated[key].as_str().unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        checked(&copy)?;
+        assert_eq!(
+            copy.query_row("SELECT x FROM t", [], |row| row.get::<_, i64>(0))?,
+            expected
+        );
+        assert!(copy.execute("DELETE FROM t", []).is_err());
+    }
     drop(db);
     // Simulate vault rename: move v1 -> v2 (v1 no longer exists).
     fs::create_dir_all(v2.parent().unwrap())?;

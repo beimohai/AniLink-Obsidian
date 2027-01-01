@@ -34,17 +34,30 @@ fn fetch(client: &ureq::Agent, url: &str, origin: &str) -> R<Vec<u8>> {
         .read_to_vec()?)
 }
 fn episode(item: &Value) -> Option<i64> {
-    let value = item["bangumiEpisodeId"].as_str().or_else(|| {
-        let link = item["link"].as_str()?;
+    let mut result = None;
+    let explicit = item["bangumiEpisodeId"].as_str().filter(|v| !v.is_empty());
+    let links = ["link", "id"].into_iter().filter_map(|key| {
+        let link = item[key].as_str()?;
         [
             "https://bgm.tv/ep/",
             "https://bangumi.tv/ep/",
             "https://chii.in/ep/",
         ]
         .iter()
-        .find_map(|p| link.strip_prefix(p))
-    })?;
-    value.parse::<i64>().ok().filter(|v| *v > 0)
+        .find_map(|prefix| link.strip_prefix(prefix))
+    });
+    for raw in explicit.into_iter().chain(links) {
+        let id = raw
+            .trim_end_matches('/')
+            .parse::<i64>()
+            .ok()
+            .filter(|v| *v > 0)?;
+        if result.is_some_and(|prior| prior != id) {
+            return None;
+        }
+        result = Some(id);
+    }
+    result
 }
 pub fn refresh(db: &mut Connection, root: &Path, origin: &str) -> R<()> {
     let client: ureq::Agent = ureq::Agent::config_builder()
@@ -174,5 +187,13 @@ fn origin_and_identity() {
         "https://rss.example"
     ));
     assert_eq!(episode(&json!({"title":"01"})), None);
+    assert_eq!(
+        episode(&json!({"bangumiEpisodeId":"10","link":"https://bgm.tv/ep/12"})),
+        None
+    );
+    assert_eq!(
+        episode(&json!({"id":"https://chii.in/ep/12/","link":"https://bgm.tv/ep/12"})),
+        Some(12)
+    );
     assert_eq!(episode(&json!({"link":"https://bgm.tv/ep/123"})), Some(123));
 }

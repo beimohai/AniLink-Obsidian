@@ -166,6 +166,9 @@ fn delta(db: &mut Connection, root: &Path, changed: &std::collections::HashSet<P
         "INSERT OR IGNORE INTO files(path,size,stamp) SELECT * FROM seen",
         [],
     )?;
+    if !root.is_dir() {
+        return Err("media root offline".into());
+    }
     tx.commit()?;
     Ok(())
 }
@@ -393,7 +396,7 @@ fn handle(db: &mut Connection, cwd: &Path, root: &Path, offline: bool, q: Value)
         "bindingsSince" => {
             let rev: i64 =
                 db.query_row("SELECT rev FROM file_clock WHERE id=1", [], |r| r.get(0))?;
-            let rows = if q["revision"].as_i64() == Some(rev) {
+            let rows = if offline || q["revision"].as_i64() == Some(rev) {
                 Value::Null
             } else {
                 handle(db, cwd, root, offline, json!({"op":"bindings"}))?
@@ -544,9 +547,14 @@ fn main() -> R<()> {
     loop {
         let now = Instant::now();
         if now >= deadline && !first_scan {
+            if !root.is_dir() {
+                root_state.offline = true;
+                changes.clear();
+            }
             if root_state.offline
                 && let Ok(rechecked) = storage::resolve_media_root(&base)
                 && !rechecked.offline
+                && rechecked.path == root
             {
                 if let Some(prev) = watched_root.take() {
                     let _ = watcher.unwatch(&prev);
@@ -696,6 +704,14 @@ fn main() -> R<()> {
             writeln!(io::stdout(), "{}", response)?;
             continue;
         }
+        if matches!(
+            req["op"].as_str(),
+            Some("scan" | "roots" | "bindingsSince" | "media")
+        ) && !root.is_dir()
+        {
+            root_state.offline = true;
+            changes.clear();
+        }
         let response = match handle(&mut db, &base, &root, root_state.offline, req) {
             Ok(value) => json!({"id":id,"value":value}),
             Err(e) => {
@@ -726,7 +742,15 @@ fn removed_directory_keeps_similar_names() -> R<()> {
             [Path::new(name).join("a.mkv").to_str().unwrap()],
         )?;
     }
-    delta(&mut db, &root, &[root.join("show")].into_iter().collect())?;
+    let changes = [root.join("show")].into_iter().collect();
+    // A missing volume must roll back the deletion. Only a missing subfolder
+    // under an available root is evidence that its rows should be removed.
+    assert!(delta(&mut db, &root, &changes).is_err());
+    let before: i64 = db.query_row("SELECT count(*) FROM files", [], |row| row.get(0))?;
+    assert_eq!(before, 5);
+    fs::create_dir(&root)?;
+    delta(&mut db, &root, &changes)?;
+    fs::remove_dir(&root)?;
     let count: i64 = db.query_row("SELECT count(*) FROM files", [], |row| row.get(0))?;
     assert_eq!(count, 4);
     Ok(())

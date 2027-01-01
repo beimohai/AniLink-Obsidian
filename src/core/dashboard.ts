@@ -640,19 +640,23 @@ class Dashboard extends ItemView {
     }
     alignDashboard(scroll) {
         const root = this.contentEl;
+        const view = root.ownerDocument?.defaultView || window;
         root.querySelector(".al-cards").scrollTop = scroll;
         this.alignWorkspace = () => {
             if (Platform.isMobile)
                 return;
             const cards = root.querySelector(".al-cards"), head = root.querySelector(".al-detail-head");
-            if (!cards || !head)
+            if (!cards || !head || !head.offsetWidth || !cards.offsetWidth) {
+                root.style.removeProperty("--al-shelf-extra");
+                root.style.removeProperty("--al-detail-head-height");
                 return;
+            }
             const extra = parseFloat(root.style.getPropertyValue("--al-shelf-extra")) || 0;
             const headTop = head.getBoundingClientRect().top;
             const cardTop = cards.getBoundingClientRect().top +
-                parseFloat(window.getComputedStyle(cards).paddingTop) -
+                parseFloat(view.getComputedStyle(cards).paddingTop) -
                 extra;
-            const hs = window.getComputedStyle(head);
+            const hs = view.getComputedStyle(head);
             const rowHeights = hs.gridTemplateRows
                 .split(" ")
                 .map(parseFloat)
@@ -673,17 +677,17 @@ class Dashboard extends ItemView {
             const resize = () => {
                 if (this.alignFrame)
                     return;
-                this.alignFrame = window.requestAnimationFrame(() => {
+                this.alignFrame = view.requestAnimationFrame(() => {
                     this.alignFrame = 0;
                     if (this.contentEl?.isConnected)
                         this.alignWorkspace();
                 });
             };
-            window.addEventListener("resize", resize);
+            view.addEventListener("resize", resize);
             this.register(() => {
-                window.removeEventListener("resize", resize);
+                view.removeEventListener("resize", resize);
                 if (this.alignFrame) {
-                    window.cancelAnimationFrame(this.alignFrame);
+                    view.cancelAnimationFrame(this.alignFrame);
                     this.alignFrame = 0;
                 }
             });
@@ -919,46 +923,61 @@ class Dashboard extends ItemView {
         window.requestAnimationFrame(update);
     }
     fitInformation() {
+        if (Platform.isMobile) return;
         const root = this.contentEl;
+        const view = root.ownerDocument.defaultView || window;
         this.fitInformation = () => {
-            if (Platform.isMobile)
-                return;
             const detail = root.querySelector(".al-detail");
             const head = root.querySelector(".al-detail-head");
             const top = root.querySelector(".al-top>.al-actions");
-            if (detail && top) {
-                const probe = root.ownerDocument.createElement("div");
-                probe.classList.add("al-scrollbar-probe");
-                root.appendChild(probe);
-                const gutter = probe.offsetWidth - probe.clientWidth;
-                probe.remove();
-                const style = window.getComputedStyle(detail);
-                const right = detail.getBoundingClientRect().right -
-                    parseFloat(style.paddingRight || "0") -
-                    parseFloat(style.borderRightWidth || "0") - gutter;
-                for (const element of [head, top].filter(Boolean)) {
-                    element.style.setProperty("padding-right", Math.max(0, element.getBoundingClientRect().right - right) + "px");
-                }
+            // A collapsed detail pane has a zero rect. Its edge cannot anchor
+            // a visible toolbar, especially in a zoomed or split workspace.
+            if (!detail?.offsetWidth || !top?.offsetWidth) {
+                top?.style.removeProperty("padding-right");
+                head?.style.removeProperty("padding-right");
+                return;
+            }
+            const probe = root.ownerDocument.createElement("div");
+            probe.classList.add("al-scrollbar-probe");
+            root.appendChild(probe);
+            const gutter = probe.offsetWidth - probe.clientWidth;
+            probe.remove();
+            const style = view.getComputedStyle(detail);
+            const rect = detail.getBoundingClientRect();
+            const scale = rect.width / detail.offsetWidth || 1;
+            const right = rect.right / scale -
+                parseFloat(style.paddingRight || "0") -
+                parseFloat(style.borderRightWidth || "0") - gutter;
+            for (const element of [head, top].filter(Boolean)) {
+                element.style.setProperty("padding-right", Math.max(0, element.getBoundingClientRect().right / scale - right) + "px");
             }
             const body = root.querySelector(".al-flat-workspace"), panel = root.querySelector(".al-section-trend");
             if (!body || !panel)
                 return;
             const height = body.clientHeight -
-                parseFloat(window.getComputedStyle(body).paddingBottom || "0") -
+                parseFloat(view.getComputedStyle(body).paddingBottom || "0") -
                 ((root.querySelector(".al-card") || body).getBoundingClientRect().top -
-                    body.getBoundingClientRect().top);
+                    body.getBoundingClientRect().top) / scale;
             panel.style.maxHeight = height + "px";
             panel.style.setProperty("height", height + "px");
             for (const guest of panel.querySelectorAll("webview, iframe"))
                 guest.style.setProperty("height", Math.max(120, height - 70) + "px");
         };
-        if (!this.informationSizeObserver) {
-            this.informationSizeObserver = true;
-            const resize = () => window.requestAnimationFrame(() => this.fitInformation());
-            window.addEventListener("resize", resize);
-            this.register(() => window.removeEventListener("resize", resize));
-        }
-        window.requestAnimationFrame(() => this.fitInformation());
+        let frame = 0;
+        const resize = () => {
+            if (frame) return;
+            frame = view.requestAnimationFrame(() => {
+                frame = 0;
+                if (root.isConnected) this.fitInformation();
+            });
+        };
+        const observer = new view.ResizeObserver(resize);
+        observer.observe(root);
+        this.register(() => {
+            observer.disconnect();
+            if (frame) view.cancelAnimationFrame(frame);
+        });
+        resize();
     }
     renderCleanSubscription(el, show) {
         this.renderVisibleTrend(el, show);

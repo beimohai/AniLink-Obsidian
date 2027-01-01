@@ -2,6 +2,7 @@ import { join, resolve } from "node:path";
 import {
   existsSync,
   mkdirSync,
+  lstatSync,
   readFileSync,
   unlinkSync,
   writeFileSync,
@@ -97,7 +98,8 @@ export function planLogin(
   if (
     qbUrl.protocol !== "http:" ||
     !["127.0.0.1", "localhost"].includes(qbUrl.hostname) ||
-    !qbUrl.port
+    qbUrl.username || qbUrl.password || qbUrl.search || qbUrl.hash ||
+    qbUrl.pathname !== "/" || !Number(qbUrl.port)
   )
     throw Error("独立后台服务仅支持本机回环 qBittorrent WebUI");
   if (
@@ -163,6 +165,22 @@ export function planLogin(
     description: isProd ? "AniLink 独立下载服务" : "AniLink Lab 独立下载服务",
   };
 }
+// Only touch the exact LaunchAgent format emitted here. Unrecognized files
+// (including symlinks and plists without an owner) belong to someone else.
+function ownsLaunchAgent(file: string, label: string, cwd: string) {
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+  const text = readFileSync(file, "utf8");
+  const args = text.match(/<array>\s*([\s\S]*?)\s*<\/array>/)?.[1] || "";
+  const values = [...args.matchAll(/<string>([^<]*)<\/string>/g)].map((m) =>
+    m[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">")
+      .replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&"),
+  );
+  const [target, ...argv] = values;
+  if (target !== join(cwd, "anilink-engine") ||
+      !((argv[0] === "--login" && argv.length === 5) ||
+        (argv[0] === "--lab-login" && argv.length === 3))) return false;
+  return text === renderLaunchAgentPlist(label, { target, cwd, argv, args: "", description: "" });
+}
 export function isLoginConfigured(
   dir: string,
   channel = typeof ANILINK_CHANNEL === "string" ? ANILINK_CHANNEL : "lab",
@@ -174,12 +192,7 @@ export function isLoginConfigured(
     if (!home) return false;
     const label = `com.beimohai.${channel === "prod" ? "anilink" : "anilink-lab"}.downloads`;
     const plistPath = join(home, "Library", "LaunchAgents", `${label}.plist`);
-    if (!existsSync(plistPath)) return false;
-    const existing = readFileSync(plistPath, "utf8");
-    const m = existing.match(
-      /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/,
-    );
-    return !m || resolve(m[1]) === resolvedDir;
+    return ownsLaunchAgent(plistPath, label, resolvedDir);
   }
   if (platform === "linux") {
     const configHome =
@@ -228,12 +241,8 @@ export function configureLogin(
     const label = `com.beimohai.${channel === "prod" ? "anilink" : "anilink-lab"}.downloads`;
     const agentsDir = join(home, "Library", "LaunchAgents");
     const plistPath = join(agentsDir, `${label}.plist`);
-    if (existsSync(plistPath)) {
-      const existing = readFileSync(plistPath, "utf8");
-      const m = existing.match(
-        /<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/,
-      );
-      if (m && resolve(m[1]) !== resolvedDir)
+    if (lstatSync(plistPath, { throwIfNoEntry: false })) {
+      if (!ownsLaunchAgent(plistPath, label, resolvedDir))
         throw Error("检测到其他仓库或外部登录任务，未改动");
       if (!enabled) {
         const listed = spawnSync("launchctl", ["list", label], {

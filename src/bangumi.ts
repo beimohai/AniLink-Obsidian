@@ -88,6 +88,15 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
   const token = state.settings.bgmToken;
   if (!token) return;
   const tokTag = accountTag(token);
+  const cooldownMap = state.bgmCooldowns || {};
+  const cooldown = Number(
+    cooldownMap[state.bgmAccountId || tokTag] ??
+      (!state.bgmCooldowns ? state.bgmCooldownUntil || 0 : 0),
+  );
+  if (cooldown > Date.now()) {
+    if (!stopped(host)) retry(Math.max(1000, cooldown - Date.now()));
+    return;
+  }
   if (
     state.bgmAccountSwitched &&
     !state.bgmAccountId &&
@@ -96,31 +105,30 @@ export async function pushChanges(host: SyncHost, retry: (ms: number) => void) {
     try {
       const me = (await host.bgm().call("/v0/me")) as { username?: string };
       if (stopped(host) || state.settings.bgmToken !== token) return;
-      if (me?.username) {
-        const verified = "bgm:" + me.username;
-        state.bgmAccountId = verified;
-        for (const j of state.queue as (Job & { account?: string })[]) {
-          if (j.account === tokTag) j.account = verified;
-        }
+      if (!me?.username) throw Error("Bangumi 账号未确认");
+      const verified = "bgm:" + me.username;
+      state.bgmAccountId = verified;
+      for (const j of state.queue as (Job & { account?: string })[]) {
+        if (j.account === tokTag) j.account = verified;
       }
     } catch (e) {
       if (stopped(host) || state.settings.bgmToken !== token) return;
       const status = httpStatus(e);
-      if (status === 401) {
-        state.syncError = "Bangumi 授权已过期或 Token 无效 (401)，请重新登录";
-        await host.persist();
-        return;
-      }
+      const wait = status === 429 ? retryAfterMs(e) : 60000;
+      if (status === 429)
+        state.bgmCooldowns = { ...cooldownMap, [tokTag]: Date.now() + wait };
+      state.syncError = status === 401
+        ? "Bangumi 授权已过期或 Token 无效 (401)，请重新登录"
+        : status === 429 ? "Bangumi 账号验证限流 (429)，已延后重试" : "Bangumi 账号验证失败，已暂停推送";
+      await host.persist();
+      if (status !== 401 && !stopped(host) && state.settings.bgmToken === token) retry(wait);
+      return;
     }
   }
   const currentAccount = state.bgmAccountId || tokTag;
-  const cooldownMap = state.bgmCooldowns || {};
-  const cooldown = Number(
-    cooldownMap[currentAccount] ??
-      (!state.bgmCooldowns ? state.bgmCooldownUntil || 0 : 0),
-  );
-  if (cooldown > Date.now()) {
-    if (!stopped(host)) retry(Math.max(1000, cooldown - Date.now()));
+  const accountCooldown = cooldownMap[currentAccount];
+  if (accountCooldown > Date.now()) {
+    retry(Math.max(1000, accountCooldown - Date.now()));
     return;
   }
   const isOwnedJob = (j: Job & { account?: string }) =>

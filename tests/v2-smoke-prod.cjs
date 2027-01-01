@@ -199,6 +199,39 @@ function makeApp(FileSystemAdapter, vaultBase) {
   };
 }
 
+async function checkIdleOwnership(plugin) {
+  const original = window.setInterval;
+  const previous = plugin.qb;
+  let tick, replaceDuringPoll = false;
+  const calls = [];
+  const child = () => ({ pid: 123, exitCode: null, signalCode: null });
+  const client = { call: async (endpoint, params, again) => {
+    if (endpoint === "app/shutdown") calls.push(again);
+    if (replaceDuringPoll) plugin.ownedQbProcess = child();
+    return [];
+  }};
+  try {
+    plugin.qb = () => client;
+    window.setInterval = fn => { tick = fn; return 0; };
+    for (const state of ["moving", "checkingUP", "checkingDL", ""])
+      assert.ok(plugin.isQbTaskActive({ state, progress: 1 }));
+    for (replaceDuringPoll of [true, false]) {
+      plugin.ownedQbProcess = child();
+      plugin.ownedQbClient = client;
+      plugin.downloaderStartedByAniLink = true;
+      await plugin.armIdleShutdown();
+      plugin.downloaderIdleSince = plugin.downloaderLastActivity = 0;
+      tick();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(calls, replaceDuringPoll ? [] : [false]);
+      plugin.revokeDownloaderOwnership();
+    }
+  } finally {
+    window.setInterval = original;
+    plugin.qb = previous;
+  }
+}
+
 async function run() {
   const manifest = JSON.parse(fs.readFileSync("dist/manifest.json", "utf8"));
   assert.equal(manifest.id, "anilink");
@@ -235,6 +268,7 @@ async function run() {
       dir: ".obsidian/plugins/anilink",
     });
     await plugin1.onload();
+    await checkIdleOwnership(plugin1);
     assert.equal(plugin1.activeMediaRoot(), fs.realpathSync(plugin1.state.settings.downloadRoot));
     assert.notEqual(plugin1.state.settings.qbUrl, "http://127.0.0.1:49187");
     assert.notEqual(plugin1.state.settings.cleanupMode, "none");
@@ -374,7 +408,26 @@ async function run() {
     });
     await plugin3.onload();
     assert.equal(plugin3.activeMediaRoot(), path.join(tmp, "offline-volume"));
-    assert.equal(fs.existsSync(plugin3.activeMediaRoot()), false);
+    const volume = plugin3.activeMediaRoot();
+    await assert.rejects(plugin3.ensureDownloadFolder(path.join(volume, "show")), /离线/);
+    assert.equal(fs.existsSync(volume), false);
+    const bound = { hash: "a".repeat(40), index: 0, labVerified: true,
+      path: path.join(volume, "ep.mkv"), episodeId: 5001 };
+    const episode = plugin3.state.shows[0].episodes[0];
+    episode.files.push(bound);
+    await plugin3.reconcile(true);
+    assert.ok(episode.files.includes(bound));
+    episode.files.pop();
+    fs.mkdirSync(volume);
+    await plugin3.rebindMediaRoot();
+    assert.equal((await plugin3.engine.call("roots", {})).offline, false);
+    fs.renameSync(volume, volume + "-detached");
+    const snapshot = await plugin3.engine.call("bindingsSince", { revision: -1 });
+    assert.equal(snapshot.offline, true);
+    assert.equal(snapshot.rows, null);
+    fs.renameSync(volume + "-detached", volume);
+    await plugin3.rebindMediaRoot();
+    assert.equal((await plugin3.engine.call("roots", {})).offline, false);
     assert.equal(plugin3.state.shows.length, 1);
     assert.equal(plugin3.state.shows[0].rate, 9);
     assert.equal(plugin3.state.shows[0].comment, "classic");

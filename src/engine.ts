@@ -99,7 +99,7 @@ type Operations = {
   ];
   media: [
     {
-      action: "entries" | "move" | "unlink" | "rmdir";
+      action: "entries" | "move" | "replaceCache" | "unlink" | "rmdir";
       path: string;
       cache?: boolean;
       target?: string;
@@ -138,7 +138,7 @@ type Operations = {
   ];
   bindingsSince: [
     { revision: number },
-    { revision: number; rootId?: string; mediaRoot?: string; rows: Binding[] | null },
+    { revision: number; rootId?: string; mediaRoot?: string; offline?: boolean; rows: Binding[] | null },
   ];
   bindings: [{}, Binding[]];
   enqueue: [Job, number];
@@ -196,7 +196,7 @@ export function binaryDigest(exe: string) {
 
 export class EngineInstallRequired extends Error {}
 
-let engineInstallTask: Promise<{ path: string; sha256: string }> | null = null;
+const engineInstalls = new Map<string, Promise<{ path: string; sha256: string }>>();
 export async function installEngineFromRelease(
   dir: string,
   version: string,
@@ -204,8 +204,10 @@ export async function installEngineFromRelease(
   pluginId: string,
   request: typeof import("obsidian").requestUrl,
 ) {
-  if (engineInstallTask) return engineInstallTask;
-  engineInstallTask = (async () => {
+  const key = JSON.stringify([dir, version, expectedHash, pluginId]);
+  const pending = engineInstalls.get(key);
+  if (pending) return pending;
+  const task = (async () => {
     const engineName =
       process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine";
     const archiveName = `${pluginId}-${version}-${process.platform}-${process.arch}.tar.gz`;
@@ -234,6 +236,7 @@ export async function installEngineFromRelease(
         const proc = spawn("tar", ["-xOzf", tmpArchive, engineName], {
           windowsHide: true,
           stdio: ["ignore", "pipe", "pipe"],
+          timeout: 60000,
         });
         const chunks: Buffer[] = [];
         let total = 0;
@@ -275,9 +278,10 @@ export async function installEngineFromRelease(
       }
     }
   })().finally(() => {
-    engineInstallTask = null;
+    engineInstalls.delete(key);
   });
-  return engineInstallTask;
+  engineInstalls.set(key, task);
+  return task;
 }
 class Worker {
   private sequence = 0;

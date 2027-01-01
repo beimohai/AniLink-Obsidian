@@ -9,7 +9,7 @@ const code = transformSync(fs.readFileSync("src/mac-ffmpeg.ts", "utf8"), {
   format: "cjs",
 }).code;
 
-function mockMac(arch, installed) {
+function mockMac(arch, installed, timeout = false) {
   let downloads = 0;
   const probes = [];
   const execFile = () => {};
@@ -34,6 +34,7 @@ function mockMac(arch, installed) {
     obsidian: {
       requestUrl: async ({ url }) => {
         downloads++;
+        if (timeout) return new Promise(() => {});
         assert.ok(url.endsWith(arch === "arm64" ? "arm64.whl" : "x86_64.whl"));
         return { status: 200, arrayBuffer: Buffer.from("invalid") };
       },
@@ -44,7 +45,7 @@ function mockMac(arch, installed) {
     module,
     require: (name) => mocks[name] ?? require(name),
     Buffer,
-    window: { setTimeout, clearTimeout },
+    window: { setTimeout: timeout ? queueMicrotask : setTimeout, clearTimeout },
     process: { arch, env: { PATH: "/usr/bin:/bin" } },
   });
   return {
@@ -79,3 +80,11 @@ for (const [arch, file] of [
     },
   );
 }
+
+test("FFmpeg timeout releases the pending promise, backs off and permits explicit retry", async () => {
+  const m = mockMac("arm64", undefined, true);
+  await assert.rejects(m.tool.resolve(), /超时/);
+  await assert.rejects(m.tool.resolve(), /暂不可用/);
+  await assert.rejects(m.tool.resolve(true), /超时/);
+  assert.equal(m.downloads(), 2);
+});

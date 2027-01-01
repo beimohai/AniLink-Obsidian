@@ -33,6 +33,8 @@ test("Audit 01 & 02: abandon cleanup cancels on status revert and preserves unow
   const showDir = path.join(root, "ShowA");
   fs.mkdirSync(showDir, { recursive: true });
   const ownedFile = path.join(showDir, "ep01.mkv");
+  const unbound = path.join(showDir, "unmatched.mkv");
+  fs.writeFileSync(unbound, "keep");
   const userSub = path.join(showDir, "notes.ass");
   const otherFile = path.join(showDir, "other.mkv");
   fs.writeFileSync(ownedFile, "video1");
@@ -69,7 +71,7 @@ test("Audit 01 & 02: abandon cleanup cancels on status revert and preserves unow
         localRevision: 1,
         subscription: { enabled: true, feed: "https://example.test/a", savePath: showDir },
         episodes: [{ id: 101, sort: 1, files: [{ path: ownedFile, hash: "a".repeat(40) }] }],
-        unmatched: [],
+        unmatched: [{ path: unbound, hash: "b".repeat(40) }],
       },
       {
         id: 20,
@@ -112,6 +114,7 @@ test("Audit 01 & 02: abandon cleanup cancels on status revert and preserves unow
   await p.changeStatus(p.state.shows[0], 5);
   assert.equal(deleteCalls, 1);
   assert.equal(fs.existsSync(ownedFile), false);
+  assert.equal(fs.existsSync(unbound), true);
   assert.equal(fs.existsSync(userSub), true);
   assert.equal(fs.existsSync(otherFile), true);
 });
@@ -176,6 +179,13 @@ test("Audit 05 & 28: delta compaction aborts on unreadable own file and caches v
   // Pass 2: goodPath is cached as immutable, only badPath is retried
   await DeviceModel.exchange(adapter, "deltas", dev, { "s:1:status": { n: 2, device: dev, value: 3 } }, { compactThreshold: 1, resilient: true });
   assert.equal(reads - readsAfterPass1, 1);
+  files.delete(badPath);
+  files.set(goodPath, "null");
+  const changed = await DeviceModel.exchange(adapter, "deltas", dev, {}, { compactThreshold: 1, resilient: true });
+  assert.equal(changed.compacted, false);
+  assert.deepEqual(changed.skipped, [goodPath]);
+  assert.equal(files.get(goodPath), "null");
+  assert.ok(!removed.includes(goodPath));
 });
 
 test("Audit 06: remoteMediaStore isolates accounts and roots without leaking plaintext username", () => {

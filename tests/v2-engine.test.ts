@@ -641,6 +641,15 @@ async function test() {
     filesRead = 0;
   const server = createServer((req, res) => {
     const url = req.url || "";
+    if (url === "/api/v2/auth/login") {
+      res.writeHead(204, { "Set-Cookie": "SID=fixture; HttpOnly" });
+      res.end();
+      return;
+    }
+    if (url.startsWith("/api/v2/") && req.headers.cookie !== "SID=fixture") {
+      res.writeHead(403).end();
+      return;
+    }
     if (url === "/rss") {
       feedReads++;
       res.end(
@@ -725,6 +734,21 @@ async function test() {
       ],
     }),
   );
+  const cache = join(root, "media-cache");
+  mkdirSync(cache, { recursive: true });
+  const target = join(cache, "test.mkv");
+  const partial = target + ".fixture.part";
+  writeFileSync(target, "old");
+  writeFileSync(partial, "new");
+  const cacheEngine = new Engine(root, hash);
+  try {
+    await assert.rejects(mediaOperation(cacheEngine, root, "replaceCache", partial, join(media, "foo.mkv")));
+    await assert.rejects(mediaOperation(cacheEngine, root, "replaceCache", join(media, "foo.mkv"), target));
+    await mediaOperation(cacheEngine, root, "replaceCache", partial, target);
+    assert.equal(readFileSync(target, "utf8"), "new");
+  } finally {
+    cacheEngine.close();
+  }
   const idleRoot = join(root, "idle");
   mkdirSync(join(idleRoot, "media"), { recursive: true });
   copyFileSync(join(root, exe), join(idleRoot, exe));
@@ -738,9 +762,17 @@ async function test() {
     await pause(180);
     assert.equal(Reflect.get(sleepy, "sleeping"), true);
     assert.equal((await sleepy.call("shelfRead", {})).revision, 1);
+    const worker = Reflect.get(sleepy, "worker");
+    const child = Reflect.get(worker, "child");
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+    assert.equal((await sleepy.call("shelfRead", {})).revision, 1);
+    assert.notEqual(Reflect.get(sleepy, "worker"), worker);
   } finally {
     sleepy.close();
   }
+  await assert.rejects(sleepy.call("shelfRead", {}), /停止/);
   const idleDaemon = spawn(join(root, exe), ["--daemon"], {
     cwd: idleRoot,
     windowsHide: true,
@@ -753,7 +785,7 @@ async function test() {
   const daemon = spawn(join(root, exe), ["--daemon"], {
     cwd: other,
     windowsHide: true,
-    env: { ...process.env, ANILINK_LAB_QB_PORT: String(addr.port) },
+    env: { ...process.env, ANILINK_QB_USER: "fixture", ANILINK_QB_PASS: "fixture", ANILINK_LAB_QB_PORT: String(addr.port) },
   });
   try {
     for (let i = 0; i < 64 && !filesRead; i++) await pause(100);
@@ -785,7 +817,7 @@ async function test() {
           windowsHide: true,
           env: {
             ...process.env,
-            ANILINK_LAB_QB_PORT: String(addr.port),
+            ANILINK_QB_USER: "fixture", ANILINK_QB_PASS: "fixture", ANILINK_LAB_QB_PORT: String(addr.port),
             ANILINK_LAB_RSS_ORIGIN: origin,
           },
         });
@@ -801,14 +833,16 @@ async function test() {
           }
           assert.equal(feedReads, pass + 1);
           assert.equal(singlePosts, 1);
-          assert.equal((await rssWorker.call("bindings", {}))[0]?.episode, 77);
+          const bindings = await rssWorker.call("bindings", {});
+          assert.deepEqual(bindings.map(({hash, index, episode, path}) => [hash, index, episode, path]),
+            [[singleHash, 0, 77, "opaque.mkv"]]);
         } finally {
           const done = once(service, "exit");
           service.kill();
           await done;
         }
       }
-      console.log("Native RSS -> qBittorrent -> renamed video -> restart OK");
+      console.log("Native RSS -> simulated authenticated qBittorrent -> renamed video -> restart OK");
     } finally {
       rssWorker.close();
     }

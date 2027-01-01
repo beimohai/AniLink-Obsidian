@@ -432,7 +432,7 @@ export async function exchange(
       throw e;
     }
     if (
-      doc.version !== 1 ||
+      doc?.version !== 1 ||
       !doc.records ||
       typeof doc.records !== "object" ||
       Array.isArray(doc.records)
@@ -499,7 +499,23 @@ export async function exchange(
       await adapter.write(checkpoint + ".tmp", data);
       if ((await adapter.read(checkpoint + ".tmp")) !== data)
         throw Error("增量检查点写入不完整");
+      // A sync client can replace an already cached file under the same name.
+      // Revalidate the complete input set before allowing destructive compaction.
+      for (const oldFile of validOwnFiles) {
+        try {
+          const saved = JSON.parse(await adapter.read(oldFile));
+          if (saved?.version !== 1 || !sameRecords(cache.get(oldFile)!, saved.records))
+            throw Error("增量包已变化");
+        } catch (error) {
+          cache.delete(oldFile);
+          await adapter.remove!(checkpoint + ".tmp").catch(() => {});
+          if (!options?.resilient) throw error;
+          return { records: union, sent: 0, changed: !sameRecords(current, union), compacted: false, skipped: [...skipped, oldFile] };
+        }
+      }
       await adapter.rename(checkpoint + ".tmp", checkpoint);
+      if ((await adapter.read(checkpoint)) !== data)
+        throw Error("增量检查点发布后校验失败");
       for (const oldFile of validOwnFiles) {
         if (oldFile !== checkpoint)
           await adapter.remove!(oldFile).catch(() => {});

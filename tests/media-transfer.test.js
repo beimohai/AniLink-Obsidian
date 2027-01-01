@@ -12,7 +12,7 @@ test("cross-volume moves preserve conflicting targets and changed sources", asyn
   const dst = path.join(dir, "target.mkv");
   const data = Buffer.alloc(3 * 1024 * 1024 + 37, 123);
   await fs.writeFile(src, data);
-  let mutate = false;
+  let mutate = false, noSpace = false;
   const io = {
     ...fs,
     async link(from, to) {
@@ -21,6 +21,8 @@ test("cross-volume moves preserve conflicting targets and changed sources", asyn
     },
     async open(file, flags) {
       const handle = await fs.open(file, flags);
+      if (flags === "wx" && noSpace)
+        handle.writeFile = async () => { throw Object.assign(Error("full"), { code: "ENOSPC" }); };
       if (flags === "wx" && mutate) {
         handle.sync = async () => fs.appendFile(src, "changed");
       }
@@ -37,6 +39,11 @@ test("cross-volume moves preserve conflicting targets and changed sources", asyn
   await assert.rejects(move(), /已存在/);
   assert.equal(await fs.readFile(dst, "utf8"), "original");
   await fs.unlink(dst);
+  noSpace = true;
+  await assert.rejects(move(), { code: "ENOSPC" });
+  assert.deepEqual(await fs.readdir(dir), ["source.mkv"]);
+  assert.deepEqual(await fs.readFile(src), data);
+  noSpace = false;
   mutate = true;
   await assert.rejects(move(), /源文件发生变化/);
   assert.deepEqual(await fs.readdir(dir), ["source.mkv"]);

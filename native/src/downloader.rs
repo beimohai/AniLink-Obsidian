@@ -25,7 +25,11 @@ fn qb_base_url(settings: &Value) -> Option<String> {
         })
 }
 
-fn qb_auth_cookie(client: &ureq::Agent, base: &str, settings: &Value) -> R<Option<String>> {
+pub(super) fn qb_auth_cookie(
+    client: &ureq::Agent,
+    base: &str,
+    settings: &Value,
+) -> R<Option<String>> {
     let user = std::env::var("ANILINK_QB_USER")
         .ok()
         .filter(|s| !s.is_empty())
@@ -42,6 +46,7 @@ fn qb_auth_cookie(client: &ureq::Agent, base: &str, settings: &Value) -> R<Optio
     let resp = client
         .post(format!("{base}/api/v2/auth/login"))
         .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Referer", base)
         .send_form([("username", user.as_str()), ("password", pass.as_str())])?;
     let cookie = resp
         .headers()
@@ -49,6 +54,13 @@ fn qb_auth_cookie(client: &ureq::Agent, base: &str, settings: &Value) -> R<Optio
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(';').next())
         .map(str::to_owned);
+    if !resp.status().is_success()
+        || cookie
+            .as_deref()
+            .is_none_or(|c| !c.starts_with("SID=") || c.len() <= 4)
+    {
+        return Err("downloader login failed".into());
+    }
     Ok(cookie)
 }
 

@@ -1687,8 +1687,12 @@ class AniLink extends ObsidianPlugin {
         const local = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(new URL(settings.qbUrl || "http://127.0.0.1").hostname);
         if (!settings.downloadRoot || (local && !C.isLocalPath(settings.downloadRoot)))
             settings.downloadRoot = preferences.save_path || path.join(os.homedir(), "Videos", "Anime");
-        if (C.isLocalPath(settings.downloadRoot))
-            await fs.mkdir(settings.downloadRoot, { recursive: true });
+        if (C.isLocalPath(settings.downloadRoot)) {
+            if (this.ensureDownloadFolder)
+                await this.ensureDownloadFolder(settings.downloadRoot);
+            else
+                await fs.mkdir(settings.downloadRoot, { recursive: true });
+        }
         await this.qb().call("app/setPreferences", {
             json: JSON.stringify({
                 rss_processing_enabled: true,
@@ -2121,7 +2125,10 @@ class AniLink extends ObsidianPlugin {
             return existing.save_path;
         }
         const folder = await this.showFolder(s, this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
-        await fs.mkdir(folder, { recursive: true });
+        if (this.ensureDownloadFolder)
+            await this.ensureDownloadFolder(folder);
+        else
+            await fs.mkdir(folder, { recursive: true });
         const cats = await qb.call("torrents/categories");
         if (!cats[C.feedPath(s)])
             await qb.call("torrents/createCategory", {
@@ -3147,11 +3154,6 @@ class AniLink extends ObsidianPlugin {
             return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
         };
         const candidates = new Set();
-        for (const r of configuredRoots) {
-            const sf = await this.showFolder(show, r).catch(() => null);
-            if (sf && C.isLocalPath(sf))
-                candidates.add(path.resolve(sf));
-        }
         for (const ef of [show.subscription?.savePath, ...(extraFolders || [])]) {
             if (ef && C.isLocalPath(ef))
                 candidates.add(path.resolve(ef));
@@ -3161,6 +3163,7 @@ class AniLink extends ObsidianPlugin {
             for (let i = 0; i < delays.length; i++) {
                 if (delays[i])
                     await new Promise((r) => (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(r, delays[i]));
+                if (this.disposed || Number(show.status) !== 2) return false;
                 try {
                     await (this.mediaOperation ? this.mediaOperation("rmdir", dir) : fs.rmdir(dir));
                     return true;
@@ -3189,12 +3192,8 @@ class AniLink extends ObsidianPlugin {
                 const [realRoot, realFolder, info] = await Promise.all([fs.realpath(root), fs.realpath(folder), fs.lstat(folder)]);
                 if (!info.isDirectory() || info.isSymbolicLink() || !inside(realRoot, realFolder))
                     continue;
-                const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => []);
-                for (const entry of entries) {
-                    if (entry.isDirectory() && !entry.isSymbolicLink()) {
-                        await removeWithRetry(path.join(folder, entry.name)).catch(() => { });
-                    }
-                }
+                // Never prune arbitrary child directories just because they are empty.
+                if ((await fs.readdir(folder)).length) continue;
                 if (await removeWithRetry(folder)) {
                     C.record(this.state, `${show.title}：已清理空番剧目录`);
                 }
@@ -3253,7 +3252,11 @@ class AniLink extends ObsidianPlugin {
     async cleanupWatched(s, episodes, completed = false, retryHashes) {
         if (this.state.settings.cleanupMode === "none")
             return;
-        const watched = (episode) => episode.watched && episodes.includes(episode);
+        const watched = (episode) => !this.disposed && episode.watched && episodes.includes(episode) && (!completed || Number(s.status) === 2);
+        const shared = this.state.shows.filter(other => other.id !== s.id).flatMap(allFiles);
+        const protectedPaths = new Set([...shared, ...(s.unmatched || [])]
+            .filter(file => file.path).map(file => C.mediaPathKey(file.path)));
+        const sharedHashes = new Set(shared.filter(file => file.hash).map(file => file.hash.toLowerCase()));
         for (const episode of retryHashes ? [] : episodes.filter(watched)) {
             for (const file of [...(episode.files || [])]) {
                 if (file.progress !== 1 || file.localExists === false || (file.hash && !file.localOnly))
@@ -3263,7 +3266,7 @@ class AniLink extends ObsidianPlugin {
                     if (C.localMediaIdentity(stat) !== file.localIdentity)
                         continue;
                 }
-                if (!watched(episode))
+                if (!watched(episode) || (file.path && protectedPaths.has(C.mediaPathKey(file.path))))
                     continue;
                 if (file.remotePath)
                     await this.deleteRemoteMedia(file);
@@ -3302,6 +3305,8 @@ class AniLink extends ObsidianPlugin {
         for (const hash of hashes) {
             const qb = this.qb();
             const group = files.filter((f) => f.hash === hash);
+            if (sharedHashes.has(String(hash).toLowerCase()) || group.some(file => file.path && protectedPaths.has(C.mediaPathKey(file.path))))
+                continue;
             if (group.some((f) => f.progress !== 1 || f.localExists === false ||
                 !s.episodes.some((e) => watched(e) && e.id === f.episodeId))) {
                 C.record(this.state, "已保留含未看或未识别分集的下载任务");
@@ -3732,14 +3737,20 @@ class AniLink extends ObsidianPlugin {
         const store = C.remoteMediaStore(settings);
         if (file.remoteStore && file.remoteStore !== store)
             throw Error("视频绑定在另一远程媒体库");
-        const key = crypto.createHash("sha256").update(store + "\n" + file.remotePath).digest("hex");
-        file.path = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "media-cache", key, path.posix.basename(file.remotePath));
-        await fs.mkdir(path.dirname(file.path), { recursive: true });
-        const copy = async (source, target) => {
+        const remotePath = file.remotePath;
+        const checkStore = () => {
+            if (this.disposed || file.remotePath !== remotePath || C.remoteMediaStore(this.state.settings) !== store)
+                throw Error("远程媒体库已切换，请重新选择视频");
+        };
+        const key = crypto.createHash("sha256").update(JSON.stringify([store, settings.remoteUser, remotePath])).digest("hex");
+        const targetPath = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "media-cache", key, path.posix.basename(remotePath));
+        await fs.mkdir(path.dirname(targetPath), { recursive: true });
+        const copy = async (source, target, replace = false) => {
             const temporary = target + "." + crypto.randomUUID() + ".part";
             try {
                 await this.remoteCommand(settings, ["copyto", this.remoteTarget(source), temporary]);
-                await (this.mediaOperation ? this.mediaOperation("move", temporary, target) : fs.rename(temporary, target));
+                checkStore();
+                await (this.mediaOperation ? this.mediaOperation(replace ? "replaceCache" : "move", temporary, target) : fs.rename(temporary, target));
             }
             finally {
                 await fs.unlink(temporary).catch(() => { });
@@ -3747,7 +3758,7 @@ class AniLink extends ObsidianPlugin {
         };
         const directory = path.posix.dirname(file.remotePath);
         const remoteName = path.posix.basename(file.remotePath);
-        const localExists = await fs.access(file.path).then(() => true, () => false);
+        const localExists = await fs.lstat(targetPath).then(info => info.isFile(), () => false);
         let dirRows = null;
         let remoteSignature = "";
         try {
@@ -3760,14 +3771,17 @@ class AniLink extends ObsidianPlugin {
             if (!localExists)
                 throw Error("远程视频不可达且本地无有效缓存");
         }
-        const staleVideo = localExists && remoteSignature && file.remoteSignature && file.remoteSignature !== remoteSignature;
+        checkStore();
+        const staleVideo = !!(localExists && remoteSignature && file.remoteSignature !== remoteSignature);
         if (!localExists || staleVideo) {
-            await copy(file.remotePath, file.path);
+            await copy(remotePath, targetPath, staleVideo);
             if (staleVideo) {
-                await fs.unlink(file.path + ".anilink.xml").catch(() => { void 0; });
-                await fs.unlink(file.path.replace(/\.[^.]+$/, ".xml")).catch(() => { void 0; });
+                await fs.unlink(targetPath + ".anilink.xml").catch(() => { void 0; });
+                await fs.unlink(targetPath.replace(/\.[^.]+$/, ".xml")).catch(() => { void 0; });
             }
         }
+        checkStore();
+        Object.assign(file, { path: targetPath, remoteStore: store });
         if (remoteSignature)
             file.remoteSignature = remoteSignature;
         const exactXml = file.path + ".anilink.xml";
@@ -3792,6 +3806,9 @@ class AniLink extends ObsidianPlugin {
         catch (error) {
             C.record(this.state, "远程弹幕读取失败：" + error.message);
         }
+        finally {
+            checkStore();
+        }
     }
     async deleteRemoteMedia(file) {
         const settings = { ...this.state.settings };
@@ -3801,6 +3818,8 @@ class AniLink extends ObsidianPlugin {
             throw Error("视频绑定在另一远程媒体库");
         const directory = path.posix.dirname(file.remotePath);
         const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+        if (this.disposed || file.remoteStore !== C.remoteMediaStore(this.state.settings))
+            throw Error("远程媒体库已切换，已取消删除");
         const companions = remoteDanmakuNames(file.remotePath, rows);
         await this.remoteCommand(settings, ["deletefile", this.remoteTarget(file.remotePath)]);
         for (const name of companions) {
@@ -4186,34 +4205,36 @@ class AniLink extends ObsidianPlugin {
         return checked;
     }
     async openDownloader({ refreshSubscriptions = true } = {}) {
-        const exe = this.state.settings.qbExe;
+        const { qbExe: exe, qbProfile, qbUrl } = this.state.settings;
         if (!exe)
             throw Error("请在连接配置中选择qBittorrent程序路径");
         await fs.access(exe);
-        const wasRunning = await this.qb().call("app/version").then(() => true, (err) => !/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(String(err?.message || "")));
-        const args = this.state.settings.qbProfile ? ["--profile=" + this.state.settings.qbProfile, "--no-splash"] : ["--no-splash"];
-        const spawnedChild: any = await new Promise((resolve, reject) => {
-            const macApplication = process.platform === "darwin" && exe.endsWith(".app");
-            const child = execFile(macApplication ? "open" : exe, macApplication ? ["-a", exe, "--args", ...args] : args, { windowsHide: false }, () => { });
-            child.once("error", reject);
-            child.once("spawn", () => resolve(child));
+        const client = this.qb();
+        const wasRunning = await client.call("app/version").then(() => true, (err) => !/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(String(err?.message || "")));
+        const endpoint = qbUrl ? new URL(qbUrl) : undefined;
+        const local = !endpoint || ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname);
+        const launch = !wasRunning && local;
+        const bundle = process.platform === "darwin" && /[.]app\/?$/i.test(exe);
+        const args = qbProfile ? ["--profile=" + qbProfile, "--no-splash"] : ["--no-splash"];
+        if (launch && process.platform === "darwin" && endpoint?.port)
+            args.push("--webui-port=" + endpoint.port);
+        // Track the bundle executable itself. LaunchServices' open exits immediately.
+        const child = await new Promise<import("node:child_process").ChildProcess>((resolve, reject) => {
+            const proc = bundle && launch
+                ? spawn(path.join(exe, "Contents", "MacOS", "qbittorrent"), args, { stdio: "ignore" })
+                : execFile(bundle ? "open" : exe, bundle ? ["-a", exe] : args, { windowsHide: false }, () => { });
+            proc.once("error", reject);
+            proc.once("spawn", () => resolve(proc));
         });
-        const qbHost = (() => {
-            try { return new URL(this.state.settings.qbUrl || "").hostname; }
-            catch { return ""; }
-        })();
-        const isLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(qbHost);
-        if (!wasRunning && (isLoopback || !this.state.settings.qbUrl)) {
+        if (launch && !this.disposed && qbUrl === this.state.settings.qbUrl) {
+            this.revokeDownloaderOwnership?.();
             this.downloaderStartedByAniLink = true;
-            this.ownedQbProcess = {
-                pid: spawnedChild?.pid || 0,
-                startedAt: Date.now(),
-                url: String(this.state.settings.qbUrl || "").trim(),
-            };
-            spawnedChild?.once?.("exit", () => {
-                if (this.ownedQbProcess?.pid === spawnedChild.pid)
+            this.ownedQbProcess = child;
+            child.once("exit", () => {
+                if (this.ownedQbProcess === child)
                     this.revokeDownloaderOwnership?.();
             });
+            this.ownedQbClient = client;
         }
         if (refreshSubscriptions) {
             await this.waitForDownloader();
@@ -4657,7 +4678,7 @@ class AniLink extends ObsidianPlugin {
         });
         this.register(() => this.app.workspace.offref(event));
     }
-    async cleanupShow(show, { allowStart = false, deleteWholeFolder = false } = {}) {
+    async cleanupShow(show: AniLinkData.Show, { allowStart = false, deleteWholeFolder = false } = {}) {
         if (Number(show.status) !== 5) {
             show.cleanupPending = false;
             delete show.cleanupRevision;
@@ -4681,6 +4702,9 @@ class AniLink extends ObsidianPlugin {
             if (!stillValid())
                 return false;
             const root = path.resolve(this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
+            if (show.episodes.some(ep => ep.files?.some(file => file.path && !file.remotePath)) &&
+                !await fs.stat(root).then(st => st.isDirectory(), () => false))
+                throw Error("下载目录离线，已暂缓清理");
             const configured = show.subscription.savePath;
             const folder = path.resolve(configured || await this.showFolder(show, root));
             if (!stillValid())
@@ -4711,10 +4735,18 @@ class AniLink extends ObsidianPlugin {
             }
             if (folderShared && deleteWholeFolder)
                 throw Error("其他番剧仍使用该文件夹，整目录删除已拒绝");
-            const ownedFiles = allFiles(show).filter((file) => file.path && !file.remotePath && !otherFileKeys.has(normKey(file.path)));
+            const bound = show.episodes.flatMap((ep) => ep.files || []);
+            const protectedFiles = show.unmatched || [];
+            for (const file of protectedFiles)
+                if (file.path)
+                    otherFileKeys.add(normKey(file.path));
+            const protectedHashes = new Set([...protectedFiles, ...this.state.shows
+                .filter(other => other.id !== show.id).flatMap(allFiles)]
+                .map(file => file.hash?.toLowerCase()).filter(Boolean));
+            const ownedFiles = bound.filter(file => file.path && !file.remotePath && !otherFileKeys.has(normKey(file.path)));
             const hashes = [
-                ...new Set(allFiles(show)
-                    .filter((file) => file.hash && !file.localOnly)
+                ...new Set(ownedFiles
+                    .filter((file) => file.hash && !file.localOnly && !protectedHashes.has(file.hash.toLowerCase()))
                     .map((file) => file.hash)),
             ];
             if (show.subscription.feed || hashes.length) {
@@ -4733,16 +4765,21 @@ class AniLink extends ObsidianPlugin {
             }
             if (!stillValid())
                 return false;
-            const unlinkGuarded = async (targetPath) => {
+            const unlinkGuarded = async (targetPath: string, identity?: string) => {
                 if (!stillValid())
                     return;
-                const exists = await fs.lstat(targetPath).then((st) => st.isFile() && !st.isSymbolicLink(), () => false);
-                if (!exists)
-                    return;
+                const info = await fs.lstat(targetPath).catch((error) => {
+                    if (error.code !== "ENOENT") throw error;
+                });
+                if (!info?.isFile() || info.isSymbolicLink() || !stillValid() || otherFileKeys.has(normKey(targetPath)))
+                    return false;
+                if (identity && C.localMediaIdentity(info) !== identity)
+                    throw Error("视频文件已变化，请刷新后再操作");
                 if (this.mediaOperation)
                     await this.mediaOperation("unlink", targetPath);
                 else
                     await fs.unlink(targetPath);
+                return true;
             };
             for (const file of ownedFiles) {
                 if (!stillValid())
@@ -4751,18 +4788,14 @@ class AniLink extends ObsidianPlugin {
                 const fileKey = normKey(resolvedFile);
                 if (!fileKey.startsWith(folderKey + "/") && fileKey !== folderKey)
                     continue;
-                await unlinkGuarded(resolvedFile);
-                for (const xmlPath of await pairedDanmakuPaths(resolvedFile))
-                    await unlinkGuarded(xmlPath).catch(() => { void 0; });
+                if (!await unlinkGuarded(resolvedFile, file.localIdentity)) continue;
+                for (const xmlPath of await pairedDanmakuPaths(file))
+                    if (xmlPath === file.danmakuPath || xmlPath === file.path + ".anilink.xml")
+                        await unlinkGuarded(xmlPath).catch(() => { void 0; });
             }
             if (!stillValid())
                 return false;
-            if (deleteWholeFolder && !folderShared) {
-                const st = await fs.lstat(folder).catch(() => null);
-                if (st && st.isDirectory() && !st.isSymbolicLink())
-                    await fs.rm(folder, { recursive: true, force: true });
-            }
-            else if (!folderShared) {
+            if (!folderShared && ownedFiles.length) {
                 if (this.mediaOperation)
                     await this.mediaOperation("rmdir", folder).catch((e) => {
                         if (e?.code !== "ENOTEMPTY" && e?.code !== "ENOENT")
@@ -4778,7 +4811,6 @@ class AniLink extends ObsidianPlugin {
                 return false;
             for (const episode of show.episodes)
                 episode.files = [];
-            show.unmatched = [];
             show.subscription.feed = "";
             show.cleanupPending = false;
             delete show.cleanupRevision;
@@ -4793,7 +4825,7 @@ class AniLink extends ObsidianPlugin {
     async retryPendingCleanup() {
         let cleared = false;
         for (const show of this.state.shows.filter((s) => s.cleanupPending)) {
-            if (Number(show.status) !== 5) {
+            if (Number(show.status) !== 5 || (show.cleanupRevision !== undefined && show.cleanupRevision !== (show.localRevision || 0))) {
                 show.cleanupPending = false;
                 delete show.cleanupRevision;
                 cleared = true;
@@ -5101,7 +5133,6 @@ class AniLink extends ObsidianPlugin {
         if (!this.downloaderStarting)
             this.downloaderStarting = (async () => {
                 await this.openDownloader({ refreshSubscriptions: false });
-                this.downloaderStartedByAniLink = true;
                 await this.waitForDownloader();
             })().finally(() => {
                 this.downloaderStarting = null;

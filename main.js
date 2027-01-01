@@ -636,6 +636,7 @@ async function identifyDownload(host, show, task, videos, lookup) {
   const mapped = knownCoordinates(show, task.hash, videos);
   if (!mapped && !hasEpisodeTag && host.taskReceipt && !show.releaseBindings?.[task.hash.toLowerCase()]) {
     const saved = await host.taskReceipt(show.id, torrentTaskHashes(task));
+    if (!current()) return;
     if (saved && show.episodes.some((ep) => ep.id === saved.episode)) {
       identified.rssEpisodeId = saved.episode;
       identified.rssSingleEpisode = saved.single;
@@ -818,6 +819,9 @@ async function playLocal(s, e, f, showOpenedNotice = true, danmakuPath) {
       C.record(this.state, "\u81EA\u52A8\u9009\u62E9\u5B57\u5E55\u5931\u8D25\uFF1A" + String(error));
     }
   }
+  if (this.disposed) return;
+  if (f.remotePath && f.remoteStore !== C.remoteMediaStore(this.state.settings))
+    throw Error("\u8FDC\u7A0B\u5A92\u4F53\u5E93\u5DF2\u5207\u6362\uFF0C\u5DF2\u53D6\u6D88\u64AD\u653E");
   const launch = C.playerLaunch(exe, process.platform, f.path, files);
   await new Promise((resolve, reject) => {
     let settled = false;
@@ -831,14 +835,18 @@ async function playLocal(s, e, f, showOpenedNotice = true, danmakuPath) {
       settled = true;
       reject(err);
     });
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       if (settled) return;
-      if (typeof code === "number" && code !== 0) {
+      if (signal || code !== 0) {
         settled = true;
-        reject(Error(`\u64AD\u653E\u5668\u542F\u52A8\u5931\u8D25\uFF08\u9000\u51FA\u7801 ${code}\uFF09`));
+        reject(Error(`\u64AD\u653E\u5668\u542F\u52A8\u5931\u8D25\uFF08${signal || "\u9000\u51FA\u7801 " + code}\uFF09`));
+      } else if (launch.command === "open") {
+        settled = true;
+        resolve();
       }
     });
     child.once("spawn", () => {
+      if (launch.command === "open") return;
       const timer = (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -848,6 +856,7 @@ async function playLocal(s, e, f, showOpenedNotice = true, danmakuPath) {
       if (typeof timer !== "number") timer.unref?.();
     });
   });
+  if (this.disposed) return;
   C.record(
     this.state,
     `\u5DF2\u4EA4\u7ED9${this.localPlayerName()}\uFF1A${s.title} \u7B2C ${e.sort} \u96C6`
@@ -2245,16 +2254,14 @@ function torrentFilePath(directory, name, settings) {
 function remoteMediaStore(settings) {
   const protocol = settings.remoteProtocol || "webdav";
   const address = String(settings.remoteAddress || "").trim();
-  if (!address) return protocol;
-  const url = new URL(address.includes("://") ? address : protocol + "://" + address);
+  const url = address ? new URL(address.includes("://") ? address : protocol + "://" + address) : null;
   const root = remoteMediaPath(settings.remoteDirectory || "") || "/";
-  const rawUser = String(settings.remoteUsername || "").trim().toLowerCase();
+  const rawUser = String(settings.remoteUser ?? settings.remoteUsername ?? "");
   const acct = rawUser ? accountTag("u:" + rawUser).replace(/^acct:/, "u:") : "u:anon";
   return (
     protocol +
     ":" +
-    url.host.toLowerCase() +
-    url.pathname.replace(/\/+$/, "") +
+    (url ? url.protocol + "//" + url.host.toLowerCase() + url.pathname.replace(/\/+$/, "") : "") +
     "#root=" +
     root +
     "#acct=" +
@@ -2384,11 +2391,13 @@ function formatDate(value, format = "yyyy/mm/dd") {
 }
 
 // Persist stable torrent coordinates independently of the active media list.
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article} row */
 function releaseEpisode(show, row) {
   const explicit = rssEpisodeId(show, row);
   if (explicit !== undefined) return explicit;
   return resolveEpisode(show, row.title)?.id;
 }
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article[]} rows */
 function missingReleases(show, rows) {
   const sub = show.subscription;
   const candidates = new Map(), rejected = new Set();
@@ -2416,6 +2425,7 @@ function missingReleases(show, rows) {
   }
   return [...candidates.values()].filter(item => !rejected.has(item.key));
 }
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article[]} rows @param {boolean} connected */
 function subscriptionHealth(show, rows, connected) {
   const messages = [];
   const episodes = show.episodes.filter(e => !e.watched);
@@ -3182,17 +3192,21 @@ class Dashboard extends ItemView {
   }
   alignDashboard(scroll) {
     const root = this.contentEl;
+    const view = root.ownerDocument?.defaultView || window;
     root.querySelector(".al-cards").scrollTop = scroll;
     this.alignWorkspace = () => {
       if (Platform.isMobile)
         return;
       const cards = root.querySelector(".al-cards"), head = root.querySelector(".al-detail-head");
-      if (!cards || !head)
+      if (!cards || !head || !head.offsetWidth || !cards.offsetWidth) {
+        root.style.removeProperty("--al-shelf-extra");
+        root.style.removeProperty("--al-detail-head-height");
         return;
+      }
       const extra = parseFloat(root.style.getPropertyValue("--al-shelf-extra")) || 0;
       const headTop = head.getBoundingClientRect().top;
-      const cardTop = cards.getBoundingClientRect().top + parseFloat(window.getComputedStyle(cards).paddingTop) - extra;
-      const hs = window.getComputedStyle(head);
+      const cardTop = cards.getBoundingClientRect().top + parseFloat(view.getComputedStyle(cards).paddingTop) - extra;
+      const hs = view.getComputedStyle(head);
       const rowHeights = hs.gridTemplateRows.split(" ").map(parseFloat).filter(Number.isFinite);
       const naturalBottom = headTop + rowHeights.reduce((a, b) => a + b, 0) + Math.max(0, rowHeights.length - 1) * (parseFloat(hs.rowGap) || 0) + parseFloat(hs.paddingTop) + parseFloat(hs.paddingBottom) + 4;
       const target = Math.max(cardTop, naturalBottom);
@@ -3205,17 +3219,17 @@ class Dashboard extends ItemView {
       const resize = () => {
         if (this.alignFrame)
           return;
-        this.alignFrame = window.requestAnimationFrame(() => {
+        this.alignFrame = view.requestAnimationFrame(() => {
           this.alignFrame = 0;
           if (this.contentEl?.isConnected)
             this.alignWorkspace();
         });
       };
-      window.addEventListener("resize", resize);
+      view.addEventListener("resize", resize);
       this.register(() => {
-        window.removeEventListener("resize", resize);
+        view.removeEventListener("resize", resize);
         if (this.alignFrame) {
-          window.cancelAnimationFrame(this.alignFrame);
+          view.cancelAnimationFrame(this.alignFrame);
           this.alignFrame = 0;
         }
       });
@@ -3446,41 +3460,54 @@ class Dashboard extends ItemView {
     window.requestAnimationFrame(update);
   }
   fitInformation() {
+    if (Platform.isMobile) return;
     const root = this.contentEl;
+    const view = root.ownerDocument.defaultView || window;
     this.fitInformation = () => {
-      if (Platform.isMobile)
-        return;
       const detail = root.querySelector(".al-detail");
       const head = root.querySelector(".al-detail-head");
       const top = root.querySelector(".al-top>.al-actions");
-      if (detail && top) {
-        const probe = root.ownerDocument.createElement("div");
-        probe.classList.add("al-scrollbar-probe");
-        root.appendChild(probe);
-        const gutter = probe.offsetWidth - probe.clientWidth;
-        probe.remove();
-        const style = window.getComputedStyle(detail);
-        const right = detail.getBoundingClientRect().right - parseFloat(style.paddingRight || "0") - parseFloat(style.borderRightWidth || "0") - gutter;
-        for (const element of [head, top].filter(Boolean)) {
-          element.style.setProperty("padding-right", Math.max(0, element.getBoundingClientRect().right - right) + "px");
-        }
+      if (!detail?.offsetWidth || !top?.offsetWidth) {
+        top?.style.removeProperty("padding-right");
+        head?.style.removeProperty("padding-right");
+        return;
+      }
+      const probe = root.ownerDocument.createElement("div");
+      probe.classList.add("al-scrollbar-probe");
+      root.appendChild(probe);
+      const gutter = probe.offsetWidth - probe.clientWidth;
+      probe.remove();
+      const style = view.getComputedStyle(detail);
+      const rect = detail.getBoundingClientRect();
+      const scale = rect.width / detail.offsetWidth || 1;
+      const right = rect.right / scale - parseFloat(style.paddingRight || "0") - parseFloat(style.borderRightWidth || "0") - gutter;
+      for (const element of [head, top].filter(Boolean)) {
+        element.style.setProperty("padding-right", Math.max(0, element.getBoundingClientRect().right / scale - right) + "px");
       }
       const body = root.querySelector(".al-flat-workspace"), panel = root.querySelector(".al-section-trend");
       if (!body || !panel)
         return;
-      const height = body.clientHeight - parseFloat(window.getComputedStyle(body).paddingBottom || "0") - ((root.querySelector(".al-card") || body).getBoundingClientRect().top - body.getBoundingClientRect().top);
+      const height = body.clientHeight - parseFloat(view.getComputedStyle(body).paddingBottom || "0") - ((root.querySelector(".al-card") || body).getBoundingClientRect().top - body.getBoundingClientRect().top) / scale;
       panel.style.maxHeight = height + "px";
       panel.style.setProperty("height", height + "px");
       for (const guest of panel.querySelectorAll("webview, iframe"))
         guest.style.setProperty("height", Math.max(120, height - 70) + "px");
     };
-    if (!this.informationSizeObserver) {
-      this.informationSizeObserver = true;
-      const resize = () => window.requestAnimationFrame(() => this.fitInformation());
-      window.addEventListener("resize", resize);
-      this.register(() => window.removeEventListener("resize", resize));
-    }
-    window.requestAnimationFrame(() => this.fitInformation());
+    let frame = 0;
+    const resize = () => {
+      if (frame) return;
+      frame = view.requestAnimationFrame(() => {
+        frame = 0;
+        if (root.isConnected) this.fitInformation();
+      });
+    };
+    const observer = new view.ResizeObserver(resize);
+    observer.observe(root);
+    this.register(() => {
+      observer.disconnect();
+      if (frame) view.cancelAnimationFrame(frame);
+    });
+    resize();
   }
   renderCleanSubscription(el, show) {
     this.renderVisibleTrend(el, show);
@@ -5174,8 +5201,12 @@ class AniLink extends ObsidianPlugin {
     const local = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(new URL(settings.qbUrl || "http://127.0.0.1").hostname);
     if (!settings.downloadRoot || local && !C.isLocalPath(settings.downloadRoot))
       settings.downloadRoot = preferences.save_path || path.join(os.homedir(), "Videos", "Anime");
-    if (C.isLocalPath(settings.downloadRoot))
-      await fs.mkdir(settings.downloadRoot, { recursive: true });
+    if (C.isLocalPath(settings.downloadRoot)) {
+      if (this.ensureDownloadFolder)
+        await this.ensureDownloadFolder(settings.downloadRoot);
+      else
+        await fs.mkdir(settings.downloadRoot, { recursive: true });
+    }
     await this.qb().call("app/setPreferences", {
       json: JSON.stringify({
         rss_processing_enabled: true,
@@ -5571,7 +5602,10 @@ class AniLink extends ObsidianPlugin {
       return existing.save_path;
     }
     const folder = await this.showFolder(s, this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
-    await fs.mkdir(folder, { recursive: true });
+    if (this.ensureDownloadFolder)
+      await this.ensureDownloadFolder(folder);
+    else
+      await fs.mkdir(folder, { recursive: true });
     const cats = await qb.call("torrents/categories");
     if (!cats[C.feedPath(s)])
       await qb.call("torrents/createCategory", {
@@ -6558,11 +6592,6 @@ class AniLink extends ObsidianPlugin {
       return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
     };
     const candidates = /* @__PURE__ */ new Set();
-    for (const r of configuredRoots) {
-      const sf = await this.showFolder(show, r).catch(() => null);
-      if (sf && C.isLocalPath(sf))
-        candidates.add(path.resolve(sf));
-    }
     for (const ef of [show.subscription?.savePath, ...extraFolders || []]) {
       if (ef && C.isLocalPath(ef))
         candidates.add(path.resolve(ef));
@@ -6572,6 +6601,7 @@ class AniLink extends ObsidianPlugin {
       for (let i = 0; i < delays.length; i++) {
         if (delays[i])
           await new Promise((r) => (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(r, delays[i]));
+        if (this.disposed || Number(show.status) !== 2) return false;
         try {
           await (this.mediaOperation ? this.mediaOperation("rmdir", dir) : fs.rmdir(dir));
           return true;
@@ -6597,13 +6627,7 @@ class AniLink extends ObsidianPlugin {
         const [realRoot, realFolder, info] = await Promise.all([fs.realpath(root), fs.realpath(folder), fs.lstat(folder)]);
         if (!info.isDirectory() || info.isSymbolicLink() || !inside(realRoot, realFolder))
           continue;
-        const entries = await fs.readdir(folder, { withFileTypes: true }).catch(() => []);
-        for (const entry of entries) {
-          if (entry.isDirectory() && !entry.isSymbolicLink()) {
-            await removeWithRetry(path.join(folder, entry.name)).catch(() => {
-            });
-          }
-        }
+        if ((await fs.readdir(folder)).length) continue;
         if (await removeWithRetry(folder)) {
           C.record(this.state, `${show.title}\uFF1A\u5DF2\u6E05\u7406\u7A7A\u756A\u5267\u76EE\u5F55`);
         }
@@ -6660,7 +6684,10 @@ class AniLink extends ObsidianPlugin {
   async cleanupWatched(s, episodes, completed = false, retryHashes) {
     if (this.state.settings.cleanupMode === "none")
       return;
-    const watched = (episode) => episode.watched && episodes.includes(episode);
+    const watched = (episode) => !this.disposed && episode.watched && episodes.includes(episode) && (!completed || Number(s.status) === 2);
+    const shared = this.state.shows.filter((other) => other.id !== s.id).flatMap(allFiles);
+    const protectedPaths = new Set([...shared, ...s.unmatched || []].filter((file) => file.path).map((file) => C.mediaPathKey(file.path)));
+    const sharedHashes = new Set(shared.filter((file) => file.hash).map((file) => file.hash.toLowerCase()));
     for (const episode of retryHashes ? [] : episodes.filter(watched)) {
       for (const file of [...episode.files || []]) {
         if (file.progress !== 1 || file.localExists === false || file.hash && !file.localOnly)
@@ -6670,7 +6697,7 @@ class AniLink extends ObsidianPlugin {
           if (C.localMediaIdentity(stat) !== file.localIdentity)
             continue;
         }
-        if (!watched(episode))
+        if (!watched(episode) || file.path && protectedPaths.has(C.mediaPathKey(file.path)))
           continue;
         if (file.remotePath)
           await this.deleteRemoteMedia(file);
@@ -6705,6 +6732,8 @@ class AniLink extends ObsidianPlugin {
     for (const hash of hashes) {
       const qb = this.qb();
       const group = files.filter((f) => f.hash === hash);
+      if (sharedHashes.has(String(hash).toLowerCase()) || group.some((file) => file.path && protectedPaths.has(C.mediaPathKey(file.path))))
+        continue;
       if (group.some((f) => f.progress !== 1 || f.localExists === false || !s.episodes.some((e) => watched(e) && e.id === f.episodeId))) {
         C.record(this.state, "\u5DF2\u4FDD\u7559\u542B\u672A\u770B\u6216\u672A\u8BC6\u522B\u5206\u96C6\u7684\u4E0B\u8F7D\u4EFB\u52A1");
         continue;
@@ -7113,14 +7142,20 @@ class AniLink extends ObsidianPlugin {
     const store = C.remoteMediaStore(settings);
     if (file.remoteStore && file.remoteStore !== store)
       throw Error("\u89C6\u9891\u7ED1\u5B9A\u5728\u53E6\u4E00\u8FDC\u7A0B\u5A92\u4F53\u5E93");
-    const key = crypto.createHash("sha256").update(store + "\n" + file.remotePath).digest("hex");
-    file.path = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "media-cache", key, path.posix.basename(file.remotePath));
-    await fs.mkdir(path.dirname(file.path), { recursive: true });
-    const copy = async (source, target) => {
+    const remotePath = file.remotePath;
+    const checkStore = () => {
+      if (this.disposed || file.remotePath !== remotePath || C.remoteMediaStore(this.state.settings) !== store)
+        throw Error("\u8FDC\u7A0B\u5A92\u4F53\u5E93\u5DF2\u5207\u6362\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u89C6\u9891");
+    };
+    const key = crypto.createHash("sha256").update(JSON.stringify([store, settings.remoteUser, remotePath])).digest("hex");
+    const targetPath = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "media-cache", key, path.posix.basename(remotePath));
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const copy = async (source, target, replace = false) => {
       const temporary = target + "." + crypto.randomUUID() + ".part";
       try {
         await this.remoteCommand(settings, ["copyto", this.remoteTarget(source), temporary]);
-        await (this.mediaOperation ? this.mediaOperation("move", temporary, target) : fs.rename(temporary, target));
+        checkStore();
+        await (this.mediaOperation ? this.mediaOperation(replace ? "replaceCache" : "move", temporary, target) : fs.rename(temporary, target));
       } finally {
         await fs.unlink(temporary).catch(() => {
         });
@@ -7128,7 +7163,7 @@ class AniLink extends ObsidianPlugin {
     };
     const directory = path.posix.dirname(file.remotePath);
     const remoteName = path.posix.basename(file.remotePath);
-    const localExists = await fs.access(file.path).then(() => true, () => false);
+    const localExists = await fs.lstat(targetPath).then((info) => info.isFile(), () => false);
     let dirRows = null;
     let remoteSignature = "";
     try {
@@ -7140,16 +7175,19 @@ class AniLink extends ObsidianPlugin {
       if (!localExists)
         throw Error("\u8FDC\u7A0B\u89C6\u9891\u4E0D\u53EF\u8FBE\u4E14\u672C\u5730\u65E0\u6709\u6548\u7F13\u5B58");
     }
-    const staleVideo = localExists && remoteSignature && file.remoteSignature && file.remoteSignature !== remoteSignature;
+    checkStore();
+    const staleVideo = !!(localExists && remoteSignature && file.remoteSignature !== remoteSignature);
     if (!localExists || staleVideo) {
-      await copy(file.remotePath, file.path);
+      await copy(remotePath, targetPath, staleVideo);
       if (staleVideo) {
-        await fs.unlink(file.path + ".anilink.xml").catch(() => {
+        await fs.unlink(targetPath + ".anilink.xml").catch(() => {
         });
-        await fs.unlink(file.path.replace(/\.[^.]+$/, ".xml")).catch(() => {
+        await fs.unlink(targetPath.replace(/\.[^.]+$/, ".xml")).catch(() => {
         });
       }
     }
+    checkStore();
+    Object.assign(file, { path: targetPath, remoteStore: store });
     if (remoteSignature)
       file.remoteSignature = remoteSignature;
     const exactXml = file.path + ".anilink.xml";
@@ -7173,6 +7211,8 @@ class AniLink extends ObsidianPlugin {
         await fs.copyFile(exactXml, legacyXml);
     } catch (error) {
       C.record(this.state, "\u8FDC\u7A0B\u5F39\u5E55\u8BFB\u53D6\u5931\u8D25\uFF1A" + error.message);
+    } finally {
+      checkStore();
     }
   }
   async deleteRemoteMedia(file) {
@@ -7183,6 +7223,8 @@ class AniLink extends ObsidianPlugin {
       throw Error("\u89C6\u9891\u7ED1\u5B9A\u5728\u53E6\u4E00\u8FDC\u7A0B\u5A92\u4F53\u5E93");
     const directory = path.posix.dirname(file.remotePath);
     const rows = JSON.parse(await this.remoteCommand(settings, ["lsjson", this.remoteTarget(directory), "--files-only"]));
+    if (this.disposed || file.remoteStore !== C.remoteMediaStore(this.state.settings))
+      throw Error("\u8FDC\u7A0B\u5A92\u4F53\u5E93\u5DF2\u5207\u6362\uFF0C\u5DF2\u53D6\u6D88\u5220\u9664");
     const companions = remoteDanmakuNames(file.remotePath, rows);
     await this.remoteCommand(settings, ["deletefile", this.remoteTarget(file.remotePath)]);
     for (const name of companions) {
@@ -7590,38 +7632,34 @@ class AniLink extends ObsidianPlugin {
     return checked;
   }
   async openDownloader({ refreshSubscriptions = true } = {}) {
-    const exe = this.state.settings.qbExe;
+    const { qbExe: exe, qbProfile, qbUrl } = this.state.settings;
     if (!exe)
       throw Error("\u8BF7\u5728\u8FDE\u63A5\u914D\u7F6E\u4E2D\u9009\u62E9qBittorrent\u7A0B\u5E8F\u8DEF\u5F84");
     await fs.access(exe);
-    const wasRunning = await this.qb().call("app/version").then(() => true, (err) => !/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(String(err?.message || "")));
-    const args = this.state.settings.qbProfile ? ["--profile=" + this.state.settings.qbProfile, "--no-splash"] : ["--no-splash"];
-    const spawnedChild = await new Promise((resolve, reject) => {
-      const macApplication = process.platform === "darwin" && exe.endsWith(".app");
-      const child = execFile(macApplication ? "open" : exe, macApplication ? ["-a", exe, "--args", ...args] : args, { windowsHide: false }, () => {
+    const client = this.qb();
+    const wasRunning = await client.call("app/version").then(() => true, (err) => !/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(String(err?.message || "")));
+    const endpoint = qbUrl ? new URL(qbUrl) : void 0;
+    const local = !endpoint || ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname);
+    const launch = !wasRunning && local;
+    const bundle = process.platform === "darwin" && /[.]app\/?$/i.test(exe);
+    const args = qbProfile ? ["--profile=" + qbProfile, "--no-splash"] : ["--no-splash"];
+    if (launch && process.platform === "darwin" && endpoint?.port)
+      args.push("--webui-port=" + endpoint.port);
+    const child = await new Promise((resolve, reject) => {
+      const proc = bundle && launch ? spawn(path.join(exe, "Contents", "MacOS", "qbittorrent"), args, { stdio: "ignore" }) : execFile(bundle ? "open" : exe, bundle ? ["-a", exe] : args, { windowsHide: false }, () => {
       });
-      child.once("error", reject);
-      child.once("spawn", () => resolve(child));
+      proc.once("error", reject);
+      proc.once("spawn", () => resolve(proc));
     });
-    const qbHost = (() => {
-      try {
-        return new URL(this.state.settings.qbUrl || "").hostname;
-      } catch {
-        return "";
-      }
-    })();
-    const isLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(qbHost);
-    if (!wasRunning && (isLoopback || !this.state.settings.qbUrl)) {
+    if (launch && !this.disposed && qbUrl === this.state.settings.qbUrl) {
+      this.revokeDownloaderOwnership?.();
       this.downloaderStartedByAniLink = true;
-      this.ownedQbProcess = {
-        pid: spawnedChild?.pid || 0,
-        startedAt: Date.now(),
-        url: String(this.state.settings.qbUrl || "").trim()
-      };
-      spawnedChild?.once?.("exit", () => {
-        if (this.ownedQbProcess?.pid === spawnedChild.pid)
+      this.ownedQbProcess = child;
+      child.once("exit", () => {
+        if (this.ownedQbProcess === child)
           this.revokeDownloaderOwnership?.();
       });
+      this.ownedQbClient = client;
     }
     if (refreshSubscriptions) {
       await this.waitForDownloader();
@@ -8051,6 +8089,8 @@ class AniLink extends ObsidianPlugin {
       if (!stillValid())
         return false;
       const root = path.resolve(this.state.settings.downloadRoot || path.join(os.homedir(), "Videos", "Anime"));
+      if (show.episodes.some((ep) => ep.files?.some((file) => file.path && !file.remotePath)) && !await fs.stat(root).then((st) => st.isDirectory(), () => false))
+        throw Error("\u4E0B\u8F7D\u76EE\u5F55\u79BB\u7EBF\uFF0C\u5DF2\u6682\u7F13\u6E05\u7406");
       const configured = show.subscription.savePath;
       const folder = path.resolve(configured || await this.showFolder(show, root));
       if (!stillValid())
@@ -8081,9 +8121,15 @@ class AniLink extends ObsidianPlugin {
       }
       if (folderShared && deleteWholeFolder)
         throw Error("\u5176\u4ED6\u756A\u5267\u4ECD\u4F7F\u7528\u8BE5\u6587\u4EF6\u5939\uFF0C\u6574\u76EE\u5F55\u5220\u9664\u5DF2\u62D2\u7EDD");
-      const ownedFiles = allFiles(show).filter((file) => file.path && !file.remotePath && !otherFileKeys.has(normKey(file.path)));
+      const bound = show.episodes.flatMap((ep) => ep.files || []);
+      const protectedFiles = show.unmatched || [];
+      for (const file of protectedFiles)
+        if (file.path)
+          otherFileKeys.add(normKey(file.path));
+      const protectedHashes = new Set([...protectedFiles, ...this.state.shows.filter((other) => other.id !== show.id).flatMap(allFiles)].map((file) => file.hash?.toLowerCase()).filter(Boolean));
+      const ownedFiles = bound.filter((file) => file.path && !file.remotePath && !otherFileKeys.has(normKey(file.path)));
       const hashes = [
-        ...new Set(allFiles(show).filter((file) => file.hash && !file.localOnly).map((file) => file.hash))
+        ...new Set(ownedFiles.filter((file) => file.hash && !file.localOnly && !protectedHashes.has(file.hash.toLowerCase())).map((file) => file.hash))
       ];
       if (show.subscription.feed || hashes.length) {
         await this.ensureDownloader({ allowStart });
@@ -8101,16 +8147,21 @@ class AniLink extends ObsidianPlugin {
       }
       if (!stillValid())
         return false;
-      const unlinkGuarded = async (targetPath) => {
+      const unlinkGuarded = async (targetPath, identity) => {
         if (!stillValid())
           return;
-        const exists = await fs.lstat(targetPath).then((st) => st.isFile() && !st.isSymbolicLink(), () => false);
-        if (!exists)
-          return;
+        const info = await fs.lstat(targetPath).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (!info?.isFile() || info.isSymbolicLink() || !stillValid() || otherFileKeys.has(normKey(targetPath)))
+          return false;
+        if (identity && C.localMediaIdentity(info) !== identity)
+          throw Error("\u89C6\u9891\u6587\u4EF6\u5DF2\u53D8\u5316\uFF0C\u8BF7\u5237\u65B0\u540E\u518D\u64CD\u4F5C");
         if (this.mediaOperation)
           await this.mediaOperation("unlink", targetPath);
         else
           await fs.unlink(targetPath);
+        return true;
       };
       for (const file of ownedFiles) {
         if (!stillValid())
@@ -8119,18 +8170,15 @@ class AniLink extends ObsidianPlugin {
         const fileKey = normKey(resolvedFile);
         if (!fileKey.startsWith(folderKey + "/") && fileKey !== folderKey)
           continue;
-        await unlinkGuarded(resolvedFile);
-        for (const xmlPath of await pairedDanmakuPaths(resolvedFile))
-          await unlinkGuarded(xmlPath).catch(() => {
-          });
+        if (!await unlinkGuarded(resolvedFile, file.localIdentity)) continue;
+        for (const xmlPath of await pairedDanmakuPaths(file))
+          if (xmlPath === file.danmakuPath || xmlPath === file.path + ".anilink.xml")
+            await unlinkGuarded(xmlPath).catch(() => {
+            });
       }
       if (!stillValid())
         return false;
-      if (deleteWholeFolder && !folderShared) {
-        const st = await fs.lstat(folder).catch(() => null);
-        if (st && st.isDirectory() && !st.isSymbolicLink())
-          await fs.rm(folder, { recursive: true, force: true });
-      } else if (!folderShared) {
+      if (!folderShared && ownedFiles.length) {
         if (this.mediaOperation)
           await this.mediaOperation("rmdir", folder).catch((e) => {
             if (e?.code !== "ENOTEMPTY" && e?.code !== "ENOENT")
@@ -8146,7 +8194,6 @@ class AniLink extends ObsidianPlugin {
         return false;
       for (const episode of show.episodes)
         episode.files = [];
-      show.unmatched = [];
       show.subscription.feed = "";
       show.cleanupPending = false;
       delete show.cleanupRevision;
@@ -8160,7 +8207,7 @@ class AniLink extends ObsidianPlugin {
   async retryPendingCleanup() {
     let cleared = false;
     for (const show of this.state.shows.filter((s) => s.cleanupPending)) {
-      if (Number(show.status) !== 5) {
+      if (Number(show.status) !== 5 || show.cleanupRevision !== void 0 && show.cleanupRevision !== (show.localRevision || 0)) {
         show.cleanupPending = false;
         delete show.cleanupRevision;
         cleared = true;
@@ -8464,7 +8511,6 @@ class AniLink extends ObsidianPlugin {
     if (!this.downloaderStarting)
       this.downloaderStarting = (async () => {
         await this.openDownloader({ refreshSubscriptions: false });
-        this.downloaderStartedByAniLink = true;
         await this.waitForDownloader();
       })().finally(() => {
         this.downloaderStarting = null;
@@ -10409,7 +10455,7 @@ async function exchange(adapter, folder, device, current, options) {
       }
       throw e;
     }
-    if (doc.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records)) {
+    if (doc?.version !== 1 || !doc.records || typeof doc.records !== "object" || Array.isArray(doc.records)) {
       if (options?.resilient) {
         if (isOwn) ownReadFailed = true;
         skipped.push(path);
@@ -10460,7 +10506,22 @@ async function exchange(adapter, folder, device, current, options) {
       await adapter.write(checkpoint + ".tmp", data);
       if (await adapter.read(checkpoint + ".tmp") !== data)
         throw Error("\u589E\u91CF\u68C0\u67E5\u70B9\u5199\u5165\u4E0D\u5B8C\u6574");
+      for (const oldFile of validOwnFiles) {
+        try {
+          const saved = JSON.parse(await adapter.read(oldFile));
+          if (saved?.version !== 1 || !sameRecords(cache.get(oldFile), saved.records))
+            throw Error("\u589E\u91CF\u5305\u5DF2\u53D8\u5316");
+        } catch (error) {
+          cache.delete(oldFile);
+          await adapter.remove(checkpoint + ".tmp").catch(() => {
+          });
+          if (!options?.resilient) throw error;
+          return { records: union, sent: 0, changed: !sameRecords(current, union), compacted: false, skipped: [...skipped, oldFile] };
+        }
+      }
       await adapter.rename(checkpoint + ".tmp", checkpoint);
+      if (await adapter.read(checkpoint) !== data)
+        throw Error("\u589E\u91CF\u68C0\u67E5\u70B9\u53D1\u5E03\u540E\u6821\u9A8C\u5931\u8D25");
       for (const oldFile of validOwnFiles) {
         if (oldFile !== checkpoint)
           await adapter.remove(oldFile).catch(() => {

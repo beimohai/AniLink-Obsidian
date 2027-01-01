@@ -200,6 +200,7 @@ export async function identifyDownload(
     ]
   ) {
     const saved = await host.taskReceipt(show.id, torrentTaskHashes(task));
+    if (!current()) return;
     if (saved && show.episodes.some((ep) => ep.id === saved.episode)) {
       identified.rssEpisodeId = saved.episode;
       identified.rssSingleEpisode = saved.single;

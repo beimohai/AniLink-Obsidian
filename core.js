@@ -1299,16 +1299,14 @@ function torrentFilePath(directory, name, settings) {
 function remoteMediaStore(settings) {
   const protocol = settings.remoteProtocol || "webdav";
   const address = String(settings.remoteAddress || "").trim();
-  if (!address) return protocol;
-  const url = new URL(address.includes("://") ? address : protocol + "://" + address);
+  const url = address ? new URL(address.includes("://") ? address : protocol + "://" + address) : null;
   const root = remoteMediaPath(settings.remoteDirectory || "") || "/";
-  const rawUser = String(settings.remoteUsername || "").trim().toLowerCase();
+  const rawUser = String(settings.remoteUser ?? settings.remoteUsername ?? "");
   const acct = rawUser ? accountTag("u:" + rawUser).replace(/^acct:/, "u:") : "u:anon";
   return (
     protocol +
     ":" +
-    url.host.toLowerCase() +
-    url.pathname.replace(/\/+$/, "") +
+    (url ? url.protocol + "//" + url.host.toLowerCase() + url.pathname.replace(/\/+$/, "") : "") +
     "#root=" +
     root +
     "#acct=" +
@@ -1438,11 +1436,13 @@ function formatDate(value, format = "yyyy/mm/dd") {
 }
 
 // Persist stable torrent coordinates independently of the active media list.
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article} row */
 function releaseEpisode(show, row) {
   const explicit = rssEpisodeId(show, row);
   if (explicit !== undefined) return explicit;
   return resolveEpisode(show, row.title)?.id;
 }
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article[]} rows */
 function missingReleases(show, rows) {
   const sub = show.subscription;
   const candidates = new Map(), rejected = new Set();
@@ -1470,6 +1470,7 @@ function missingReleases(show, rows) {
   }
   return [...candidates.values()].filter(item => !rejected.has(item.key));
 }
+/** @param {AniLinkData.Show} show @param {AniLinkData.Article[]} rows @param {boolean} connected */
 function subscriptionHealth(show, rows, connected) {
   const messages = [];
   const episodes = show.episodes.filter(e => !e.watched);

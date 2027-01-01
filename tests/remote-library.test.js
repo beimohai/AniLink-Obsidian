@@ -124,3 +124,62 @@ test("optional remote XML failure leaves a complete playable video and removes p
   assert.deepEqual(fs.readdirSync(path.dirname(file.path)), ["single.mkv"]);
   assert.ok(p.state.events.some(({ message }) => message.includes("远程弹幕读取失败")));
 });
+
+test("remoteUser isolates same-path accounts, even during async download and deletion", async t => {
+  const remotePath = "/anime/shared.mkv";
+  const { p } = remoteCacheFixture(t, ["shared.mkv"], { [remotePath]: "first" });
+  const settings = p.state.settings;
+  settings.remoteUser = "User";
+  const first = { remotePath };
+  await p.cacheRemoteVideo(first);
+  settings.remoteUser = "user";
+  await assert.rejects(p.cacheRemoteVideo(first), /另一远程媒体库/);
+  const second = { remotePath };
+  await p.cacheRemoteVideo(second);
+  assert.notEqual(first.path, second.path);
+  assert.notEqual(first.remoteStore, second.remoteStore);
+  assert.ok(!first.remoteStore.includes("User"));
+  const original = p.remoteCommand;
+  p.remoteCommand = async (...args) => {
+    const result = await original(...args);
+    if (args[1][0] === "copyto") settings.remoteUser = "different";
+    return result;
+  };
+  settings.remoteUser = "third";
+  const late = { remotePath };
+  await assert.rejects(p.cacheRemoteVideo(late), /切换/);
+  assert.equal(late.path, undefined);
+  settings.remoteUser = "user";
+  p.remoteCommand = async (_, [op]) => {
+    assert.equal(op, "lsjson");
+    settings.remoteUser = "different";
+    return "[]";
+  };
+  await assert.rejects(p.deleteRemoteMedia(second), /切换/);
+});
+
+test("same-name update preserves the last good cache on failure, then replaces it on retry", async t => {
+  const remotePath = "/anime/updated.mkv";
+  const { p } = remoteCacheFixture(t, [], {});
+  let version = "old", fail = false;
+  const actions = [];
+  p.mediaOperation = async (action, src, dest) => {
+    actions.push(action);
+    await fs.promises.rename(src, dest);
+  };
+  p.remoteCommand = async (_, [op, source, target]) => {
+    if (op === "lsjson") return JSON.stringify([{ Name: "updated.mkv", ETag: version }]);
+    await fs.promises.writeFile(target, version);
+    if (fail) throw Error("offline");
+  };
+  const file = { remotePath };
+  await p.cacheRemoteVideo(file);
+  version = "new";
+  fail = true;
+  await assert.rejects(p.cacheRemoteVideo(file), /offline/);
+  assert.equal(fs.readFileSync(file.path, "utf8"), "old");
+  fail = false;
+  await p.cacheRemoteVideo(file);
+  assert.equal(fs.readFileSync(file.path, "utf8"), "new");
+  assert.deepEqual(actions, ["move", "replaceCache"]);
+});

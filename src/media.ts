@@ -9,7 +9,7 @@ import {
   open,
 } from "node:fs/promises";
 import type { Engine } from "./engine";
-type Action = "entries" | "move" | "unlink" | "rmdir";
+type Action = "entries" | "move" | "replaceCache" | "unlink" | "rmdir";
 function inside(root: string, target: string) {
   const rel = relative(root, target);
   return isAbsolute(target) &&
@@ -86,9 +86,11 @@ export async function mediaOperation(
       continue;
     }
     const dest = target ? inside(root, target) : undefined;
+    if (action === "replaceCache" && (!cache || !dest))
+      throw Error("仅允许更新插件缓存");
     if (action === "move" && !dest) throw Error("移动目标超出媒体目录");
     const info =
-      action === "unlink" || action === "move"
+      action === "unlink" || action === "move" || action === "replaceCache"
         ? await lstat(path, { bigint: true })
         : undefined;
     if (info && !info.isFile()) throw Error("媒体文件类型已变化");
@@ -109,6 +111,8 @@ export async function mediaOperation(
   }
   // User-managed libraries outside the plugin directory enforce unified safety checks.
   switch (action) {
+    case "replaceCache":
+      throw Error("仅允许更新插件缓存");
     case "entries":
       return readdir(path, { withFileTypes: true });
     case "unlink":

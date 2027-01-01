@@ -8,7 +8,7 @@ fn parse_idle_minutes(settings: &Value) -> Option<u64> {
             .as_str()
             .and_then(|s| s.trim().parse::<u64>().ok())
     })?;
-    (raw > 0).then_some(raw.max(5) * 60)
+    (raw > 0).then_some(raw.max(5).saturating_mul(60))
 }
 
 pub fn is_qb_task_active(t: &Value) -> bool {
@@ -42,14 +42,18 @@ fn parse_loopback_port(qb_url: &str) -> R<u16> {
     let rest = qb_url
         .strip_prefix("http://")
         .ok_or("downloader URL must be local http://")?;
-    let host_port = rest.split('/').next().unwrap_or("");
+    let host_port = rest.trim_end_matches('/');
     let (host, port) = host_port
         .rsplit_once(':')
         .ok_or("missing downloader port")?;
     if !matches!(host, "127.0.0.1" | "localhost") {
         return Err("login launcher only manages local loopback qBittorrent".into());
     }
-    Ok(port.parse::<u16>()?)
+    let port = port.parse::<u16>()?;
+    if port == 0 {
+        return Err("invalid downloader port".into());
+    }
+    Ok(port)
 }
 
 pub fn launch() -> R<()> {
@@ -100,6 +104,19 @@ pub fn launch() -> R<()> {
         let origins = args.next().unwrap_or_else(|| "-".to_owned());
         (qb_url, port, profile, origins)
     };
+    let is_prod = mode != "--lab-login";
+    let settings = if is_prod {
+        storage::load_device_settings(&dir)
+    } else {
+        Value::Null
+    };
+    // Never launch on one port and monitor a different instance for shutdown.
+    let qb_url = qb_url.trim_end_matches('/');
+    if let Some(latest) = settings["qbUrl"].as_str()
+        && latest.trim().trim_end_matches('/') != qb_url
+    {
+        return Err("downloader settings changed; refresh login task".into());
+    }
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -108,11 +125,17 @@ pub fn launch() -> R<()> {
         .open("login.lock")?;
     lock.try_lock()?;
     let mut child = None;
-    let addr = format!("127.0.0.1:{port}")
+    let addresses = qb_url
+        .trim_start_matches("http://")
         .to_socket_addrs()?
-        .next()
-        .ok_or("invalid loopback address")?;
-    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err() {
+        .collect::<Vec<_>>();
+    if addresses.is_empty() || addresses.iter().any(|a| !a.ip().is_loopback()) {
+        return Err("invalid loopback address".into());
+    }
+    if addresses.iter().all(|addr| {
+        std::net::TcpStream::connect_timeout(addr, Duration::from_millis(500))
+            .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+    }) {
         let mut cmd = Command::new(&exe);
         if let Some(ref prof) = profile {
             cmd.arg(format!(
@@ -124,26 +147,6 @@ pub fn launch() -> R<()> {
             .stdin(Stdio::null());
         child = Some(cmd.spawn()?);
     }
-    let is_prod = mode != "--lab-login";
-    let settings = if is_prod {
-        storage::load_device_settings(&dir)
-    } else {
-        Value::Null
-    };
-    let (qb_url, port) = if is_prod {
-        if let Some(latest_url) = settings["qbUrl"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(latest_port) = parse_loopback_port(latest_url)
-        {
-            (latest_url.to_owned(), latest_port)
-        } else {
-            (qb_url, port)
-        }
-    } else {
-        (qb_url, port)
-    };
     let mut daemon = Command::new(std::env::current_exe()?);
     daemon
         .arg("--daemon")
@@ -152,7 +155,7 @@ pub fn launch() -> R<()> {
             "ANILINK_APP_DIR",
             if is_prod { "AniLink" } else { "AniLinkLab" },
         )
-        .env("ANILINK_QB_URL", &qb_url)
+        .env("ANILINK_QB_URL", qb_url)
         .env("ANILINK_LAB_QB_PORT", port.to_string())
         .env_remove("ANILINK_RSS_ORIGINS")
         .env_remove("ANILINK_LAB_RSS_ORIGIN")
@@ -189,20 +192,8 @@ pub fn launch() -> R<()> {
                 let mut auth_cookie: Option<String> = None;
                 let active = (|| -> Option<bool> {
                     let mut req = client.get(format!("{qb_url}/api/v2/torrents/info"));
-                    if let (Some(u), Some(p)) =
-                        (settings["qbUser"].as_str(), settings["qbPassword"].as_str())
-                        && (!u.is_empty() || !p.is_empty())
-                        && let Ok(resp) = client
-                            .post(format!("{qb_url}/api/v2/auth/login"))
-                            .header("Content-Type", "application/x-www-form-urlencoded")
-                            .send_form([("username", u), ("password", p)])
-                        && let Some(c) = resp
-                            .headers()
-                            .get("set-cookie")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.split(';').next())
-                    {
-                        auth_cookie = Some(c.to_owned());
+                    auth_cookie = downloader::qb_auth_cookie(&client, qb_url, &settings).ok()?;
+                    if let Some(ref c) = auth_cookie {
                         req = req.header("Cookie", c);
                     }
                     let mut r = req.call().ok()?;
@@ -215,6 +206,11 @@ pub fn launch() -> R<()> {
                     Some(false) => {
                         let start = idle_since.get_or_insert_with(std::time::Instant::now);
                         if start.elapsed() >= Duration::from_secs(limit) {
+                            if qb.try_wait()?.is_some() {
+                                let _ = service.kill();
+                                service.wait()?;
+                                return Ok(());
+                            }
                             let mut stop = client.post(format!("{qb_url}/api/v2/app/shutdown"));
                             if let Some(ref c) = auth_cookie {
                                 stop = stop.header("Cookie", c);
@@ -235,5 +231,31 @@ pub fn launch() -> R<()> {
             }
         }
         std::thread::sleep(Duration::from_secs(15))
+    }
+}
+
+#[test]
+fn only_idle_downloads_can_trigger_shutdown() {
+    for state in [
+        "checkingUP",
+        "checkingDL",
+        "checkingResumeData",
+        "moving",
+        "allocating",
+        "unknown",
+        "",
+    ] {
+        assert!(is_qb_task_active(&json!({"state":state, "progress":1})));
+    }
+    assert!(!is_qb_task_active(
+        &json!({"state":"stalledUP", "progress":1})
+    ));
+    assert_eq!(parse_loopback_port("http://localhost:8080/").unwrap(), 8080);
+    for url in [
+        "http://localhost:0",
+        "http://localhost:8080/path",
+        "http://localhost:8080@other:80",
+    ] {
+        assert!(parse_loopback_port(url).is_err());
     }
 }

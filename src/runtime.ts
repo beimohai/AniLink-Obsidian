@@ -27,9 +27,9 @@ import { redactSecrets } from "./device";
 import { settingsPage, subjectUrl } from "./navigation";
 import Lab from "./main";
 import { Plugin, Modal, FileSystemAdapter, requestUrl } from "obsidian";
-import { join, relative, isAbsolute } from "node:path";
+import { join, relative, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
-import { access, mkdir, readFile, readdir } from "node:fs/promises";
+import { access, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { bindingState, readBindings, mergeBindings } from "./bindings";
 import {
   Engine,
@@ -90,7 +90,7 @@ interface Runtime extends Plugin, SyncHost {
     install(s: Show, sub: AniLinkData.Subscription): Promise<unknown>;
     removeSubscription(s: Show): Promise<unknown>;
     setRule(s: Show): Promise<unknown>;
-    call(endpoint: string, params: Record<string, string>): Promise<unknown>;
+    call(endpoint: string, params: Record<string, string>, again?: boolean): Promise<unknown>;
   };
   findSources(
     show: Show,
@@ -211,7 +211,9 @@ class Desktop extends (Base as new (
   private idleShutdownTimer?: number;
   private downloaderIdleSince: number | null = null;
   private downloaderLastActivity = 0;
-  private ownedQbUrl = "";
+  declare private ownedQbProcess?: import("node:child_process").ChildProcess;
+  declare private ownedQbClient?: ReturnType<Runtime["qb"]>;
+  declare private downloaderStartedByAniLink?: boolean;
   private engineRoots?: {
     mediaRoot: string;
     mediaRootId: string;
@@ -225,24 +227,11 @@ class Desktop extends (Base as new (
   private activeCacheRoot() {
     return this.engineRoots?.cacheRoot || join(this.dir, "media-cache");
   }
-  private isOwnedQbProcessAlive() {
-    const proc = (
-      this as unknown as {
-        ownedQbProcess?: { pid?: number; startedAt?: number; url?: string };
-      }
-    ).ownedQbProcess;
-    if (!proc) return true;
-    if (proc.url && proc.url !== String(this.state.settings.qbUrl || "").trim())
-      return false;
-    if (typeof proc.pid === "number" && proc.pid > 0) {
-      try {
-        process.kill(proc.pid, 0);
-        return true;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException)?.code === "ESRCH") return false;
-      }
-    }
-    return true;
+  private ownsDownloader() {
+    const child = this.ownedQbProcess;
+    return !this.disposed && this.downloaderStartedByAniLink && !!child?.pid &&
+      child.exitCode === null && child.signalCode === null &&
+      this.qb() === this.ownedQbClient;
   }
   private isQbTaskActive(row: {
     state?: string;
@@ -250,7 +239,7 @@ class Desktop extends (Base as new (
     dlspeed?: number;
     amount_left?: number;
   }) {
-    if (Number(row.dlspeed ?? 0) > 0) return true;
+    if (!row.state || Number(row.dlspeed ?? 0) > 0) return true;
     const state = String(row.state || "");
     if (
       /downloading|forceddl|metadl|queueddl|stalleddl|checking|moving|allocating|unknown/i.test(
@@ -270,82 +259,50 @@ class Desktop extends (Base as new (
     this.downloaderLastActivity = Date.now();
   }
   private revokeDownloaderOwnership() {
-    (
-      this as unknown as { downloaderStartedByAniLink?: boolean }
-    ).downloaderStartedByAniLink = false;
-    (this as unknown as { ownedQbProcess?: unknown }).ownedQbProcess = undefined;
-    this.ownedQbUrl = "";
+    this.downloaderStartedByAniLink = false;
+    this.ownedQbProcess = undefined;
+    this.ownedQbClient = undefined;
     this.downloaderIdleSince = null;
     window.clearInterval(this.idleShutdownTimer);
     this.idleShutdownTimer = undefined;
   }
   async armIdleShutdown() {
     this.noteDownloaderActivity();
-    const rawMins = Number(this.state.settings.idleMinutes ?? 5);
-    const currentUrl = String(this.state.settings.qbUrl || "").trim();
-    if (
-      this.disposed ||
-      !(this as unknown as { downloaderStartedByAniLink?: boolean })
-        .downloaderStartedByAniLink ||
-      rawMins <= 0 ||
-      !currentUrl
-    ) {
-      window.clearInterval(this.idleShutdownTimer);
-      this.idleShutdownTimer = undefined;
-      return;
-    }
-    if (!this.ownedQbUrl) this.ownedQbUrl = currentUrl;
-    if (this.ownedQbUrl !== currentUrl) {
+    const child = this.ownedQbProcess;
+    const client = this.ownedQbClient;
+    if (!client || !this.ownsDownloader() || Number(this.state.settings.idleMinutes ?? 5) <= 0) {
       this.revokeDownloaderOwnership();
       return;
     }
     if (this.idleShutdownTimer !== undefined) return;
-    const idleMs = Math.max(5, rawMins) * 60000;
+    let polling = false;
     const poll = async () => {
-      const activeUrl = String(this.state.settings.qbUrl || "").trim();
-      if (
-        this.disposed ||
-        !(this as unknown as { downloaderStartedByAniLink?: boolean })
-          .downloaderStartedByAniLink ||
-        !this.ownedQbUrl ||
-        activeUrl !== this.ownedQbUrl ||
-        !this.isOwnedQbProcessAlive()
-      ) {
-        this.revokeDownloaderOwnership();
-        return;
-      }
+      if (polling || child !== this.ownedQbProcess) return;
+      if (!this.ownsDownloader() || Number(this.state.settings.idleMinutes ?? 5) <= 0) return this.revokeDownloaderOwnership();
+      polling = true;
       try {
-        const rows = (await this.qb().call("torrents/info", {})) as {
-          state?: string;
-          progress?: number;
-          dlspeed?: number;
-          amount_left?: number;
-        }[];
-        if (!Array.isArray(rows)) {
-          this.downloaderIdleSince = null;
-          return;
-        }
-        const active = rows.some((r) => this.isQbTaskActive(r));
-        if (active) {
+        const rows = await client.call("torrents/info", {});
+        // A previous poll may finish after exit, unload, or a new launch.
+        if (child !== this.ownedQbProcess) return;
+        if (!this.ownsDownloader()) return this.revokeDownloaderOwnership();
+        const minutes = Number(this.state.settings.idleMinutes ?? 5);
+        if (!(minutes > 0) || !Array.isArray(rows) ||
+            rows.some((row) => this.isQbTaskActive(row))) {
           this.downloaderIdleSince = null;
           return;
         }
         const now = Date.now();
-        if (this.downloaderIdleSince === null) {
-          this.downloaderIdleSince = now;
-          return;
-        }
-        if (
-          now - this.downloaderIdleSince >= idleMs &&
-          now - this.downloaderLastActivity >= idleMs &&
-          String(this.state.settings.qbUrl || "").trim() === this.ownedQbUrl
-        ) {
-          await this.qb().call("app/shutdown", {});
+        this.downloaderIdleSince ??= now;
+        const since = Math.max(this.downloaderIdleSince, this.downloaderLastActivity);
+        if (now - since >= Math.max(5, minutes) * 60000) {
           this.revokeDownloaderOwnership();
+          // Do not retry a shutdown with a fresh session on a replacement instance.
+          await client.call("app/shutdown", {}, false);
         }
       } catch {
-        // Downloader disconnected or replaced; revoke ownership so a manually restarted instance is never closed.
-        this.revokeDownloaderOwnership();
+        if (child === this.ownedQbProcess) this.revokeDownloaderOwnership();
+      } finally {
+        polling = false;
       }
     };
     this.idleShutdownTimer = window.setInterval(() => {
@@ -374,6 +331,20 @@ class Desktop extends (Base as new (
       await this.persist();
       await this.rebindMediaRoot();
     }
+  }
+  async ensureDownloadFolder(folder: string) {
+    const root = this.state.settings.downloadRoot;
+    if (!root || (root === join(homedir(), "Videos", "Anime") && (folder === root || resolve(folder, "..") === root))) {
+      await mkdir(folder, { recursive: true });
+      return;
+    }
+    // Never recreate the mount point of an offline custom volume.
+    if (!await stat(root).then((info) => info.isDirectory(), () => false))
+      throw Error("自定义下载目录离线，已暂停下载");
+    if (resolve(folder) === resolve(root)) return;
+    await mkdir(folder).catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST" || !(await stat(folder)).isDirectory()) throw error;
+    });
   }
   async rebindMediaRoot() {
     if (!this.engine) return;
@@ -1072,8 +1043,7 @@ class Desktop extends (Base as new (
       this.reads.close();
       this.apiLane.close();
       window.clearTimeout(this.retryTimer);
-      window.clearInterval(this.idleShutdownTimer);
-      this.idleShutdownTimer = undefined;
+      this.revokeDownloaderOwnership();
     });
     try {
       await super.onload();
@@ -1249,7 +1219,7 @@ class Desktop extends (Base as new (
       const probe = await this.engine.call("bindingsSince", {
         revision: this.fileRevision,
       });
-      if (!probe.rows) return;
+      if (probe.offline || !probe.rows) return;
     }
     const cached =
       !this.pendingIndexSave &&
@@ -1262,12 +1232,14 @@ class Desktop extends (Base as new (
           bindingState(this.state.shows);
     const {
       rows: files,
+      offline,
       revision,
       rootId,
       mediaRoot,
     } = await this.engine.call("bindingsSince", {
       revision: cached ? this.fileRevision : -1,
     });
+    if (offline) return;
     if (mediaRoot && rootId) {
       this.engineRoots = {
         mediaRoot,
@@ -1287,7 +1259,8 @@ class Desktop extends (Base as new (
       files,
       core.localMediaIdentity,
     );
-    if (this.disposed) return;
+    if (mediaRoot && (retry || !files.length)) await access(mediaRoot);
+    if (this.disposed || this.fileRevision !== revision || rootId !== this.engineRoots?.mediaRootId) return;
     const changed = mergeBindings(this.state.shows, valid);
     const next = retry ? "" : changed ? signature() : before;
     this.pendingIndexSave ||= changed;

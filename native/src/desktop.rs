@@ -206,6 +206,22 @@ fn media(cwd: &Path, root: &Path, q: &Value) -> R<Value> {
     }
     match op {
         "unlink" => fs::remove_file(path)?,
+        "replaceCache" if q["cache"] == true => {
+            let target = checked(&base, q["target"].as_str().ok_or("target")?)?;
+            let name = target.file_name().and_then(|s| s.to_str()).ok_or("name")?;
+            if !target.is_file()
+                || target.parent() != path.parent()
+                || !path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|tmp| {
+                        tmp.starts_with(&format!("{name}.")) && tmp.ends_with(".part")
+                    })
+            {
+                return Err("invalid cache replacement".into());
+            }
+            fs::rename(path, target)?;
+        }
         "move" => {
             let dest = Path::new(q["target"].as_str().ok_or("target")?);
             if !dest.components().all(|c| matches!(c, Component::Normal(_))) {

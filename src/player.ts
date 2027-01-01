@@ -3,6 +3,7 @@ declare const fs: typeof import("node:fs/promises"),
   spawn: typeof import("node:child_process").spawn,
   Notice: typeof import("obsidian").Notice;
 declare const C: {
+  remoteMediaStore(settings: AniLinkData.Settings): string;
   record(state: AniLinkData.State, message: string): void;
   playerLaunch(
     exe: string,
@@ -12,6 +13,7 @@ declare const C: {
   ): { command: string; args: string[] };
 };
 interface Host {
+  disposed?: boolean;
   state: AniLinkData.State;
   localPlayerName(): string;
   preferredDandanSubtitle(
@@ -60,6 +62,9 @@ export async function playLocal(
       C.record(this.state, "自动选择字幕失败：" + String(error));
     }
   }
+  if (this.disposed) return;
+  if (f.remotePath && f.remoteStore !== C.remoteMediaStore(this.state.settings))
+    throw Error("远程媒体库已切换，已取消播放");
   const launch = C.playerLaunch(exe, process.platform, f.path, files);
   await new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -73,14 +78,18 @@ export async function playLocal(
       settled = true;
       reject(err);
     });
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       if (settled) return;
-      if (typeof code === "number" && code !== 0) {
+      if (signal || code !== 0) {
         settled = true;
-        reject(Error(`播放器启动失败（退出码 ${code}）`));
+        reject(Error(`播放器启动失败（${signal || "退出码 " + code}）`));
+      } else if (launch.command === "open") {
+        settled = true;
+        resolve();
       }
     });
     child.once("spawn", () => {
+      if (launch.command === "open") return;
       const timer = (typeof window !== "undefined" && typeof window.setTimeout === "function" ? window : { setTimeout, clearTimeout }).setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -90,6 +99,7 @@ export async function playLocal(
       if (typeof timer !== "number") timer.unref?.();
     });
   });
+  if (this.disposed) return;
   C.record(
     this.state,
     `已交给${this.localPlayerName()}：${s.title} 第 ${e.sort} 集`,
