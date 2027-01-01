@@ -440,6 +440,7 @@ fn handle(db: &mut Connection, cwd: &Path, root: &Path, offline: bool, q: Value)
             &local(root, q["source"].as_str().ok_or("source")?)?,
             &local(root, q["target"].as_str().ok_or("target")?)?,
             q["verify"] == true,
+            q["ffmpeg"].as_str(),
         ),
         "release" => {
             let id = q["episode"].as_i64().filter(|n| *n > 0).ok_or("episode")?;

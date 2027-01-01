@@ -160,7 +160,7 @@ type Operations = {
     (Article | { at: number; text: string; p: string })[],
   ];
   align: [
-    { source: string; target: string; verify: boolean },
+    { source: string; target: string; verify: boolean; ffmpeg?: string },
     { offsetSeconds: number; verified: boolean },
   ];
 };

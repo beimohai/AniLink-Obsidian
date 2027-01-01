@@ -57,6 +57,8 @@ Windows 使用完整桌面功能。macOS、Linux 支持服务连接、本地播�
 
 ## 快速入门
 
+macOS 在检查弹幕校准依赖或使用音频校准时会先检测已有 FFmpeg，包括 Homebrew、MacPorts 和用户 bin 目录。缺失时自动从 PyPI 的 imageio-ffmpeg 发行包提取并校验对应架构的 FFmpeg，保存到用户目录下的 AniLink/tools，不需要管理员权限或修改 PATH。
+
 桌面版首次启用或更新后，如果缺少匹配的原生引擎，AniLink 会从本项目对应版本的 GitHub Release 自动下载当前平台的安装包，校验引擎 SHA-256 后直接启动。已有匹配引擎时无需联网。下载失败时可使用恢复窗口重试或安装对应平台的完整包。
 
 ### 出厂默认设置

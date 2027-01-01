@@ -1,0 +1,81 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { transformSync } = require("esbuild");
+const { promisify } = require("node:util");
+const code = transformSync(fs.readFileSync("src/mac-ffmpeg.ts", "utf8"), {
+  loader: "ts",
+  format: "cjs",
+}).code;
+
+function mockMac(arch, installed) {
+  let downloads = 0;
+  const probes = [];
+  const execFile = () => {};
+  execFile[promisify.custom] = async (file) => {
+    probes.push(file);
+    return { stdout: "ffmpeg version 7" };
+  };
+  const unavailable = async () => {
+    throw Error("ENOENT");
+  };
+  const mocks = {
+    "node:path": require("node:path").posix,
+    "node:child_process": { execFile },
+    "node:os": { homedir: () => "/Users/test" },
+    "node:fs/promises": {
+      stat: async (file) =>
+        file === installed ? { isFile: () => true, mtimeMs: 1 } : unavailable(),
+      readFile: unavailable,
+      mkdir: async () => {},
+      unlink: unavailable,
+    },
+    obsidian: {
+      requestUrl: async ({ url }) => {
+        downloads++;
+        assert.ok(url.endsWith(arch === "arm64" ? "arm64.whl" : "x86_64.whl"));
+        return { status: 200, arrayBuffer: Buffer.from("invalid") };
+      },
+    },
+  };
+  const module = { exports: {} };
+  vm.runInNewContext(code, {
+    module,
+    require: (name) => mocks[name] ?? require(name),
+    Buffer,
+    window: { setTimeout, clearTimeout },
+    process: { arch, env: { PATH: "/usr/bin:/bin" } },
+  });
+  return {
+    tool: new module.exports.MacFFmpeg("AniLink"),
+    probes,
+    downloads: () => downloads,
+  };
+}
+for (const [arch, file] of [
+  ["arm64", "/opt/homebrew/bin/ffmpeg"],
+  ["x64", "/usr/local/bin/ffmpeg"],
+]) {
+  test("Mac FFmpeg resolves outside Finder PATH " + arch, async () => {
+    const m = mockMac(arch, file);
+    assert.deepEqual(await Promise.all([m.tool.resolve(), m.tool.resolve()]), [
+      file,
+      file,
+    ]);
+    assert.deepEqual(m.probes, [file]);
+    assert.equal(m.downloads(), 0);
+  });
+  test(
+    "Mac FFmpeg rejects corrupt package, backs off, allows manual retry " +
+      arch,
+    async () => {
+      const m = mockMac(arch);
+      await assert.rejects(m.tool.resolve(), /校验失败/);
+      await assert.rejects(m.tool.resolve(), /暂不可用/);
+      await assert.rejects(m.tool.resolve(true), /校验失败/);
+      assert.equal(m.downloads(), 2);
+      assert.deepEqual(m.probes, []);
+    },
+  );
+}

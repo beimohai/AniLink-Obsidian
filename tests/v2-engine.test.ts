@@ -606,6 +606,15 @@ async function test() {
   const pair = { source: "source.wav", target: "target.wav" };
   const result = await engine.call("align", { ...pair, verify: false });
   assert.equal(result.offsetSeconds, 2);
+  if (process.platform === "darwin") {
+    const ffmpeg = execFileSync("/usr/bin/which", ["ffmpeg"], { encoding: "utf8" }).trim();
+    const explicit = await engine.call("align", { ...pair, verify: false, ffmpeg });
+    assert.equal(explicit.offsetSeconds, 2);
+    await assert.rejects(
+      engine.call("align", { ...pair, verify: false, ffmpeg: join(root, "missing", "ffmpeg") }),
+      /No such file|os error 2|ENOENT/i,
+    );
+  }
   await assert.rejects(
     engine.call("align", { ...pair, verify: true }),
     /weak match/,

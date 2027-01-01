@@ -102,13 +102,7 @@ class AniLink extends ObsidianPlugin {
         if (!this.state.settings.downloadRoot ||
             /Application[\\/]qBittorrent[\\/]downloads/i.test(this.state.settings.downloadRoot))
             this.state.settings.downloadRoot = path.join(os.homedir(), "Videos", "Anime");
-        // Only provision our default. Missing custom volumes must remain offline.
-        const createdDefault = this.rebindMediaRoot && this.state.settings.downloadRoot === path.join(os.homedir(), "Videos", "Anime")
-            && await fs.mkdir(this.state.settings.downloadRoot, { recursive: true });
-        if (this.rebindMediaRoot && (createdDefault || this.deviceLocalSettings?.downloadRoot !== this.state.settings.downloadRoot)) {
-            await this.persist();
-            await this.rebindMediaRoot();
-        }
+        await this.prepareMediaRoot?.();
         this.app.workspace.onLayoutReady(() => this.run(async () => {
             if (this.state.settings.bgmToken)
                 try {
@@ -4911,18 +4905,14 @@ class AniLink extends ObsidianPlugin {
         }));
     }
     async detectPlayer() {
-        const candidates = process.platform === "darwin"
-            ? ["AniXPlayer", "IINA", "VLC", "mpv", "DS Player", "QuickTime Player"].flatMap(name =>
-                ["/Applications", path.join(os.homedir(), "Applications"), "/System/Applications"]
-                    .map(dir => path.join(dir, name + ".app")))
-            : [
+        const candidates = [
             "D:/Application/DanDanPlay/dandanplay.exe",
             path.join(process.env.ProgramFiles || "C:/Program Files", "DanDanPlay/dandanplay.exe"),
             path.join(process.env.LOCALAPPDATA || "", "DanDanPlay/dandanplay.exe"),
         ];
         for (const file of candidates) {
             try {
-                await fs.access(process.platform === "darwin" ? path.join(file, "Contents", "Info.plist") : file);
+                await fs.access(file);
                 return file;
             }
             catch { void 0; }

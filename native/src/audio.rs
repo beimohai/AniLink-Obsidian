@@ -1,7 +1,7 @@
 use super::*;
 use rustfft::{FftPlanner, num_complex::Complex};
-fn decode(path: &Path, start: f64, len: u32) -> R<Vec<f32>> {
-    let mut cmd = std::process::Command::new("ffmpeg");
+fn decode(ffmpeg: &str, path: &Path, start: f64, len: u32) -> R<Vec<f32>> {
+    let mut cmd = std::process::Command::new(ffmpeg);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -130,13 +130,21 @@ fn compare(a: &[f32], b: &[f32]) -> R<f64> {
     }
     consensus(&offsets, 0.15, 3)
 }
-pub fn align(a: &Path, b: &Path, verify: bool) -> R<Value> {
-    let mut offset = compare(&decode(a, 0., 180)?, &decode(b, 0., 180)?)?;
+pub fn align(a: &Path, b: &Path, verify: bool, ffmpeg: Option<&str>) -> R<Value> {
+    let ffmpeg = ffmpeg.unwrap_or("ffmpeg");
+    if ffmpeg != "ffmpeg"
+        && (!cfg!(target_os = "macos")
+            || !Path::new(ffmpeg).is_absolute()
+            || !Path::new(ffmpeg).ends_with("ffmpeg"))
+    {
+        return Err("invalid FFmpeg executable".into());
+    }
+    let mut offset = compare(&decode(ffmpeg, a, 0., 180)?, &decode(ffmpeg, b, 0., 180)?)?;
     if verify {
         let mut matches = vec![];
         for at in [240., 390., 540.] {
             let start = (at - offset - 55.).max(0.);
-            if let (Ok(x), Ok(y)) = (decode(b, at, 40), decode(a, start, 150))
+            if let (Ok(x), Ok(y)) = (decode(ffmpeg, b, at, 40), decode(ffmpeg, a, start, 150))
                 && let Ok(delta) = compare(&x, &y)
             {
                 matches.push(at - start - delta)

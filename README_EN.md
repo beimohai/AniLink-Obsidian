@@ -39,6 +39,8 @@ Credentials, executable paths, media directories and personal block rules are co
 
 ## Quick start
 
+On macOS, audio calibration checks for FFmpeg in PATH, Homebrew, MacPorts and local bin directories. If missing, AniLink installs the verified executable from the matching imageio-ffmpeg wheel on PyPI in the user's Application Support directory.
+
 On desktop, AniLink automatically downloads a missing or outdated engine from the matching GitHub release, verifies its SHA-256 digest and starts it without a reload. A matching local engine works offline. If installation fails, retry in the recovery dialog or install the full platform bundle.
 
 ### Install from GitHub Releases

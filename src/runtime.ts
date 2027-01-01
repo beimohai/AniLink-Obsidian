@@ -27,8 +27,9 @@ import { redactSecrets } from "./device";
 import { settingsPage, subjectUrl } from "./navigation";
 import Lab from "./main";
 import { Plugin, Modal, FileSystemAdapter, requestUrl } from "obsidian";
-import { join, relative, isAbsolute, dirname } from "node:path";
-import { readFile, readdir } from "node:fs/promises";
+import { join, relative, isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { access, mkdir, readFile, readdir } from "node:fs/promises";
 import { bindingState, readBindings, mergeBindings } from "./bindings";
 import {
   Engine,
@@ -82,6 +83,8 @@ type Show = AniLinkData.Show;
 type Article = AniLinkData.Article;
 type Candidate = { article: Article; key: string; ep: AniLinkData.Episode };
 interface Runtime extends Plugin, SyncHost {
+  detectPlayer(): Promise<string | null>;
+  deviceLocalSettings?: Partial<AniLinkData.Settings>;
   importPolicy?: string;
   qb(): {
     install(s: Show, sub: AniLinkData.Subscription): Promise<unknown>;
@@ -349,6 +352,28 @@ class Desktop extends (Base as new (
       void poll();
     }, 15000);
     (this.idleShutdownTimer as unknown as NodeJS.Timeout).unref?.();
+  }
+  async detectPlayer() {
+    if (process.platform !== "darwin") return super.detectPlayer();
+    const locations = ["/Applications", join(homedir(), "Applications"), "/System/Applications"];
+    for (const name of ["AniXPlayer", "IINA", "VLC", "mpv", "DS Player", "QuickTime Player"]) {
+      for (const dir of locations) {
+        const app = join(dir, name + ".app");
+        if (await access(join(app, "Contents", "Info.plist")).then(() => true, () => false))
+          return app;
+      }
+    }
+    return null;
+  }
+  async prepareMediaRoot() {
+    const root = this.state.settings.downloadRoot;
+    // Only the default may be created. A missing custom volume must stay offline.
+    const created = root === join(homedir(), "Videos", "Anime")
+      && await mkdir(root, { recursive: true });
+    if (created || this.deviceLocalSettings?.downloadRoot !== root) {
+      await this.persist();
+      await this.rebindMediaRoot();
+    }
   }
   async rebindMediaRoot() {
     if (!this.engine) return;
@@ -1293,14 +1318,13 @@ class Desktop extends (Base as new (
     const media = this.activeMediaRoot();
     const rel = [source, target].map((f) => relative(media, f));
     const ffmpeg = await this.macFFmpeg?.resolve();
-    // Native audio invokes ffmpeg by name. Use Python for tools outside the worker PATH.
     if (
       this.engine &&
-      (!ffmpeg || this.macFFmpeg?.enginePath.split(":").includes(dirname(ffmpeg))) &&
       rel.every((f) => !isAbsolute(f) && !f.startsWith("..")) &&
       [source, target].every(isAbsolute)
     ) {
       return this.engine.call("align", {
+        ffmpeg,
         source: rel[0],
         target: rel[1],
         verify: !!opts.verifyEpisode,
