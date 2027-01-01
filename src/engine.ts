@@ -194,12 +194,15 @@ export function binaryDigest(exe: string) {
   }
 }
 
+export class EngineInstallRequired extends Error {}
+
 let engineInstallTask: Promise<{ path: string; sha256: string }> | null = null;
 export async function installEngineFromRelease(
   dir: string,
   version: string,
   expectedHash: string,
-  pluginId = "anilink",
+  pluginId: string,
+  request: typeof import("obsidian").requestUrl,
 ) {
   if (engineInstallTask) return engineInstallTask;
   engineInstallTask = (async () => {
@@ -208,13 +211,17 @@ export async function installEngineFromRelease(
     const archiveName = `${pluginId}-${version}-${process.platform}-${process.arch}.tar.gz`;
     const tag = version.replace(/^v/, "");
     const url = `https://github.com/beimohai/AniLink-Obsidian/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(archiveName)}`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
-    if (!res.ok)
+    // Obsidian's native HTTP client can follow GitHub asset redirects without renderer CORS.
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const res = await Promise.race([
+      request({ url, method: "GET", throw: false }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(Error("下载原生引擎超时")), 60000);
+      }),
+    ]).finally(() => clearTimeout(timeout));
+    if (res.status !== 200)
       throw Error(`下载引擎包失败 (HTTP ${res.status}): ${archiveName}`);
-    const contentLength = Number(res.headers.get("content-length") || 0);
-    if (contentLength > 64 * 1024 * 1024)
-      throw Error("引擎压缩包体积异常，已中止下载");
-    const archiveBytes = Buffer.from(await res.arrayBuffer());
+    const archiveBytes = Buffer.from(res.arrayBuffer);
     if (archiveBytes.length > 64 * 1024 * 1024)
       throw Error("引擎压缩包体积超出上限，已中止安装");
     const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -292,7 +299,7 @@ class Worker {
       process.platform === "win32" ? "anilink-engine.exe" : "anilink-engine",
     );
     if (!existsSync(exe))
-      throw Error(
+      throw new EngineInstallRequired(
         `缺少当前平台 (${process.platform}-${process.arch}) 的原生引擎文件: ${exe}`,
       );
     if (process.platform !== "win32") {
@@ -304,7 +311,7 @@ class Worker {
       }
     }
     if (binaryDigest(exe) !== hash)
-      throw Error(
+      throw new EngineInstallRequired(
         `引擎与插件版本不匹配 (${process.platform}-${process.arch})，请重新安装对应平台的完整包`,
       );
     this.child = spawn(exe, shelfFirst ? ["--shelf-first"] : [], {

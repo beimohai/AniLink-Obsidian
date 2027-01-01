@@ -102,6 +102,13 @@ class AniLink extends ObsidianPlugin {
         if (!this.state.settings.downloadRoot ||
             /Application[\\/]qBittorrent[\\/]downloads/i.test(this.state.settings.downloadRoot))
             this.state.settings.downloadRoot = path.join(os.homedir(), "Videos", "Anime");
+        // Only provision our default. Missing custom volumes must remain offline.
+        const createdDefault = this.rebindMediaRoot && this.state.settings.downloadRoot === path.join(os.homedir(), "Videos", "Anime")
+            && await fs.mkdir(this.state.settings.downloadRoot, { recursive: true });
+        if (this.rebindMediaRoot && (createdDefault || this.deviceLocalSettings?.downloadRoot !== this.state.settings.downloadRoot)) {
+            await this.persist();
+            await this.rebindMediaRoot();
+        }
         this.app.workspace.onLayoutReady(() => this.run(async () => {
             if (this.state.settings.bgmToken)
                 try {
@@ -4904,14 +4911,18 @@ class AniLink extends ObsidianPlugin {
         }));
     }
     async detectPlayer() {
-        const candidates = [
+        const candidates = process.platform === "darwin"
+            ? ["AniXPlayer", "IINA", "VLC", "mpv", "DS Player", "QuickTime Player"].flatMap(name =>
+                ["/Applications", path.join(os.homedir(), "Applications"), "/System/Applications"]
+                    .map(dir => path.join(dir, name + ".app")))
+            : [
             "D:/Application/DanDanPlay/dandanplay.exe",
             path.join(process.env.ProgramFiles || "C:/Program Files", "DanDanPlay/dandanplay.exe"),
             path.join(process.env.LOCALAPPDATA || "", "DanDanPlay/dandanplay.exe"),
         ];
         for (const file of candidates) {
             try {
-                await fs.access(file);
+                await fs.access(process.platform === "darwin" ? path.join(file, "Contents", "Info.plist") : file);
                 return file;
             }
             catch { void 0; }
@@ -5026,7 +5037,7 @@ class AniLink extends ObsidianPlugin {
             await this.installCalibrationNumpy();
             await inspect();
         }));
-        installButtons.ffmpeg = button(installers, "安装 FFmpeg", () => this.openWebsite("https://ffmpeg.org/download.html"));
+        installButtons.ffmpeg = button(installers, "安装 FFmpeg", () => this.installCalibrationFFmpeg(inspect));
         for (const control of Object.values(installButtons))
             control.hidden = true;
         button(check, "检查依赖", () => this.run(inspect));
@@ -5034,19 +5045,29 @@ class AniLink extends ObsidianPlugin {
     }
     async calibrationPython() {
         const candidates = process.platform === "win32" ? ["python", "python3"] : ["python3", "python"];
+        if (process.platform === "darwin")
+            candidates.push("/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3");
+        let fallback;
         for (const program of candidates) {
-            const found = await new Promise((resolve) => execFile(program, ["--version"], { windowsHide: true, timeout: 10000 }, (error) => resolve(!error)));
-            if (found)
+            const probe = (code) => new Promise<boolean>((resolve) => execFile(program, ["-c", code], { windowsHide: true, timeout: 10000 }, (error) => resolve(!error)));
+            if (await probe("import sys; assert sys.version_info.major == 3; import numpy"))
                 return program;
+            if (!fallback && await probe("import sys; assert sys.version_info.major == 3"))
+                fallback = program;
         }
+        if (fallback)
+            return fallback;
         throw Error("未找到 Python，请安装后重新检查依赖");
     }
-    async calibrationDependencies() {
+    installCalibrationFFmpeg(_inspect) {
+        return this.openWebsite("https://ffmpeg.org/download.html");
+    }
+    async calibrationDependencies(ffmpegReady?: boolean) {
         const probe = (program, args) => new Promise((resolve) => execFile(program, args, { windowsHide: true, timeout: 10000 }, (error) => resolve(!error)));
         const program = await this.calibrationPython().catch(() => null);
         const [numpy, ffmpeg] = await Promise.all([
             program ? probe(program, ["-c", "import numpy"]) : false,
-            probe("ffmpeg", ["-version"]),
+            ffmpegReady ?? probe("ffmpeg", ["-version"]),
         ]);
         return { python: !!program, numpy, ffmpeg };
     }
@@ -5054,11 +5075,11 @@ class AniLink extends ObsidianPlugin {
         const program = await this.calibrationPython();
         return new Promise<void>((resolve, reject) => execFile(program, ["-m", "pip", "install", "--user", "numpy"], { windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => error ? reject(Error(String(stderr || "NumPy 安装失败"))) : resolve()));
     }
-    async alignSourceAudio(source, target, { verifyEpisode = false } = {}) {
+    async alignSourceAudio(source, target, { verifyEpisode = false, ffmpeg = "ffmpeg" } = {}) {
         const program = await this.calibrationPython();
         const script = path.join(this.app.vault.adapter.getBasePath(), this.manifest.dir, "align-audio.py");
         await fs.writeFile(script, this.bundledAudioScript, "utf8");
-        return new Promise((resolve, reject) => execFile(program, [script, source, target, ...(verifyEpisode ? ["--verify-episode"] : [])], { windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        return new Promise((resolve, reject) => execFile(program, [script, source, target, "--ffmpeg", ffmpeg, ...(verifyEpisode ? ["--verify-episode"] : [])], { windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
             if (error) {
                 const cause = String(stderr).match(/ValueError:\s*([^\r\n]+)/)?.[1];
                 reject(Error(cause === "Episode audio does not match" ? "正片音轨未通过同集核验" :

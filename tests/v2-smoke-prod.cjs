@@ -35,7 +35,7 @@ function makeElement() {
   };
 }
 
-function loadProdModule(isDesktop, modalLog) {
+function loadProdModule(isDesktop, modalLog, download) {
   const origLoad = Module._load;
   const distMain = path.resolve("dist/main.js");
   delete require.cache[distMain];
@@ -151,7 +151,13 @@ function loadProdModule(isDesktop, modalLog) {
     Setting: class {},
     PluginSettingTab: class {},
     addIcon() {},
-    requestUrl: async () => ({ status: 200, text: "{}", json: {} }),
+    requestUrl: async (req) => {
+      if (req.url?.includes("/releases/download/")) {
+        assert.ok(download, "unexpected engine download");
+        return download(req.url);
+      }
+      return { status: 200, text: "{}", json: {} };
+    },
   };
   const electronMock = {
     shell: { openExternal: async () => {} },
@@ -229,6 +235,7 @@ async function run() {
       dir: ".obsidian/plugins/anilink",
     });
     await plugin1.onload();
+    assert.equal(plugin1.activeMediaRoot(), fs.realpathSync(plugin1.state.settings.downloadRoot));
     assert.notEqual(plugin1.state.settings.qbUrl, "http://127.0.0.1:49187");
     assert.notEqual(plugin1.state.settings.cleanupMode, "none");
     assert.equal(plugin1.state.shows.length, 0);
@@ -268,6 +275,7 @@ async function run() {
       dir: ".obsidian/plugins/anilink",
     });
     await plugin1b.onload();
+    assert.equal(plugin1b.activeMediaRoot(), fs.realpathSync(plugin1b.state.settings.downloadRoot));
     assert.equal(plugin1b.state.shows.length, 1);
     assert.equal(plugin1b.state.shows[0].id, 4102);
     assert.equal(plugin1b.state.shows[0].episodes[0].watched, true);
@@ -284,7 +292,7 @@ async function run() {
     }
     const modals2 = [];
     const { PluginClass: ProdMissing, FileSystemAdapter: FsAdapter2 } =
-      loadProdModule(true, modals2);
+      loadProdModule(true, modals2, () => ({ status: 503 }));
     const plugin2 = new ProdMissing(makeApp(FsAdapter2, v2), {
       ...manifest,
       dir: ".obsidian/plugins/anilink",
@@ -292,6 +300,41 @@ async function run() {
     await assert.rejects(plugin2.onload(), /原生引擎不可用/);
     assert.ok(modals2.some((t) => t.includes("恢复")));
     assert.equal(fs.existsSync(path.join(p2, "data.json")), false);
+
+    // Exercise the real extractor, digest check and first launch without external requests.
+    const pack = (dir) => require("node:child_process").execFileSync(
+      "tar", ["-czf", "-", "-C", dir, engineName], { maxBuffer: 64 * 1024 * 1024 },
+    );
+    const boot = async (bytes) => {
+      let calls = 0;
+      const { PluginClass: Desktop, FileSystemAdapter: Adapter } =
+        loadProdModule(true, [], (url) => {
+          calls++;
+          assert.ok(url.endsWith(`/${manifest.version}/anilink-${manifest.version}-${process.platform}-${process.arch}.tar.gz`));
+          return { status: 200, arrayBuffer: bytes };
+        });
+      const plugin = new Desktop(makeApp(Adapter, v2), {
+        ...manifest, dir: ".obsidian/plugins/anilink",
+      });
+      try {
+        await plugin.onload();
+        assert.equal(calls, 1);
+        assert.equal(plugin.state.shows.length, 0);
+        assert.deepEqual(fs.readFileSync(path.join(p2, engineName)), fs.readFileSync(path.join("dist", engineName)));
+      } finally {
+        if (plugin.state) plugin.onunload?.();
+        plugin.unload();
+      }
+    };
+    const archive = pack("dist");
+    fs.writeFileSync(path.join(p2, engineName), "old engine");
+    await assert.rejects(boot(pack(p2)), /SHA-256/);
+    assert.equal(fs.readFileSync(path.join(p2, engineName), "utf8"), "old engine");
+    await boot(archive);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.unlinkSync(path.join(p2, engineName));
+    await boot(archive);
+    console.log("Automatic engine install, upgrade and corrupt package rejection OK");
 
     // 3. v1 flat data.json lossless upgrade
     const v3 = path.join(tmp, "v1-upgrade-vault");
@@ -303,7 +346,7 @@ async function run() {
     fs.writeFileSync(
       path.join(p3, "data.json"),
       JSON.stringify({
-        settings: { qbUrl: "http://127.0.0.1:9090", cleanupMode: "watched" },
+        settings: { downloadRoot: path.join(tmp, "offline-volume"), qbUrl: "http://127.0.0.1:9090", cleanupMode: "watched" },
         shows: [
           {
             id: 500,
@@ -330,6 +373,8 @@ async function run() {
       dir: ".obsidian/plugins/anilink",
     });
     await plugin3.onload();
+    assert.equal(plugin3.activeMediaRoot(), path.join(tmp, "offline-volume"));
+    assert.equal(fs.existsSync(plugin3.activeMediaRoot()), false);
     assert.equal(plugin3.state.shows.length, 1);
     assert.equal(plugin3.state.shows[0].rate, 9);
     assert.equal(plugin3.state.shows[0].comment, "classic");

@@ -17,13 +17,13 @@ AniLink is an anime management plugin for [Obsidian](https://obsidian.md/). It b
 - Update watched progress manually, save ratings and reviews, and push changes through the Bangumi task queue.
 - Preview Bangumi, Fanku and rating trends, or open their websites.
 
-Current release **2.0.2**, updated **2026-12-29**.
+Local release candidate **2.0.3**, updated **2027-01-01**.
 
-### Changes in 2.0.2
+### Changes in 2.0.3
 
-- Fixed a missing episode lookup that could prevent the download dialog from listing RSS releases.
-- Improved timer compatibility in Obsidian pop-out windows during player startup and network retries.
-- Added an episode download regression test and refined type declarations.
+- Keep the media directory consistent across first launch and restart while preserving custom download paths.
+- Detect macOS players and FFmpeg. Audio alignment prefers a Python 3 interpreter with NumPy installed.
+- Copy videos in chunks across volumes. Preserve changed sources and refuse to overwrite existing targets.
 
 Mobile WebDAV playback depends on supported device formats. Authenticated media opens in a browser for login and playback. Mobile information tabs open websites directly because sites such as Fanku restrict iframe embedding. Physical iOS and Android testing remains necessary.
 
@@ -38,6 +38,8 @@ The shelf opens its first displayed show, previews Fanku and uses Obsidian Web v
 Credentials, executable paths, media directories and personal block rules are configured by each user. The initial WebUI endpoint is `http://127.0.0.1:8080`. Existing settings take precedence on upgrade. Windows login startup requires opting in.
 
 ## Quick start
+
+On desktop, AniLink automatically downloads a missing or outdated engine from the matching GitHub release, verifies its SHA-256 digest and starts it without a reload. A matching local engine works offline. If installation fails, retry in the recovery dialog or install the full platform bundle.
 
 ### Install from GitHub Releases
 

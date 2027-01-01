@@ -26,15 +26,17 @@ import {
 import { redactSecrets } from "./device";
 import { settingsPage, subjectUrl } from "./navigation";
 import Lab from "./main";
-import { Plugin, Modal, FileSystemAdapter } from "obsidian";
-import { join, relative, isAbsolute } from "node:path";
+import { Plugin, Modal, FileSystemAdapter, requestUrl } from "obsidian";
+import { join, relative, isAbsolute, dirname } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { bindingState, readBindings, mergeBindings } from "./bindings";
 import {
   Engine,
+  EngineInstallRequired,
   expectedEngineHash,
   installEngineFromRelease,
 } from "./engine";
+import { MacFFmpeg } from "./mac-ffmpeg";
 import type { Library } from "./domain";
 
 declare const ENGINE_HASH: string;
@@ -112,10 +114,13 @@ interface Runtime extends Plugin, SyncHost {
   refreshMedia(): Promise<void>;
   redraw(quiet?: boolean): void;
   open(): Promise<void>;
+  run(fn: () => Promise<void>): Promise<unknown>;
+  calibrationDependencies(ffmpegReady?: boolean): Promise<{python:boolean; numpy:boolean; ffmpeg:boolean}>;
+  installCalibrationFFmpeg(inspect: () => Promise<void>): Promise<unknown>;
   alignSourceAudio(
     source: string,
     target: string,
-    opts?: { verifyEpisode?: boolean },
+    opts?: { verifyEpisode?: boolean; ffmpeg?: string },
   ): Promise<unknown>;
 }
 type Meta = {
@@ -190,6 +195,7 @@ function migrate(
 class Desktop extends (Base as new (
   ...args: ConstructorParameters<typeof Plugin>
 ) => Runtime) {
+  readonly macFFmpeg = process.platform === "darwin" ? new MacFFmpeg(APP_DIR) : undefined;
   engine?: Engine;
   dir = "";
   private fileRevision = -1;
@@ -980,17 +986,31 @@ class Desktop extends (Base as new (
             ".device.json",
         )
       : "";
-    const targetHash = expectedEngineHash(
-      typeof ENGINE_HASHES === "object" && ENGINE_HASHES
-        ? ENGINE_HASHES
-        : ENGINE_HASH,
-    );
     try {
-      this.engine = new Engine(this.dir, targetHash, true, 120000, {
+      const targetHash = expectedEngineHash(
+        typeof ENGINE_HASHES === "object" && ENGINE_HASHES
+          ? ENGINE_HASHES
+          : ENGINE_HASH,
+      );
+      const start = () => new Engine(this.dir, targetHash, true, 120000, {
+        ...(this.macFFmpeg ? { PATH: this.macFFmpeg.enginePath } : {}),
         ANILINK_APP_DIR: APP_DIR,
         ANILINK_CHANNEL: CHANNEL,
         ...(deviceFile ? { ANILINK_DEVICE_FILE: deviceFile } : {}),
       });
+      try {
+        this.engine = start();
+      } catch (error) {
+        if (CHANNEL !== "prod" || !(error instanceof EngineInstallRequired))
+          throw error;
+        let cancelled = false;
+        this.register(() => { cancelled = true; });
+        await installEngineFromRelease(
+          this.dir, this.manifest.version, targetHash, PLUGIN_ID, requestUrl,
+        );
+        if (cancelled || this.disposed) return;
+        this.engine = start();
+      }
       this.register(() => {
         const pending = (
           this as unknown as { settingsUnloadTask?: Promise<unknown> }
@@ -1001,12 +1021,7 @@ class Desktop extends (Base as new (
           });
         else this.engine?.close();
       });
-      this.engine
-        .call("roots", {})
-        .then((roots) => {
-          if (!this.disposed) this.engineRoots = roots;
-        })
-        .catch(() => {});
+      this.engineRoots = await this.engine.call("roots", {});
     } catch (e) {
       void this.openRecoveryModal(
         "原生引擎启动失败，已保留原始数据并停止加载。",
@@ -1259,6 +1274,17 @@ class Desktop extends (Base as new (
     this.lastIndex = next;
     this.checkAfter = Date.now() + 60000;
   }
+  async calibrationDependencies() {
+    const ready = await this.macFFmpeg?.resolve().then(() => true, () => false);
+    return super.calibrationDependencies(ready);
+  }
+  async installCalibrationFFmpeg(inspect: () => Promise<void>) {
+    if (!this.macFFmpeg) return super.installCalibrationFFmpeg(inspect);
+    return this.run(async () => {
+      await this.macFFmpeg?.resolve(true);
+      await inspect();
+    });
+  }
   async alignSourceAudio(
     source: string,
     target: string,
@@ -1266,8 +1292,11 @@ class Desktop extends (Base as new (
   ) {
     const media = this.activeMediaRoot();
     const rel = [source, target].map((f) => relative(media, f));
+    const ffmpeg = await this.macFFmpeg?.resolve();
+    // Native audio invokes ffmpeg by name. Use Python for tools outside the worker PATH.
     if (
       this.engine &&
+      (!ffmpeg || this.macFFmpeg?.enginePath.split(":").includes(dirname(ffmpeg))) &&
       rel.every((f) => !isAbsolute(f) && !f.startsWith("..")) &&
       [source, target].every(isAbsolute)
     ) {
@@ -1277,7 +1306,7 @@ class Desktop extends (Base as new (
         verify: !!opts.verifyEpisode,
       });
     }
-    return super.alignSourceAudio(source, target, opts);
+    return super.alignSourceAudio(source, target, { ...opts, ffmpeg });
   }
   async openRecoveryModal(reason: string, detail = "") {
     const modal = new Modal(this.app);
@@ -1347,6 +1376,7 @@ class Desktop extends (Base as new (
             this.manifest.version,
             targetHash,
             PLUGIN_ID,
+            requestUrl,
           );
           pre.textContent = JSON.stringify(
             {

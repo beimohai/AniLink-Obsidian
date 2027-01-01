@@ -280,7 +280,7 @@ class Connections extends PluginSettingTab {
                     await p.installCalibrationNumpy();
                     await inspect();
                 })),
-                ffmpeg: button(installers, "安装 FFmpeg", () => p.openWebsite("https://ffmpeg.org/download.html")),
+                ffmpeg: button(installers, "安装 FFmpeg", () => p.installCalibrationFFmpeg(inspect)),
             };
             const showDependencies = (ready) => {
                 dependencyStatus.setDesc(ready
@@ -300,6 +300,8 @@ class Connections extends PluginSettingTab {
             dependencyStatus.addButton((b) => b.setButtonText("检查依赖").onClick(() => p.run(inspect)));
             dependency.hidden = !(s.calibrateDanmaku ?? true) && !s.calibrationStatus;
             showDependencies(s.calibrationStatus);
+            if (process.platform === "darwin" && !dependency.hidden)
+                void p.run(inspect);
             heading("bilibili");
             p.biliAccountPanel(el);
             new Setting(el).setName("弹幕屏蔽").addButton((b) => b.setButtonText("同步").onClick(() => p.run(() => p.syncBiliFilters()))).addButton((b) => b.setButtonText("屏蔽词库").onClick(() => p.filterRulesModal()));
@@ -343,7 +345,7 @@ class Connections extends PluginSettingTab {
         const details = footer.createDiv("al-plugin-footer-details");
         for (const [label, url] of [["AniLink", "https://github.com/beimohai/AniLink-Obsidian"], ["作者：北漠海", "https://space.bilibili.com/1065768987"], ["版本号：" + p.manifest.version, "https://github.com/beimohai/AniLink-Obsidian/releases"], ["更新日期：" + ANI_RELEASE_DATE, "https://github.com/beimohai/AniLink-Obsidian/releases"]])
             details.createEl("a", { text: label, attr: { href: url, target: "_blank" } });
-        footer.createDiv({ text: "本项目基于 MIT License 开源", cls: "al-plugin-footer-license" });
+        footer.createDiv({ text: "本项目基于 AGPL-3.0-only 开源", cls: "al-plugin-footer-license" });
         const authorLinks = el.createDiv("al-author-links");
         for (const [name, label, icon, url] of [
             ["作者GitHub主页", "打开GitHub", "github", "https://github.com/beimohai"],

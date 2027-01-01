@@ -7,7 +7,6 @@ import {
   realpath,
   link,
   open,
-  readFile,
 } from "node:fs/promises";
 import type { Engine } from "./engine";
 type Action = "entries" | "move" | "unlink" | "rmdir";
@@ -143,15 +142,29 @@ export async function mediaOperation(
       } catch (e) {
         if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
       }
-      // Cross-volume atomic move: exclusive staging file on target volume -> verify size -> no-overwrite link -> unlink source.
-      const srcInfo = await lstat(path);
+      // Stage on the target volume, then publish without replacing an existing file.
+      const srcInfo = await lstat(path, { bigint: true });
+      const verifySource = (info: import("node:fs").BigIntStats) => {
+        if (!info.isFile() || info.dev !== srcInfo.dev || info.ino !== srcInfo.ino ||
+            info.size !== srcInfo.size || info.mtimeNs !== srcInfo.mtimeNs ||
+            info.ctimeNs !== srcInfo.ctimeNs)
+          throw Error("跨卷移动校验失败：源文件发生变化");
+      };
       const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.part`;
       const fh = await open(tmp, "wx");
       try {
-        const buf = await readFile(path);
-        if (buf.length !== srcInfo.size)
-          throw Error("跨卷移动校验失败：源文件大小变化");
-        await fh.writeFile(buf);
+        const source = await open(path, "r");
+        try {
+          verifySource(await source.stat({ bigint: true }));
+          const buffer = Buffer.allocUnsafe(1024 * 1024);
+          for (;;) {
+            const { bytesRead } = await source.read(buffer);
+            if (!bytesRead) break;
+            await fh.writeFile(buffer.subarray(0, bytesRead));
+          }
+        } finally {
+          await source.close();
+        }
         await fh.sync();
       } catch (e) {
         await fh.close().catch(() => {});
@@ -160,9 +173,10 @@ export async function mediaOperation(
       }
       await fh.close();
       try {
-        const tmpInfo = await lstat(tmp);
+        const tmpInfo = await lstat(tmp, { bigint: true });
         if (tmpInfo.size !== srcInfo.size)
           throw Error("跨卷移动校验失败：目标文件不完整");
+        verifySource(await lstat(path, { bigint: true }));
         await link(tmp, target);
       } catch (e) {
         await unlink(tmp).catch(() => {});
@@ -171,6 +185,7 @@ export async function mediaOperation(
         throw e;
       }
       await unlink(tmp).catch(() => {});
+      verifySource(await lstat(path, { bigint: true }));
       await unlink(path);
       return;
     }

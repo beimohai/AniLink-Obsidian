@@ -53,3 +53,15 @@ test("audio checks, dependency installation and alignment use the available plat
     assert.equal(calls.find((call) => call.args.includes("source.mp4")).program, "python3");
   }
 });
+
+test("macOS alignment skips the first Python if another already has NumPy", async () => {
+  class AniLink {}
+  require("./app-source.cjs").attach("AniLink", ["calibrationPython"], {
+    AniLink, process: { platform: "darwin" },
+    execFile(program, args, options, callback) {
+      callback(program !== "/usr/bin/python3" && args.join(" ").includes("numpy")
+        ? Error("missing numpy") : null);
+    },
+  });
+  assert.equal(await new AniLink().calibrationPython(), "/usr/bin/python3");
+});
