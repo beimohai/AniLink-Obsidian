@@ -30,8 +30,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - if: runner.os == 'Windows'
         run: choco install ffmpeg --no-progress -y
-      - if: runner.os == 'macOS'
+      - if: runner.os == 'macOS' && matrix.os != 'macos-15-intel'
         run: brew install ffmpeg
+      - if: matrix.os == 'macos-15-intel'
+        uses: FedericoCarboni/setup-ffmpeg@v3
       - run: python -m pip install numpy==2.2.6
       - run: python tests/test_audio_alignment.py
       - run: npm ci
